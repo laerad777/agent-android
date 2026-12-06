@@ -1,0 +1,44 @@
+name: Android compatibility report
+description: Share whether your first screen capture worked on your Android device and host setup.
+title: "[Device] "
+body:
+  - type: input
+    id: device-model
+    attributes:
+      label: Device model
+      placeholder: e.g. Galaxy S25 Ultra, Pixel 9 Pro
+    validations:
+      required: true
+  - type: input
+    id: android-version-rom
+    attributes:
+      label: Android version / ROM
+      placeholder: e.g. Android 15 (One UI 7), Android 16 (Stock Pixel), GrapheneOS
+    validations:
+      required: true
+  - type: input
+    id: host-os
+    attributes:
+      label: Host OS
+      placeholder: e.g. Ubuntu 24.04 LTS, Arch Linux, macOS 15
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection used for this attempt
+      options:
+        - USB Debugging (ADB)
+        - Wireless ADB Debugging
+    validations:
+      required: true
+  - type: dropdown
+    id: first-capture
+    attributes:
+      label: What happened on your first screen capture?
+      options:
+        - I got a screenshot
+        - The capture failed
+        - I could not get past setup
+    validations:
+      required: true
