@@ -4,17 +4,26 @@
 //! `status()`, `observe()`, `read()`, `find()`, `tap()`, `type()`, `swipe()`, `scroll()`,
 //! `key()`, `button()`, `home()`, `back()`, `launch()`, `sleep()`, `log()`.
 
+#[cfg(feature = "scripting")]
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "scripting")]
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+#[cfg(feature = "scripting")]
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+#[cfg(feature = "scripting")]
 use crate::control_lock::WaitLockOptions;
 use crate::error::{CoreError, CoreResult};
+#[cfg(feature = "scripting")]
 use crate::eval::TaskEvalSpec;
+#[cfg(not(feature = "scripting"))]
+use crate::service::AndroidClient;
+#[cfg(feature = "scripting")]
 use crate::service::{
     AndroidAction, AndroidClient, FillSecretRequest, ObserveOptions, WaitOptions, WaitReadyOptions,
 };
@@ -458,7 +467,7 @@ fn run_script_blocking(
         let host_call = Function::new(ctx.clone(), move |method: String, raw_json: String| -> String {
             if estop_cb.check_fast().is_err() {
                 abort_reason_cb.store(ABORT_ESTOP, Ordering::SeqCst);
-                *host_err_cb.lock().unwrap() = Some((
+                *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                     "ESTOP_ACTIVE".into(),
                     "QuickJS script aborted: emergency stop is active.".into(),
                     true,
@@ -470,7 +479,7 @@ fn run_script_blocking(
             }
             if taint_cb.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
                 abort_reason_cb.store(ABORT_TAINT, Ordering::SeqCst);
-                *host_err_cb.lock().unwrap() = Some((
+                *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                     "SESSION_TAINTED".into(),
                     "QuickJS script aborted: session is tainted.".into(),
                     true,
@@ -482,7 +491,7 @@ fn run_script_blocking(
             }
             if pause_cb.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
                 abort_reason_cb.store(ABORT_PAUSE, Ordering::SeqCst);
-                *host_err_cb.lock().unwrap() = Some((
+                *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                     "PAUSED_BY_HUMAN".into(),
                     "QuickJS script aborted: paused by human.".into(),
                     true,
@@ -494,7 +503,7 @@ fn run_script_blocking(
             }
             if Instant::now() >= deadline {
                 abort_reason_cb.store(ABORT_TIMEOUT, Ordering::SeqCst);
-                *host_err_cb.lock().unwrap() = Some((
+                *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                     "SCRIPT_TIMEOUT".into(),
                     "QuickJS script deadline exceeded.".into(),
                     false,
@@ -511,7 +520,7 @@ fn run_script_blocking(
                     "Script exceeded host call budget ({max_host_calls} calls)."
                 );
                 abort_reason_cb.store(ABORT_BUDGET, Ordering::SeqCst);
-                *host_err_cb.lock().unwrap() = Some((
+                *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                     "SCRIPT_CALL_BUDGET_EXCEEDED".into(),
                     msg.clone(),
                     true,
@@ -529,7 +538,7 @@ fn run_script_blocking(
                         .as_str()
                         .map(ToString::to_string)
                         .unwrap_or_else(|| parsed.to_string());
-                    logs_cb.lock().unwrap().push(msg);
+                    logs_cb.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
                     Ok(Value::Null)
                 }
                 "sleep" => {
@@ -675,7 +684,7 @@ fn run_script_blocking(
                         .block_on(client_cb.observe(&o))
                         .map(|(obs, _)| obs);
                     if let Ok(ref val) = r {
-                        let mut guard = refs_cb.lock().unwrap();
+                        let mut guard = refs_cb.lock().unwrap_or_else(|e| e.into_inner());
                         guard.clear();
                         collect_observed_refs(val, &mut guard);
                     }
@@ -702,7 +711,7 @@ fn run_script_blocking(
                         display_id,
                     ));
                     if let Ok(ref val) = r {
-                        let mut guard = refs_cb.lock().unwrap();
+                        let mut guard = refs_cb.lock().unwrap_or_else(|e| e.into_inner());
                         collect_observed_refs(val, &mut guard);
                     }
                     r
@@ -726,7 +735,7 @@ fn run_script_blocking(
                         display_id,
                     ));
                     if let Ok(ref val) = r {
-                        let mut guard = refs_cb.lock().unwrap();
+                        let mut guard = refs_cb.lock().unwrap_or_else(|e| e.into_inner());
                         collect_observed_refs(val, &mut guard);
                     }
                     r
@@ -768,7 +777,7 @@ fn run_script_blocking(
                         method,
                     ));
                     if let Ok(ref val) = r {
-                        let mut guard = refs_cb.lock().unwrap();
+                        let mut guard = refs_cb.lock().unwrap_or_else(|e| e.into_inner());
                         collect_observed_refs(val, &mut guard);
                     }
                     r
@@ -798,7 +807,7 @@ fn run_script_blocking(
                     }
                     if let Some(ref raw_ref) = act.element_ref {
                         let base_ref = normalize_ref_base(raw_ref);
-                        if base_ref.is_empty() || !refs_cb.lock().unwrap().contains(base_ref) {
+                        if base_ref.is_empty() || !refs_cb.lock().unwrap_or_else(|e| e.into_inner()).contains(base_ref) {
                             let err = CoreError::policy(
                                 "INVALID_HANDLE",
                                 format!(
@@ -806,7 +815,7 @@ fn run_script_blocking(
                                 ),
                             );
                             abort_reason_cb.store(ABORT_INVALID_HANDLE, Ordering::SeqCst);
-                            *host_err_cb.lock().unwrap() =
+                            *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(("INVALID_HANDLE".into(), err.to_string(), true));
                             return serde_json::json!({
                                 "__err": format!("INVALID_HANDLE: {err}")
@@ -836,7 +845,7 @@ fn run_script_blocking(
                     };
                     if let Some(ref raw_ref) = req.target_ref {
                         let base_ref = normalize_ref_base(raw_ref);
-                        if base_ref.is_empty() || !refs_cb.lock().unwrap().contains(base_ref) {
+                        if base_ref.is_empty() || !refs_cb.lock().unwrap_or_else(|e| e.into_inner()).contains(base_ref) {
                             let err = CoreError::policy(
                                 "INVALID_HANDLE",
                                 format!(
@@ -844,7 +853,7 @@ fn run_script_blocking(
                                 ),
                             );
                             abort_reason_cb.store(ABORT_INVALID_HANDLE, Ordering::SeqCst);
-                            *host_err_cb.lock().unwrap() =
+                            *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(("INVALID_HANDLE".into(), err.to_string(), true));
                             return serde_json::json!({
                                 "__err": format!("INVALID_HANDLE: {err}")
@@ -935,7 +944,7 @@ fn run_script_blocking(
                             | "SCRIPT_TIMEOUT"
                     ) {
                         let is_pol = !matches!(err.code(), "SCRIPT_TIMEOUT");
-                        *host_err_cb.lock().unwrap() =
+                        *host_err_cb.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((err.code().to_string(), err.to_string(), is_pol));
                     }
                     serde_json::json!({ "__err": format!("{}: {}", err.code(), err) }).to_string()
@@ -1274,7 +1283,7 @@ fn run_script_blocking(
         }
         // Uncatchable fatal host errors (`SCRIPT_CALL_BUDGET_EXCEEDED`, `INVALID_HANDLE`, etc.)
         // fail the script execution even if user JS wrapped the host call in `try { ... } catch {}`.
-        if let Some((err_code, err_msg, is_pol)) = last_host_error.lock().unwrap().take() {
+        if let Some((err_code, err_msg, is_pol)) = last_host_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if is_pol {
                 return Err(CoreError::policy(err_code, err_msg));
             }
@@ -1301,7 +1310,7 @@ fn run_script_blocking(
     });
 
     let value = eval_result?;
-    let collected_logs = logs.lock().unwrap().clone();
+    let collected_logs = logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(ScriptRunResult {
         ok: true,
         value,

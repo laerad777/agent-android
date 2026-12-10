@@ -317,7 +317,7 @@ impl AndroidClient {
         let last_obs_id = self
             .last_obs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|o| o.observation_id.clone());
         let estop_rec = self.estop.status()?;
@@ -543,7 +543,7 @@ impl AndroidClient {
             .await?;
         let privacy_active = privacy_mode_env_enabled();
         if privacy_active {
-            let mut store = self.pseudonyms.lock().unwrap();
+            let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
             let _ = redact_ax_nodes(
                 &mut ax.nodes,
                 RedactionMode::Irreversible,
@@ -609,7 +609,7 @@ impl AndroidClient {
         }
         let privacy_active = privacy_mode_env_enabled();
         if privacy_active {
-            let mut store = self.pseudonyms.lock().unwrap();
+            let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
             let _ = redact_ax_nodes(&mut nodes, RedactionMode::Irreversible, Some(&mut *store));
             let _ = redact_toasts(&mut toasts, RedactionMode::Irreversible, Some(&mut *store));
         }
@@ -682,7 +682,7 @@ impl AndroidClient {
         }
         let privacy_active = privacy_mode_env_enabled();
         if privacy_active {
-            let mut store = self.pseudonyms.lock().unwrap();
+            let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
             let _ = redact_ax_nodes(&mut matches, RedactionMode::Irreversible, Some(&mut *store));
         }
         let mut out = json!({
@@ -846,7 +846,12 @@ impl AndroidClient {
         }
 
         if eff_method == "feature" {
-            let tmpl_path = resolved_template.as_ref().expect("checked above");
+            let tmpl_path = resolved_template.as_ref().ok_or_else(|| {
+                CoreError::coded(
+                    "INVALID_PARAMS",
+                    "find_visual method 'feature' requires a single `template_path`.",
+                )
+            })?;
             let tmpl_bytes = read_private_bytes(tmpl_path)?.ok_or_else(|| {
                 CoreError::coded(
                     "TEMPLATE_NOT_FOUND",
@@ -958,7 +963,12 @@ impl AndroidClient {
                 return Ok(out);
             }
 
-            let tmpl_path = resolved_template.as_ref().expect("checked above");
+            let tmpl_path = resolved_template.as_ref().ok_or_else(|| {
+                CoreError::coded(
+                    "INVALID_PARAMS",
+                    "find_visual method 'template' requires `template_path`.",
+                )
+            })?;
             let tmpl_bytes = read_private_bytes(tmpl_path)?.ok_or_else(|| {
                 CoreError::coded(
                     "TEMPLATE_NOT_FOUND",
@@ -993,7 +1003,12 @@ impl AndroidClient {
             return Ok(out);
         }
 
-        let rgb = parsed_color.expect("checked above");
+        let rgb = parsed_color.ok_or_else(|| {
+            CoreError::coded(
+                "INVALID_PARAMS",
+                "find_visual method 'color' requires `color_rgb`.",
+            )
+        })?;
         let tol = opts.tolerance.unwrap_or(16);
         let rgb_min = [
             rgb[0].saturating_sub(tol),
@@ -1239,7 +1254,7 @@ impl AndroidClient {
                                     ));
                                 }
                             }
-                            if let Some(cached) = self.last_obs.lock().unwrap().as_ref() {
+                            if let Some(cached) = self.last_obs.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                                 if let Some((sens, _ratio)) = sensitive_packages_by_area(
                                     &self.policy,
                                     &cached.ax_nodes,
@@ -1438,7 +1453,12 @@ impl AndroidClient {
                 fg_pkgs.push(fg.to_string());
             }
         }
-        if let Some(cached) = self.last_obs.lock().unwrap().as_ref() {
+        if let Some(cached) = self
+            .last_obs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             for (pkg, _) in sensitive_packages_by_area(
                 &self.policy,
                 &cached.ax_nodes,
@@ -1767,7 +1787,7 @@ impl AndroidClient {
         let ax_cooling_down = self
             .tree_busy_until
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|until| Instant::now() < until);
         let want_ax_parallel = !opts.wait_stable
             && (matches!(mode.as_str(), "ax" | "vision") || (mode == "auto" && !ax_cooling_down));
@@ -2032,7 +2052,10 @@ impl AndroidClient {
                 };
                 match ax_res {
                     Ok((ax, ax_toasts)) => {
-                        *self.tree_busy_until.lock().unwrap() = None;
+                        *self
+                            .tree_busy_until
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         perm_dialog = detect_permission_dialog(&ax.nodes);
                         toasts = ax_toasts;
                         ax_src = ax.source;
@@ -2110,7 +2133,10 @@ impl AndroidClient {
                     }
                     Err(err) => {
                         if err.code() == "AX_IDLE_TIMEOUT" {
-                            *self.tree_busy_until.lock().unwrap() =
+                            *self
+                                .tree_busy_until
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
                                 Some(Instant::now() + Duration::from_secs(5));
                         }
                         ax_fallback_reason = Some(err.code().to_string());
@@ -2141,7 +2167,7 @@ impl AndroidClient {
                         BBox::new(sr.x as i32, sr.y as i32, sr.width as i32, sr.height as i32)
                     },
                 );
-                let mut cache = self.ocr_cache.lock().unwrap();
+                let mut cache = self.ocr_cache.lock().unwrap_or_else(|e| e.into_inner());
                 if isolate_host_onnx_cache {
                     let eng = agent_android_vision::TesseractOcrEngine {
                         min_confidence: 35.0,
@@ -2176,124 +2202,158 @@ impl AndroidClient {
 
             if delta_cache_hit {
                 // skipped: cached fused elements reused
-            } else { match mode.as_str() {
-                "ax" => {
-                    elements = ax_elems;
-                    elements_source = if ax_src.is_empty() {
-                        "none".into()
-                    } else {
-                        ax_src
-                    };
-                }
-                "ocr" => {
-                    let ocr = run_ocr(&capture.png_bytes);
-                    elements = if ocr.is_empty() {
-                        ocr
-                    } else {
-                        let mut fused =
-                            fuse_text_and_icons(ocr, Vec::new(), capture.width, capture.height);
-                        scale_elements_between(
-                            &mut fused,
-                            capture.width,
-                            capture.height,
-                            disp_w,
-                            disp_h,
-                        );
-                        fused
-                    };
-                    elements_source = "ocr".into();
-                }
-                "vision" => {
-                    let run_yolo = !capture.png_bytes.is_empty()
-                        && !isolate_host_onnx_cache
-                        && onnx_compiled()
-                        && onnx_model_available(None);
-                    let (ocr, onnx_elems) = if run_yolo {
-                        std::thread::scope(|s| {
-                            let yolo_handle = s.spawn(|| {
-                                detect_onnx_icons(&capture.png_bytes, None).unwrap_or_default()
-                            });
-                            let ocr = run_ocr(&capture.png_bytes);
-                            let onnx_elems = yolo_handle.join().unwrap_or_default();
-                            (ocr, onnx_elems)
-                        })
-                    } else {
-                        (run_ocr(&capture.png_bytes), Vec::new())
-                    };
-                    let ocr_label: String = ocr
-                        .first()
-                        .map(|e| e.source.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            if isolate_host_onnx_cache {
-                                "tesseract".to_string()
-                            } else {
-                                match agent_android_vision::active_ocr_backend() {
-                                    "none" => "tesseract".to_string(),
-                                    other => other.to_string(),
-                                }
-                            }
-                        });
-                    let mut vision_parts: Vec<&str> = Vec::new();
-                    if !ocr.is_empty() {
-                        vision_parts.push(ocr_label.as_str());
-                    }
-                    let has_onnx = !onnx_elems.is_empty();
-                    if has_onnx {
-                        vision_parts.push("onnx");
-                    }
-                    let vision_fused = if !ocr.is_empty() || has_onnx {
-                        // Vision Council: fuse OCR text + YOLO icons (drops chrome / bogus glyphs,
-                        // merges wrapped text, binds captions to icons) even when YOLO is empty,
-                        // then lazily name remaining generic icons (DINOv2 -> procedural heuristic).
-                        let mut fused =
-                            fuse_text_and_icons(ocr, onnx_elems, capture.width, capture.height);
-                        if !capture.png_bytes.is_empty() {
-                            if cached_rgb.is_none() {
-                                if let Ok(dyn_img) = image::load_from_memory(&capture.png_bytes) {
-                                    cached_rgb = Some(dyn_img.to_rgb8());
-                                }
-                            }
-                            if let Some(ref rgb_img) = cached_rgb {
-                                classify_remaining_icons(rgb_img, &mut fused, None);
-                            }
-                        }
-                        scale_elements_between(
-                            &mut fused,
-                            capture.width,
-                            capture.height,
-                            disp_w,
-                            disp_h,
-                        );
-                        fused
-                    } else {
-                        Vec::new()
-                    };
-                    if !ax_elems.is_empty() && !vision_fused.is_empty() {
-                        elements = enrich_vision_elements_with_ax(vision_fused, &ax_elems);
-                        elements_source = format!("hybrid({ax_src}+{})", vision_parts.join("+"));
-                    } else if !ax_elems.is_empty() {
+            } else {
+                match mode.as_str() {
+                    "ax" => {
                         elements = ax_elems;
-                        elements_source = ax_src;
-                    } else {
-                        elements = vision_fused;
-                        elements_source = if vision_parts.is_empty() {
-                            "tesseract".into()
+                        elements_source = if ax_src.is_empty() {
+                            "none".into()
                         } else {
-                            vision_parts.join("+")
+                            ax_src
                         };
                     }
-                }
-                _ => {
-                    // auto: AX first, auto-fusing OCR when AX tree quality is unusable / high blind area,
-                    // or falling back to OCR on UIAUTOMATION_CONFLICT / AX_IDLE_TIMEOUT!
-                    if !ax_elems.is_empty() {
-                        let needs_ocr_fusion = ax_quality.as_ref().is_some_and(|q| {
-                            q.quality == AxQuality::Unusable || q.blind_area_ratio >= 0.20
-                        });
-                        if needs_ocr_fusion {
+                    "ocr" => {
+                        let ocr = run_ocr(&capture.png_bytes);
+                        elements = if ocr.is_empty() {
+                            ocr
+                        } else {
+                            let mut fused =
+                                fuse_text_and_icons(ocr, Vec::new(), capture.width, capture.height);
+                            scale_elements_between(
+                                &mut fused,
+                                capture.width,
+                                capture.height,
+                                disp_w,
+                                disp_h,
+                            );
+                            fused
+                        };
+                        elements_source = "ocr".into();
+                    }
+                    "vision" => {
+                        let run_yolo = !capture.png_bytes.is_empty()
+                            && !isolate_host_onnx_cache
+                            && onnx_compiled()
+                            && onnx_model_available(None);
+                        let (ocr, onnx_elems) = if run_yolo {
+                            std::thread::scope(|s| {
+                                let yolo_handle = s.spawn(|| {
+                                    detect_onnx_icons(&capture.png_bytes, None).unwrap_or_default()
+                                });
+                                let ocr = run_ocr(&capture.png_bytes);
+                                let onnx_elems = yolo_handle.join().unwrap_or_default();
+                                (ocr, onnx_elems)
+                            })
+                        } else {
+                            (run_ocr(&capture.png_bytes), Vec::new())
+                        };
+                        let ocr_label: String = ocr
+                            .first()
+                            .map(|e| e.source.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if isolate_host_onnx_cache {
+                                    "tesseract".to_string()
+                                } else {
+                                    match agent_android_vision::active_ocr_backend() {
+                                        "none" => "tesseract".to_string(),
+                                        other => other.to_string(),
+                                    }
+                                }
+                            });
+                        let mut vision_parts: Vec<&str> = Vec::new();
+                        if !ocr.is_empty() {
+                            vision_parts.push(ocr_label.as_str());
+                        }
+                        let has_onnx = !onnx_elems.is_empty();
+                        if has_onnx {
+                            vision_parts.push("onnx");
+                        }
+                        let vision_fused = if !ocr.is_empty() || has_onnx {
+                            // Vision Council: fuse OCR text + YOLO icons (drops chrome / bogus glyphs,
+                            // merges wrapped text, binds captions to icons) even when YOLO is empty,
+                            // then lazily name remaining generic icons (DINOv2 -> procedural heuristic).
+                            let mut fused =
+                                fuse_text_and_icons(ocr, onnx_elems, capture.width, capture.height);
+                            if !capture.png_bytes.is_empty() {
+                                if cached_rgb.is_none() {
+                                    if let Ok(dyn_img) = image::load_from_memory(&capture.png_bytes)
+                                    {
+                                        cached_rgb = Some(dyn_img.to_rgb8());
+                                    }
+                                }
+                                if let Some(ref rgb_img) = cached_rgb {
+                                    classify_remaining_icons(rgb_img, &mut fused, None);
+                                }
+                            }
+                            scale_elements_between(
+                                &mut fused,
+                                capture.width,
+                                capture.height,
+                                disp_w,
+                                disp_h,
+                            );
+                            fused
+                        } else {
+                            Vec::new()
+                        };
+                        if !ax_elems.is_empty() && !vision_fused.is_empty() {
+                            elements = enrich_vision_elements_with_ax(vision_fused, &ax_elems);
+                            elements_source =
+                                format!("hybrid({ax_src}+{})", vision_parts.join("+"));
+                        } else if !ax_elems.is_empty() {
+                            elements = ax_elems;
+                            elements_source = ax_src;
+                        } else {
+                            elements = vision_fused;
+                            elements_source = if vision_parts.is_empty() {
+                                "tesseract".into()
+                            } else {
+                                vision_parts.join("+")
+                            };
+                        }
+                    }
+                    _ => {
+                        // auto: AX first, auto-fusing OCR when AX tree quality is unusable / high blind area,
+                        // or falling back to OCR on UIAUTOMATION_CONFLICT / AX_IDLE_TIMEOUT!
+                        if !ax_elems.is_empty() {
+                            let needs_ocr_fusion = ax_quality.as_ref().is_some_and(|q| {
+                                q.quality == AxQuality::Unusable || q.blind_area_ratio >= 0.20
+                            });
+                            if needs_ocr_fusion {
+                                let ocr = run_ocr(&capture.png_bytes);
+                                let fused = if ocr.is_empty() {
+                                    ocr
+                                } else {
+                                    let mut f = fuse_text_and_icons(
+                                        ocr,
+                                        Vec::new(),
+                                        capture.width,
+                                        capture.height,
+                                    );
+                                    scale_elements_between(
+                                        &mut f,
+                                        capture.width,
+                                        capture.height,
+                                        disp_w,
+                                        disp_h,
+                                    );
+                                    f
+                                };
+                                if !fused.is_empty() {
+                                    elements = enrich_vision_elements_with_ax(fused, &ax_elems);
+                                    elements_source = format!("hybrid({ax_src}+ocr)");
+                                } else {
+                                    elements = ax_elems;
+                                    elements_source = ax_src;
+                                }
+                            } else {
+                                elements = ax_elems;
+                                elements_source = ax_src;
+                            }
+                        } else {
                             let ocr = run_ocr(&capture.png_bytes);
-                            let fused = if ocr.is_empty() {
+                            elements = if ocr.is_empty() {
                                 ocr
                             } else {
                                 let mut f = fuse_text_and_icons(
@@ -2311,46 +2371,19 @@ impl AndroidClient {
                                 );
                                 f
                             };
-                            if !fused.is_empty() {
-                                elements = enrich_vision_elements_with_ax(fused, &ax_elems);
-                                elements_source = format!("hybrid({ax_src}+ocr)");
+                            elements_source = if elements.is_empty() {
+                                "none".into()
                             } else {
-                                elements = ax_elems;
-                                elements_source = ax_src;
-                            }
-                        } else {
-                            elements = ax_elems;
-                            elements_source = ax_src;
+                                "ocr".into()
+                            };
                         }
-                    } else {
-                        let ocr = run_ocr(&capture.png_bytes);
-                        elements = if ocr.is_empty() {
-                            ocr
-                        } else {
-                            let mut f =
-                                fuse_text_and_icons(ocr, Vec::new(), capture.width, capture.height);
-                            scale_elements_between(
-                                &mut f,
-                                capture.width,
-                                capture.height,
-                                disp_w,
-                                disp_h,
-                            );
-                            f
-                        };
-                        elements_source = if elements.is_empty() {
-                            "none".into()
-                        } else {
-                            "ocr".into()
-                        };
                     }
                 }
             }
         }
-
-            }
         if mode != "ax" && mode != "none" && !delta_cache_hit && !elements.is_empty() {
-            self.delta_cache.put(delta_key_outer.clone(), elements.clone());
+            self.delta_cache
+                .put(delta_key_outer.clone(), elements.clone());
         }
         let _ = delta_cache_hit;
 
@@ -2361,7 +2394,10 @@ impl AndroidClient {
 
         // Monotonic cross-snapshot ref stabilizer (`@eN` preserved for unchanged elements)
         if !elements.is_empty() {
-            self.ref_stabilizer.lock().unwrap().stabilize(&mut elements);
+            self.ref_stabilizer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stabilize(&mut elements);
         }
 
         // Coordinated Privacy Mode: redact PII in elements, raw AX nodes, AND toasts, and mask
@@ -2377,7 +2413,7 @@ impl AndroidClient {
                 RedactionMode::Irreversible
             };
             let mut flagged: Vec<BBox> = {
-                let mut store = self.pseudonyms.lock().unwrap();
+                let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
                 let mut boxes = Vec::new();
                 if !elements.is_empty() {
                     boxes.extend(redact_elements_and_collect_bounds(
@@ -2585,14 +2621,18 @@ impl AndroidClient {
         };
 
         let diff_val = if opts.include_diff {
-            self.last_obs.lock().unwrap().as_ref().map(|prev| {
-                serde_json::to_value(diff_elements_ignoring_chrome(
-                    &prev.elements,
-                    &elements,
-                    disp_h as i32,
-                ))
-                .unwrap_or(Value::Null)
-            })
+            self.last_obs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|prev| {
+                    serde_json::to_value(diff_elements_ignoring_chrome(
+                        &prev.elements,
+                        &elements,
+                        disp_h as i32,
+                    ))
+                    .unwrap_or(Value::Null)
+                })
         } else {
             None
         };
@@ -2610,7 +2650,7 @@ impl AndroidClient {
             format!("+{added}/-{removed}")
         });
 
-        *self.last_obs.lock().unwrap() = Some(CachedObservation {
+        *self.last_obs.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedObservation {
             observation_id: obs_id.clone(),
             refs_generation: seq,
             takeover_gen,
@@ -3027,7 +3067,7 @@ impl AndroidClient {
         }
         let mut redact_boxes: Vec<BBox> = Vec::new();
         {
-            let mut store = self.pseudonyms.lock().unwrap();
+            let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
             redact_boxes.extend(redact_ax_nodes(
                 &mut ax.nodes,
                 RedactionMode::Irreversible,
@@ -3048,7 +3088,7 @@ impl AndroidClient {
         h.update(&capture.png_bytes);
         let raw_sha = format!("{:x}", h.finalize());
         let mut ocr_elems = {
-            let mut cache = self.ocr_cache.lock().unwrap();
+            let mut cache = self.ocr_cache.lock().unwrap_or_else(|e| e.into_inner());
             match run_ocr_cached(
                 &mut cache,
                 &raw_sha,
@@ -3069,7 +3109,7 @@ impl AndroidClient {
         };
         if !ocr_elems.is_empty() {
             let ocr_boxes = {
-                let mut store = self.pseudonyms.lock().unwrap();
+                let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
                 redact_elements_and_collect_bounds(
                     &mut ocr_elems,
                     RedactionMode::Irreversible,
@@ -3616,7 +3656,11 @@ impl AndroidClient {
                             crate::eval::collect_required_probes(&a.condition, &mut probes);
                         }
                         let (baseline_sha, baseline_obs_id) = {
-                            let guard = self.client.last_obs.lock().unwrap();
+                            let guard = self
+                                .client
+                                .last_obs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             (
                                 guard.as_ref().map(|o| o.sha256.clone()),
                                 guard.as_ref().map(|o| o.observation_id.clone()),

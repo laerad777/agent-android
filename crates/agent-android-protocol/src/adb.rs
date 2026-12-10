@@ -1002,6 +1002,33 @@ impl AdbServerRpc {
         Ok(stream)
     }
 
+    /// Run `fut` bounded by `timeout`; a genuine deadline expiry maps to
+    /// `timeout_code`, but any non-timeout error (notably raw `Io` connect
+    /// failures such as refused/reset before any byte reached the device) is
+    /// preserved verbatim so [`rpc_error_allows_cli_fallback`] can classify
+    /// the real cause. Without this, nested timeouts (e.g. `shell_v2` wrapping
+    /// `open_device_stream` wrapping `connect`) would mask a refused connect
+    /// behind a synthesized `ADB_TIMEOUT` and wrongly suppress CLI fallback.
+    async fn within<F, T>(&self, fut: F, timeout: Duration, timeout_msg: &'static str) -> ProtocolResult<T>
+    where
+        F: std::future::Future<Output = ProtocolResult<T>>,
+    {
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(ProtocolError::coded("ADB_TIMEOUT", timeout_msg)),
+        }
+    }
+
+    async fn connect_within(&self, timeout: Duration) -> ProtocolResult<TcpStream> {
+        match tokio::time::timeout(timeout, self.connect()).await {
+            Ok(res) => res,
+            Err(_) => Err(ProtocolError::coded(
+                "ADB_TIMEOUT",
+                "ADB TCP 5037 connect timed out.",
+            )),
+        }
+    }
+
     /// `host:transport:<serial>` or `host:transport-id:<id>` selector request.
     pub fn transport_request(serial: &str) -> String {
         match parse_transport_id_selector(serial) {
@@ -1025,8 +1052,8 @@ impl AdbServerRpc {
             .is_ok()
     }
 
-    async fn query_once(&self, cmd: &str) -> ProtocolResult<String> {
-        let mut stream = self.connect().await?;
+    async fn query_once(&self, cmd: &str, timeout: Duration) -> ProtocolResult<String> {
+        let mut stream = self.connect_within(timeout).await?;
         send_adb_frame(&mut stream, cmd).await?;
         read_adb_status(&mut stream).await?;
         read_adb_hex_payload(&mut stream).await
@@ -1036,16 +1063,14 @@ impl AdbServerRpc {
     /// (idempotent queries are retried once after a connection reset).
     pub async fn query(&self, cmd: &str, timeout: Duration) -> ProtocolResult<String> {
         let fut = async {
-            match self.query_once(cmd).await {
+            match self.query_once(cmd, timeout).await {
                 Err(err) if is_reset_error(&err) && is_idempotent_host_query(cmd) => {
-                    self.query_once(cmd).await
+                    self.query_once(cmd, timeout).await
                 }
                 other => other,
             }
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB TCP 5037 RPC timed out."))?
+        self.within(fut, timeout, "ADB TCP 5037 RPC timed out.").await
     }
 
     /// Open a raw device-bound service stream (`shell,v2,raw:`, `exec:`, `localabstract:`, `tcp:`, `sync:`).
@@ -1068,7 +1093,7 @@ impl AdbServerRpc {
             let mut stream = {
                 let mut attempt = 0u8;
                 loop {
-                    let mut s = self.connect().await?;
+                    let mut s = self.connect_within(timeout).await?;
                     send_adb_frame(&mut s, &transport_req).await?;
                     match read_adb_status(&mut s).await {
                         Ok(()) => break s,
@@ -1092,9 +1117,7 @@ impl AdbServerRpc {
                 .map_err(|e| stream_error(e, "service open"))?;
             Ok::<TcpStream, ProtocolError>(stream)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB device stream open timed out."))?
+        self.within(fut, timeout, "ADB device stream open timed out.").await
     }
 
     /// List devices via `host:devices-l` (zero subprocess fork).
@@ -1150,9 +1173,7 @@ impl AdbServerRpc {
             .map_err(|e| stream_error(e, "shell,v2"))?;
             try_decode_shell_v2_stream(&raw)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB shell_v2 timed out."))?
+        self.within(fut, timeout, "ADB shell_v2 timed out.").await
     }
 
     /// Execute a command via legacy `shell:` (v1, no exit status in the protocol), recovering
@@ -1192,9 +1213,7 @@ impl AdbServerRpc {
                 truncated: false,
             })
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB shell timed out."))?
+        self.within(fut, timeout, "ADB shell timed out.").await
     }
 
     /// Execute a raw binary `exec:<cmd>` service over TCP 5037 (zero PTY newline mangling).
@@ -1215,9 +1234,7 @@ impl AdbServerRpc {
                 .map_err(|e| stream_error(e.into(), "exec"))?;
             Ok::<Vec<u8>, ProtocolError>(raw)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB exec_raw timed out."))?
+        self.within(fut, timeout, "ADB exec_raw timed out.").await
     }
 
     /// Execute an Android Binder Bridge command via `abb_exec:` (args NUL-separated).
@@ -1238,9 +1255,7 @@ impl AdbServerRpc {
                 .map_err(|e| stream_error(e.into(), "abb_exec"))?;
             Ok::<Vec<u8>, ProtocolError>(raw)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB abb_exec timed out."))?
+        self.within(fut, timeout, "ADB abb_exec timed out.").await
     }
 
     /// Allocate an ephemeral host loopback forward `tcp:0 -> <remote_spec>` over TCP 5037.
@@ -1261,9 +1276,7 @@ impl AdbServerRpc {
             let port_str = read_forward_port_payload(&mut stream).await?;
             parse_forward_port(&port_str)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB TCP forward timed out."))?
+        self.within(fut, timeout, "ADB TCP forward timed out.").await
     }
 
     /// Remove a host loopback forward `tcp:<local_port>` over TCP 5037.
@@ -1281,9 +1294,7 @@ impl AdbServerRpc {
             let _ = read_adb_status(&mut stream).await;
             Ok::<(), ProtocolError>(())
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB killforward timed out."))?
+        self.within(fut, timeout, "ADB killforward timed out.").await
     }
 
     /// Wireless Debugging pairing via `host:pair:<code>:<host:port>` (the pairing code stays
@@ -1350,9 +1361,7 @@ impl AdbServerRpc {
             let _ = stream.read_to_end(&mut rest).await;
             Ok::<String, ProtocolError>(String::from_utf8_lossy(&rest).trim().to_string())
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB reconnect-offline timed out."))?
+        self.within(fut, timeout, "ADB reconnect-offline timed out.").await
     }
 
     /// Block (server-side, event-driven) until `serial` (or any device) reaches `state`
@@ -1393,9 +1402,7 @@ impl AdbServerRpc {
             read_adb_status(&mut stream).await?;
             Ok::<TcpStream, ProtocolError>(stream)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB track-devices timed out."))?
+        self.within(fut, timeout, "ADB track-devices timed out.").await
     }
 
     /// Open a `sync:` file-transfer session on `serial`.
@@ -1416,9 +1423,7 @@ impl AdbServerRpc {
             let _ = sync_quit(&mut s).await;
             Ok::<SyncStat, ProtocolError>(st)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB sync STAT timed out."))?
+        self.within(fut, timeout, "ADB sync STAT timed out.").await
     }
 
     /// Upload `data` to `remote_path` with POSIX `mode` over `sync:` `SEND`.
@@ -1440,9 +1445,7 @@ impl AdbServerRpc {
             let _ = sync_quit(&mut s).await;
             Ok::<(), ProtocolError>(())
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB sync SEND timed out."))?
+        self.within(fut, timeout, "ADB sync SEND timed out.").await
     }
 
     /// Download `remote_path` over `sync:` `RECV` into memory (capped at `max_bytes`).
@@ -1460,9 +1463,7 @@ impl AdbServerRpc {
             let _ = sync_quit(&mut s).await;
             Ok::<Vec<u8>, ProtocolError>(sink)
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| ProtocolError::coded("ADB_TIMEOUT", "ADB sync RECV timed out."))?
+        self.within(fut, timeout, "ADB sync RECV timed out.").await
     }
 }
 
@@ -1551,20 +1552,20 @@ pub struct PushReport {
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    p.is_file()
+        && {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(p)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
 }
 
 /// Ordered `adb` discovery candidates after PATH: `/opt/homebrew/bin/adb` >
@@ -2229,20 +2230,26 @@ impl AdbClient {
 
     /// Cached `host-serial:<serial>:features` list (queried once per serial).
     pub async fn device_features(&self, serial: &str) -> Option<Vec<String>> {
+        self.device_features_result(serial).await.ok()
+    }
+
+    /// Cached `host-serial:<serial>:features` list; the raw probe error is
+    /// preserved (unlike [`Self::device_features`]) so callers can apply
+    /// [`rpc_error_allows_cli_fallback`] to the real cause.
+    pub async fn device_features_result(
+        &self,
+        serial: &str,
+    ) -> ProtocolResult<Vec<String>> {
         if let Ok(meta) = self.meta.lock() {
             if let Some(f) = meta.features.get(serial) {
-                return Some(f.clone());
+                return Ok(f.clone());
             }
         }
-        let feats = self
-            .rpc
-            .features(serial, Duration::from_secs(3))
-            .await
-            .ok()?;
+        let feats = self.rpc.features(serial, Duration::from_secs(3)).await?;
         if let Ok(mut meta) = self.meta.lock() {
             meta.features.insert(serial.to_string(), feats.clone());
         }
-        Some(feats)
+        Ok(feats)
     }
 
     /// Returns `true` when the device advertises `feature` (unknown -> `false`).
@@ -2258,11 +2265,17 @@ impl AdbClient {
         cmd: &str,
         timeout: Duration,
     ) -> ProtocolResult<ShellV2Output> {
-        let v2_supported = self
-            .device_features(serial)
-            .await
-            .map(|f| f.iter().any(|x| x == "shell_v2"))
-            .unwrap_or(true);
+        // Cached features probe. On a cache miss the probe error must
+        // propagate verbatim when it proves the request never reached the
+        // device (server unreachable): returning it here enables CLI
+        // fallback in `shell_output_once`, instead of re-attempting
+        // shell_v2/shell_v1 against a proven-dead server and masking the
+        // cause behind a synthesized ADB_TIMEOUT.
+        let v2_supported = match self.device_features_result(serial).await {
+            Ok(feats) => feats.iter().any(|x| x == "shell_v2"),
+            Err(err) if rpc_error_allows_cli_fallback(&err) => return Err(err),
+            Err(_) => true,
+        };
         if v2_supported {
             match self.rpc.shell_v2(serial, cmd, timeout).await {
                 // `FAIL` on the service request: shell,v2 unsupported -> try legacy `shell:`.

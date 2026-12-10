@@ -13,6 +13,9 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use agent_android_core::{
     DEFAULT_BLOCKED_PACKAGE_PREFIXES, blocked_packages_from_env, escape_html,
 };
@@ -324,10 +327,12 @@ pub fn is_valid_image_data_url(url: &str) -> bool {
         return false;
     };
 
-    !payload.is_empty()
-        && payload
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    if payload.is_empty() {
+        return false;
+    }
+    // Require canonical padded STANDARD base64 (what the screenshot pipeline emits):
+    // alphabet alone would accept `===`, single chars, and mid-payload padding.
+    STANDARD.decode(payload).is_ok_and(|d| !d.is_empty())
 }
 
 /// Build the MCP `resources/read` content payload for `ui://agent-android/live-mirror`.
@@ -540,7 +545,7 @@ mod tests {
             width: 1080,
             height: 2400,
             captured_at_epoch_ms: now_ms,
-            expires_at_epoch_ms: now_ms + 5_000,
+            expires_at_epoch_ms: now_ms.saturating_add(5_000),
         }
     }
 
@@ -824,4 +829,121 @@ mod tests {
             (true, Some("sensitive_app".to_string()))
         );
     }
+    // ----- hardening: edge / boundary -----
+
+    #[test]
+    fn image_data_url_requires_canonical_base64() {
+        for good in [
+            "data:image/png;base64,iVBORw0KGgo=",
+            "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+            "data:image/png;base64,QUJD",
+            "data:image/png;base64,QQ==",
+            "data:image/png;base64,QUI=",
+        ] {
+            assert!(is_valid_image_data_url(good), "good: {good}");
+        }
+        for bad in [
+            "",
+            "data:image/png;base64,",
+            "data:image/png;base64,Q",
+            "data:image/png;base64,QQ",
+            "data:image/png;base64,== selecting",
+            "data:image/png;base64,====",
+            "data:image/png;base64,QQ==QQ==",
+            "data:image/png;base64,QUJD====",
+            "data:image/png;base64,QUJD\n",
+            "data:image/png;base64,QUJD ",
+            "data:image/png;base64,QU-J",
+            "data:image/png;base64,QU_J",
+            "data:image/png;base64,QUJD####",
+            "data:image/gif;base64,QUJD",
+            "data:image/png;BASE64,QUJD",
+            "DATA:image/png;base64,QUJD",
+            "data:image/png;base64,QUJD\" onerror=\"x",
+        ] {
+            assert!(!is_valid_image_data_url(bad), "bad: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn frame_lease_overflow_and_zero_ttl_boundaries() {
+        // Zero TTL: nothing is ever leased (fail closed), frame scrubbed.
+        let mgr = FrameLeaseManager::with_ttl_ms(0);
+        let mut frame = sample_png_frame(1_000);
+        mgr.lease_frame(frame.clone(), 1_000);
+        assert_eq!(mgr.current_frame(1_000), None);
+        frame.data_url = Some("data:image/png;base64,SECRET".into());
+        let mgr2 = FrameLeaseManager::with_ttl_ms(0);
+        mgr2.lease_frame(frame, 1_000);
+        assert_eq!(mgr2.current_frame(1_000), None);
+
+        // u64::MAX timestamps saturate instead of wrapping/panicking.
+        let mgr3 = FrameLeaseManager::new();
+        let mut big = sample_png_frame(u64::MAX - 10);
+        big.expires_at_epoch_ms = u64::MAX;
+        mgr3.lease_frame(big, u64::MAX - 10);
+        // Still within lease at capture time.
+        assert!(mgr3.current_frame(u64::MAX - 10).is_some());
+        // At u64::MAX the lease (expires clamped to <= MAX) is expired.
+        assert_eq!(mgr3.current_frame(u64::MAX), None);
+
+        // Explicit expiry far in the future clamps to now + ttl.
+        let mgr4 = FrameLeaseManager::with_ttl_ms(5_000);
+        let mut far = sample_png_frame(1_000);
+        far.expires_at_epoch_ms = u64::MAX;
+        mgr4.lease_frame(far, 1_000);
+        let cur = mgr4.current_frame(1_000).unwrap();
+        assert_eq!(cur.expires_at_epoch_ms, 6_000);
+        assert_eq!(mgr4.current_frame(5_999).unwrap().expires_at_epoch_ms, 6_000);
+        assert_eq!(mgr4.current_frame(6_000), None);
+    }
+
+    #[test]
+    fn curtain_gate_empty_prefixes_and_unicode_packages() {
+        let gate = PrivacyCurtainGate::new(vec!["".into(), "   ".into()]);
+        assert!(!gate.is_blocked_package("com.example.app"));
+        assert!(!gate.is_blocked_package(""));
+        assert!(!gate.is_blocked_package("   "));
+        let gate2 = PrivacyCurtainGate::new(vec!["COM.BANK.".into()]);
+        assert!(gate2.is_blocked_package("com.bank.app"));
+        assert!(gate2.is_blocked_package("  Com.Bank.App  "));
+        assert!(!gate2.is_blocked_package("\u{1f600}.bank"));
+        assert!(!gate2.is_blocked_package("com.bank")); // prefix needs trailing dot
+        // Empty/whitespace package evaluates to no curtain.
+        assert_eq!(gate2.evaluate(false, false, false, false, Some("")), (false, None));
+        assert_eq!(gate2.evaluate(false, false, false, false, Some("   ")), (false, None));
+        assert_eq!(gate2.evaluate(false, false, false, false, None), (false, None));
+    }
+
+    #[test]
+    fn render_html_unicode_label_and_oversized_dimensions_do_not_panic() {
+        let mut frame = sample_png_frame(1_000);
+        frame.width = u32::MAX;
+        frame.height = u32::MAX;
+        let html = render_live_mirror_resource_html(Some(&frame), "  \u{1f600} Phone \u{00e9}  ");
+        assert!(html.contains("4294967295x4294967295"));
+        assert!(html.contains('\u{1f600}'));
+        // Whitespace-only label falls back to the default name.
+        let blank = render_live_mirror_resource_html(None, "   ");
+        assert!(blank.contains("Android device"));
+        let empty = render_live_mirror_resource_html(None, "");
+        assert!(empty.contains("Android device"));
+    }
+
+    #[test]
+    fn leased_frame_serde_roundtrip_preserves_fields() {
+        let frame = sample_png_frame(1_000);
+        let text = serde_json::to_string(&frame).unwrap();
+        let back: LeasedFrame = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, frame);
+        // Missing optional fields default via explicit construction in sibling tests;
+        // here: curtain frame with None url roundtrips too.
+        let mut none_frame = sample_png_frame(0);
+        none_frame.data_url = None;
+        none_frame.curtain_active = true;
+        let text2 = serde_json::to_string(&none_frame).unwrap();
+        let back2: LeasedFrame = serde_json::from_str(&text2).unwrap();
+        assert_eq!(back2, none_frame);
+    }
+
 }

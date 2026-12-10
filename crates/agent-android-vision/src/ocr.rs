@@ -30,16 +30,20 @@ impl BBox {
     }
 
     pub fn x2(&self) -> i32 {
-        self.x + self.width
+        self.x.saturating_add(self.width)
     }
 
     pub fn y2(&self) -> i32 {
-        self.y + self.height
+        self.y.saturating_add(self.height)
     }
 
     pub fn center(&self) -> (i32, i32) {
-        (self.x + self.width / 2, self.y + self.height / 2)
+        (
+            self.x.saturating_add(self.width / 2),
+            self.y.saturating_add(self.height / 2),
+        )
     }
+
 
     pub fn area(&self) -> i64 {
         i64::from(self.width.max(0)) * i64::from(self.height.max(0))
@@ -527,8 +531,8 @@ pub fn run_ocr_cached_with_engine(
             cropped.write_to(&mut Cursor::new(&mut crop_png), ImageFormat::Png)?;
             let mut elems = engine.extract(&crop_png, lang)?;
             for el in &mut elems {
-                el.bounds.x += cx1 as i32;
-                el.bounds.y += cy1 as i32;
+                el.bounds.x = el.bounds.x.saturating_add(cx1 as i32);
+                el.bounds.y = el.bounds.y.saturating_add(cy1 as i32);
                 el.center = el.bounds.center();
             }
             elems
@@ -860,5 +864,24 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             let c = el.confidence.unwrap();
             assert!((0.0..=1.0).contains(&c), "out-of-range confidence {c}");
         }
+    }
+
+    #[test]
+    fn bbox_saturates_and_tsv_handles_garbage() {
+        let b = BBox::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+        assert_eq!(b.x2(), i32::MAX);
+        assert_eq!(b.y2(), i32::MAX);
+        assert_eq!(b.center(), (i32::MAX, i32::MAX));
+        assert!(b.area() > 0);
+        let n = BBox::new(i32::MIN, i32::MIN, 10, 10);
+        assert_eq!(n.x2(), i32::MIN + 10);
+        assert_eq!(BBox::new(0, 0, 0, 0).iou(&b), 0.0);
+        assert_eq!(parse_tesseract_tsv("", 0.0).len(), 0);
+        assert_eq!(parse_tesseract_tsv("only header", 0.0).len(), 0);
+        assert_eq!(parse_tesseract_tsv("\u{2603}\tgarbage\n5\t1\t1\t1\t1\t1\tx\ty\tz\tw\tNaN\t😀", 0.0).len(), 0);
+        let nb = normalized_bbox_to_pixels(f64::NAN, f64::NAN, f64::NAN, f64::NAN, 100, 100);
+        let _ = (nb.x, nb.width);
+        let inf = normalized_bbox_to_pixels(1e30, -1e30, 1e30, 1e30, u32::MAX, u32::MAX);
+        let _ = (inf.x, inf.width);
     }
 }

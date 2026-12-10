@@ -408,6 +408,22 @@ fn parse_repl_act(
         }
     };
 
+    // Finite-only float parsing: Rust's `f64::from_str` accepts `NaN`/`inf`, which must
+    // never reach device actuation as coordinates/dimensions.
+    let parse_finite = |k: &str, v: &str| -> CoreResult<f64> {
+        let n: f64 = v.parse().map_err(|_| {
+            CoreError::coded("INVALID_PARAMS", format!("Invalid numeric {k}='{v}'."))
+        })?;
+        if n.is_finite() {
+            Ok(n)
+        } else {
+            Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Invalid numeric {k}='{v}' (must be finite)."),
+            ))
+        }
+    };
+
     let mut positional: Vec<String> = Vec::new();
     for tok in &args[1..] {
         if let Some((raw_k, v)) = tok.split_once('=') {
@@ -421,44 +437,17 @@ fn parse_repl_act(
                 continue;
             }
             match k.to_ascii_lowercase().as_str() {
-                "x" => {
-                    act.x = Some(v.parse().map_err(|_| {
-                        CoreError::coded("INVALID_PARAMS", format!("Invalid numeric x='{v}'."))
-                    })?);
-                }
-                "y" => {
-                    act.y = Some(v.parse().map_err(|_| {
-                        CoreError::coded("INVALID_PARAMS", format!("Invalid numeric y='{v}'."))
-                    })?);
-                }
-                "x2" => {
-                    act.x2 = Some(v.parse().map_err(|_| {
-                        CoreError::coded("INVALID_PARAMS", format!("Invalid numeric x2='{v}'."))
-                    })?);
-                }
-                "y2" => {
-                    act.y2 = Some(v.parse().map_err(|_| {
-                        CoreError::coded("INVALID_PARAMS", format!("Invalid numeric y2='{v}'."))
-                    })?);
-                }
+                "x" => act.x = Some(parse_finite("x", v)?),
+                "y" => act.y = Some(parse_finite("y", v)?),
+                "x2" => act.x2 = Some(parse_finite("x2", v)?),
+                "y2" => act.y2 = Some(parse_finite("y2", v)?),
                 "ref" => act.element_ref = Some(v.to_string()),
                 "selector" => act.selector = Some(Value::String(v.to_string())),
                 "label" => act.label = Some(v.to_string()),
                 "text" => act.text = Some(v.to_string()),
                 "direction" => act.direction = Some(v.to_string()),
-                "duration" => {
-                    act.duration = Some(v.parse().map_err(|_| {
-                        CoreError::coded(
-                            "INVALID_PARAMS",
-                            format!("Invalid numeric duration='{v}'."),
-                        )
-                    })?);
-                }
-                "hold" => {
-                    act.hold = Some(v.parse().map_err(|_| {
-                        CoreError::coded("INVALID_PARAMS", format!("Invalid numeric hold='{v}'."))
-                    })?);
-                }
+                "duration" => act.duration = Some(parse_finite("duration", v)?),
+                "hold" => act.hold = Some(parse_finite("hold", v)?),
                 "count" => {
                     act.count = Some(v.parse().map_err(|_| {
                         CoreError::coded("INVALID_PARAMS", format!("Invalid integer count='{v}'."))
@@ -468,19 +457,8 @@ fn parse_repl_act(
                 "button" => act.button = Some(v.to_string()),
                 "package" => act.package = Some(v.to_string()),
                 "uri" => act.uri = Some(v.to_string()),
-                "value" => {
-                    act.value = Some(v.parse().map_err(|_| {
-                        CoreError::coded("INVALID_PARAMS", format!("Invalid numeric value='{v}'."))
-                    })?);
-                }
-                "percent" => {
-                    act.percent = Some(v.parse().map_err(|_| {
-                        CoreError::coded(
-                            "INVALID_PARAMS",
-                            format!("Invalid numeric percent='{v}'."),
-                        )
-                    })?);
-                }
+                "value" => act.value = Some(parse_finite("value", v)?),
+                "percent" => act.percent = Some(parse_finite("percent", v)?),
                 "display_id" | "display-id" => {
                     act.display_id = Some(v.parse().map_err(|_| {
                         CoreError::coded(
@@ -808,5 +786,110 @@ mod tests {
         assert!(parsed.clear);
         assert!(parsed.submit);
         assert_eq!(parsed.approval_token.as_deref(), Some("tok-123"));
+    }
+
+    // ----- hardening: synthetic boundary / fuzz-shaped cases -----
+
+    #[test]
+    fn tokenizer_edges_and_errors() {
+        assert_eq!(split_repl_tokens("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_repl_tokens("   ").unwrap(), Vec::<String>::new());
+        assert_eq!(split_repl_tokens("# comment only").unwrap(), Vec::<String>::new());
+        assert_eq!(split_repl_tokens("a b\tc").unwrap(), ["a", "b", "c"]);
+        assert_eq!(split_repl_tokens(r#"say "hello world""#).unwrap(), ["say", "hello world"]);
+        assert_eq!(split_repl_tokens("say 'it is'").unwrap(), ["say", "it is"]);
+        assert_eq!(split_repl_tokens(r"say a\ b").unwrap(), ["say", "a b"]);
+        assert_eq!(split_repl_tokens("act tap @e1 # note").unwrap(), ["act", "tap", "@e1"]);
+        assert_eq!(split_repl_tokens("a#b").unwrap(), ["a#b"], "mid-token # is literal");
+        assert_eq!(split_repl_tokens("앱 버튼").unwrap(), ["앱", "버튼"]);
+        assert_eq!(split_repl_tokens("''").unwrap(), [""]);
+        assert!(split_repl_tokens("\"unterminated").is_err());
+        assert!(split_repl_tokens("'unterminated").is_err());
+        assert!(split_repl_tokens("trailing\\").is_err());
+        // Round-trip: tokenizing must never reorder or drop unquoted words.
+        let line = "observe --som --grid --display-id 4294967295";
+        assert_eq!(split_repl_tokens(line).unwrap().join(" "), line);
+    }
+
+    #[test]
+    fn parse_repl_act_rejects_bad_numbers_and_unknown_keys() {
+        let bad = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            parse_repl_act(&owned, None, None)
+        };
+        for args in [
+            &[][..],
+            &["tap", "x=abc"][..],
+            &["tap", "y="][..],
+            &["tap", "x=NaN"][..],
+            &["tap", "x=inf"][..],
+            &["tap", "duration=-inf"][..],
+            &["tap", "percent=NaN"][..],
+            &["tap", "count=-1"][..],
+            &["tap", "display_id=-2"][..],
+            &["tap", "bogus_key=1"][..],
+            &["tap", "--bogus"][..],
+            &["type", "clear=maybe"][..],
+        ] {
+            assert!(bad(args).is_err(), "args={args:?}");
+        }
+        // Empty action name and whitespace-only action are errors via core validation
+        // downstream; the parser itself must at least not panic on them.
+        let _ = bad(&[""]);
+        let _ = bad(&["   "]);
+        // Boundaries that must parse.
+        let ok = bad(&["tap", "x=0", "y=4294967295"]).unwrap();
+        assert_eq!(ok.x, Some(0.0));
+        assert_eq!(ok.y, Some(4294967295.0));
+        let big = bad(&["tap", "display_id=4294967295"]).unwrap();
+        assert_eq!(big.display_id, Some(u32::MAX));
+        assert!(bad(&["tap", "display_id=4294967296"]).is_err(), "u32 overflow must error");
+        // Unicode positional text survives verbatim.
+        let typed = bad(&["type", "한글 텍스트"]).unwrap();
+        assert_eq!(typed.action, "type_text");
+        assert_eq!(typed.text.as_deref(), Some("한글 텍스트"));
+        // Non-finite float spellings are rejected before they can become coordinates.
+        assert!(bad(&["tap", "x=NaN"]).is_err());
+        assert!(bad(&["tap", "x=1e999"]).is_err(), "overflow-to-inf must error");
+        // Finite but huge magnitudes still parse (range checks live in core actuation).
+        let huge = bad(&["tap", "x=999999999999999999999999"]).unwrap();
+        assert!(huge.x.is_some_and(f64::is_finite));
+    }
+
+    #[tokio::test]
+    async fn repl_dispatch_rejects_malformed_flags_without_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(true, false, false, None, Some(tmp.path())));
+        let run = |line: &'static str| {
+            let client = Arc::clone(&client);
+            async move {
+                let mut reader = BufReader::new(line.as_bytes());
+                let mut out = Vec::new();
+                run_repl_io(client, None, None, &mut reader, &mut out).await.unwrap();
+                String::from_utf8(out).unwrap()
+            }
+        };
+        // Missing option values and invalid integers are JSON errors, never panics.
+        for (line, needle) in [
+            ("observe --display-id\nquit\n", "\"INVALID_PARAMS\""),
+            ("observe --display-id abc\nquit\n", "\"INVALID_PARAMS\""),
+            ("observe --display-id -1\nquit\n", "\"INVALID_PARAMS\""),
+            ("observe --display-id 4294967296\nquit\n", "\"INVALID_PARAMS\""),
+            ("flow --var\nquit\n", "\"INVALID_PARAMS\""),
+            ("flow --var NOEQUALS f.yaml\nquit\n", "\"INVALID_PARAMS\""),
+            ("find\nquit\n", "\"INVALID_PARAMS\""),
+            ("act\nquit\n", "\"INVALID_PARAMS\""),
+            ("boguscmd\nquit\n", "\"UNKNOWN_COMMAND\""),
+            ("journal notanumber\nquit\n", "\"ok\":true"),
+            ("journal 0\nquit\n", "\"ok\":true"),
+            ("journal 99999999999999999999\nquit\n", "\"ok\":true"),
+        ] {
+            let text = run(line).await;
+            assert!(text.contains(needle), "line={line:?} needle={needle} text={text}");
+        }
+        // Unterminated quote surfaces as INVALID_PARAMS and the loop continues.
+        let text = run("status \"oops\nstatus\nquit\n").await;
+        assert!(text.contains("\"INVALID_PARAMS\""), "{text}");
+        assert!(text.contains("com.android.settings"), "{text}");
     }
 }

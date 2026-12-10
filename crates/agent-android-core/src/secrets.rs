@@ -441,18 +441,24 @@ impl InMemorySecretProvider {
 
     pub fn insert(&self, alias: impl Into<String>, value: impl Into<String>) -> CoreResult<()> {
         let valid = validate_secret_alias(&alias.into())?.to_string();
-        self.entries.lock().unwrap().insert(valid, value.into());
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(valid, value.into());
         Ok(())
     }
 
     pub fn remove(&self, alias: &str) {
-        self.entries.lock().unwrap().remove(alias.trim());
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(alias.trim());
     }
 }
 
 impl Drop for InMemorySecretProvider {
     fn drop(&mut self) {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         for (_, val) in map.drain() {
             drop(ZeroizingSecret::new(val));
         }
@@ -466,7 +472,7 @@ impl SecretProvider for InMemorySecretProvider {
 
     fn resolve(&self, alias: &str) -> CoreResult<ZeroizingSecret> {
         let clean = validate_secret_alias(alias)?;
-        let guard = self.entries.lock().unwrap();
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let val = guard.get(clean).ok_or_else(|| {
             CoreError::policy(
                 "SECRET_NOT_FOUND",

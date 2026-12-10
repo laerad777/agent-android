@@ -98,7 +98,7 @@ impl AndroidClient {
             let ax_nodes = self
                 .last_obs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|o| o.ax_nodes.clone())
                 .unwrap_or_default();
@@ -319,7 +319,7 @@ impl AndroidClient {
             collect_required_probes(&a.condition, &mut probes);
         }
         let (baseline_sha, baseline_obs_id) = {
-            let guard = self.last_obs.lock().unwrap();
+            let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.as_ref().map(|o| o.sha256.clone()),
                 guard.as_ref().map(|o| o.observation_id.clone()),
@@ -376,7 +376,7 @@ impl AndroidClient {
         }
 
         let (mut baseline_sha, mut baseline_obs_id) = {
-            let guard = self.last_obs.lock().unwrap();
+            let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.as_ref().map(|o| o.sha256.clone()),
                 guard.as_ref().map(|o| o.observation_id.clone()),
@@ -419,7 +419,7 @@ impl AndroidClient {
             let ax_nodes = self
                 .last_obs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|o| o.ax_nodes.clone())
                 .unwrap_or_default();

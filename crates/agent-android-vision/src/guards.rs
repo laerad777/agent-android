@@ -210,4 +210,16 @@ mod tests {
         assert!(!is_blank_rgb24(&[], 0, 0));
         assert!(!is_blank_rgb24(&[0u8; 10], 64, 64));
     }
+
+    #[test]
+    fn guards_never_panic_on_extremes() {
+        assert!(!is_blank_rgb24(&[], u32::MAX, u32::MAX));
+        assert!(!is_blank_rgb24(&[0u8; 3], u32::MAX, 1));
+        assert!(!is_blank_rgb24(&vec![255u8; 300], 10, 10));
+        assert!(is_blank_rgb24(&vec![0u8; 300], 10, 10));
+        assert!(!is_blank_screenshot(&[0x89, b'P', b'N', b'G']));
+        assert!(!visual_top_banner_hint(&png(RgbaImage::from_pixel(200, 300, Rgba([0, 0, 0, 255])))).unwrap());
+        assert!(visual_top_banner_hint(b"garbage").is_err());
+        assert!(visual_top_banner_hint(&[]).is_err());
+    }
 }

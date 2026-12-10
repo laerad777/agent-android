@@ -225,7 +225,7 @@ impl SettingsJournal {
         orig_stay: Option<String>,
         orig_timeout: Option<String>,
     ) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         let entry = jf.devices.entry(serial.to_string()).or_default();
@@ -241,7 +241,7 @@ impl SettingsJournal {
 
     /// Clear keep-awake entries after restoring them cleanly.
     pub fn clear_keep_awake(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -253,7 +253,7 @@ impl SettingsJournal {
 
     /// Clear only `stay_on_while_plugged_in` after restoring it cleanly.
     pub fn clear_stay_on_while_plugged_in(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -264,7 +264,7 @@ impl SettingsJournal {
 
     /// Clear only `screen_off_timeout` after restoring it cleanly.
     pub fn clear_screen_off_timeout(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -275,7 +275,7 @@ impl SettingsJournal {
 
     /// Record original `zen_mode` value if not already snapshotted for `serial`.
     pub fn record_zen_mode(&self, serial: &str, orig_zen: String) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         let entry = jf.devices.entry(serial.to_string()).or_default();
@@ -288,7 +288,7 @@ impl SettingsJournal {
 
     /// Clear `zen_mode` snapshot after restoring DND cleanly.
     pub fn clear_zen_mode(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -304,7 +304,7 @@ impl SettingsJournal {
         orig_accel: Option<String>,
         orig_user_rot: Option<String>,
     ) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         let entry = jf.devices.entry(serial.to_string()).or_default();
@@ -320,7 +320,7 @@ impl SettingsJournal {
 
     /// Clear rotation entries after restoring them cleanly.
     pub fn clear_rotation(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -332,7 +332,7 @@ impl SettingsJournal {
 
     /// Clear only `accelerometer_rotation` after restoring it cleanly.
     pub fn clear_accelerometer_rotation(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -343,7 +343,7 @@ impl SettingsJournal {
 
     /// Clear only `user_rotation` after restoring it cleanly.
     pub fn clear_user_rotation(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -354,7 +354,7 @@ impl SettingsJournal {
 
     /// Record original `secure/default_input_method` if not already snapshotted for `serial`.
     pub fn record_default_input_method(&self, serial: &str, orig_ime: String) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         let entry = jf.devices.entry(serial.to_string()).or_default();
@@ -367,7 +367,7 @@ impl SettingsJournal {
 
     /// Clear `default_input_method` entry after restoring it cleanly.
     pub fn clear_default_input_method(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -382,7 +382,7 @@ impl SettingsJournal {
         serial: &str,
         orig_heads_up: Option<String>,
     ) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         let entry = jf.devices.entry(serial.to_string()).or_default();
@@ -395,7 +395,7 @@ impl SettingsJournal {
 
     /// Clear `heads_up_notifications_enabled` entry after restoring it cleanly.
     pub fn clear_heads_up_notifications(&self, serial: &str) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -407,7 +407,7 @@ impl SettingsJournal {
     /// Record that `display_id` power was turned OFF so `sleep_session`/`recover_orphaned_settings`
     /// always restores it to `power_on = true` (`POWER_MODE_NORMAL`).
     pub fn record_display_power(&self, serial: &str, display_id: u32) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         let entry = jf.devices.entry(serial.to_string()).or_default();
@@ -421,7 +421,7 @@ impl SettingsJournal {
 
     /// Clear `display_id` (or all display IDs if `None`) from `display_power_off` once restored.
     pub fn clear_display_power(&self, serial: &str, display_id: Option<u32>) -> CoreResult<()> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         let mut jf = self.load_locked()?;
         if let Some(entry) = jf.devices.get_mut(serial) {
@@ -445,7 +445,7 @@ impl SettingsJournal {
     /// Take all orphaned snapshots from disk (used on crash recovery or `sleep_session`).
     /// Never wipes the on-disk file if loading/parsing fails.
     pub fn take_all(&self) -> Vec<(String, DeviceSettingsSnapshot)> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(_fl) = self.acquire_file_lock() else {
             return Vec::new();
         };
@@ -467,7 +467,7 @@ impl SettingsJournal {
 
     /// Peek pending snapshots without clearing, propagating I/O or JSON parse errors.
     pub fn try_pending(&self) -> CoreResult<BTreeMap<String, DeviceSettingsSnapshot>> {
-        let _g = self.guard.lock().unwrap();
+        let _g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let _fl = self.acquire_file_lock()?;
         Ok(self.load_locked()?.devices)
     }

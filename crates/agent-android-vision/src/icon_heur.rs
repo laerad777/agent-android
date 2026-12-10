@@ -526,7 +526,12 @@ pub fn render_procedural_glyph(
     fg: [u8; 3],
     bg: [u8; 3],
 ) -> Option<RgbImage> {
-    let prims = glyph_prims(label, stroke.clamp(0.4, 2.2))?;
+    let stroke = if stroke.is_finite() {
+        stroke.clamp(0.4, 2.2)
+    } else {
+        1.0
+    };
+    let prims = glyph_prims(label, stroke)?;
     let size = size.clamp(8, 1024);
     let mask = rasterize(&prims, size as usize, 0.14, if size >= 96 { 3 } else { 4 });
     let mut img = RgbImage::from_pixel(size, size, Rgb(bg));
@@ -1219,13 +1224,21 @@ fn is_icon_like_role(role: &str) -> bool {
 }
 
 fn crop_with_padding(img: &RgbImage, b: BBox, pad_ratio: f32) -> Option<RgbImage> {
-    let (iw, ih) = (img.width() as i32, img.height() as i32);
-    let px = (b.width as f32 * pad_ratio).round() as i32;
-    let py = (b.height as f32 * pad_ratio).round() as i32;
-    let x1 = (b.x - px).clamp(0, iw);
-    let y1 = (b.y - py).clamp(0, ih);
-    let x2 = (b.x2() + px).clamp(0, iw);
-    let y2 = (b.y2() + py).clamp(0, ih);
+    let (iw, ih) = (
+        img.width().min(i32::MAX as u32) as i32,
+        img.height().min(i32::MAX as u32) as i32,
+    );
+    let pad = if pad_ratio.is_finite() {
+        pad_ratio.max(0.0)
+    } else {
+        0.0
+    };
+    let px = ((b.width as f32 * pad).round() as i32).clamp(0, iw.max(0));
+    let py = ((b.height as f32 * pad).round() as i32).clamp(0, ih.max(0));
+    let x1 = b.x.saturating_sub(px).clamp(0, iw);
+    let y1 = b.y.saturating_sub(py).clamp(0, ih);
+    let x2 = b.x2().saturating_add(px).clamp(0, iw);
+    let y2 = b.y2().saturating_add(py).clamp(0, ih);
     if x2 - x1 < 6 || y2 - y1 < 6 {
         return None;
     }
@@ -1663,5 +1676,20 @@ mod tests {
             embedding: vec![1.0],
         }];
         assert!(write_prototypes_json(&path, &empty_label).is_err());
+    }
+
+    #[test]
+    fn glyph_render_and_classify_handle_extremes() {
+        for stroke in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 1e30] {
+            assert!(render_procedural_glyph("search", 32, stroke, [0, 0, 0], [255, 255, 255]).is_some());
+        }
+        assert!(render_procedural_glyph("\u{2603}", 32, 1.0, [0, 0, 0], [255, 255, 255]).is_none());
+        assert!(render_procedural_glyph("", 32, 1.0, [0, 0, 0], [255, 255, 255]).is_none());
+        assert_eq!(render_procedural_glyph("search", 0, 1.0, [0, 0, 0], [255, 255, 255]).unwrap().dimensions(), (8, 8));
+        assert_eq!(render_procedural_glyph("search", u32::MAX, 1.0, [0, 0, 0], [255, 255, 255]).unwrap().dimensions(), (1024, 1024));
+        let blank = image::RgbImage::from_pixel(32, 32, image::Rgb([255, 255, 255]));
+        assert!(classify_glyph(&blank, 0.5, 0.0).is_none());
+        assert!(propose_icon_boxes(&image::RgbImage::new(0, 0), &[]).is_empty());
+        assert!(propose_icon_boxes(&blank, &[BBox::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX)]).len() <= crate::icon_heur::MAX_PROPOSED_ICON_BOXES);
     }
 }

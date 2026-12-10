@@ -460,7 +460,9 @@ pub fn merge_script_boundary_items(
                 && gap <= max_gap_ratio.max(0.0) * h
                 && vertical_overlap_ratio(&ctb.bounds, &tb.bounds) >= 0.6;
             if !mergeable {
-                out.push(cur.take().expect("current fragment present"));
+                if let Some(prev) = cur.take() {
+                    out.push(prev);
+                }
                 cur = Some((*tb, dec.clone()));
                 continue;
             }
@@ -1024,7 +1026,9 @@ pub(crate) fn run_f32(
     dims: [usize; 4],
     data: Vec<f32>,
 ) -> VisionResult<(Vec<usize>, Vec<f32>)> {
-    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = session
+        .lock()
+        .map_err(|e| VisionError::LockPoisoned(format!("ONNX OCR session poisoned: {e}")))?;
     let input = ort::value::Tensor::from_array((dims, data))
         .map_err(|e| VisionError::Backend(format!("ONNX input tensor creation failed: {e}")))?;
     let outputs = session
@@ -1888,5 +1892,19 @@ mod tests {
         assert!(!low_res.matched, "0.35 hit must fail min_confidence=0.95");
         let high_res = crate::dag::execute_vision_dag(&dag, "high", &png, &els, 4).unwrap();
         assert!(high_res.matched, "0.96 hit must pass min_confidence=0.95");
+    }
+
+    #[test]
+    fn onnx_ocr_preprocess_rejects_degenerate() {
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 10, 10]));
+        assert!(preprocess_crnn_crop(&img, BBox::new(100, 100, 0, 0)).is_err());
+        assert!(preprocess_crnn_crop(&img, BBox::new(i32::MAX, i32::MAX, 5, 5)).is_err());
+        assert!(decode_dbnet_prob_map(&[], 0, 0, 100, 100, &DbnetDecodeOptions::default()).is_err());
+        assert!(decode_dbnet_prob_map(&[0.0f32; 4], 2, 2, 0, 0, &DbnetDecodeOptions::default()).unwrap().is_empty());
+        let nan_prob = vec![f32::NAN; 16];
+        let _ = decode_dbnet_prob_map(&nan_prob, 4, 4, 100, 100, &DbnetDecodeOptions::default());
+        let _ = split_wide_component_x(&[], 0, 0, 0, 0, 10, 10, 2.0, 0.5);
+        let _ = split_wide_component_x(&[f32::NAN; 100], 10, 10, 5, 5, 2, 2, f32::NAN, f32::NAN);
+        assert_eq!(border_median_rgb(&image::RgbImage::new(0, 0)), [127, 127, 127]);
     }
 }

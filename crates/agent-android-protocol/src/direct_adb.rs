@@ -2270,10 +2270,9 @@ impl AsyncWrite for DirectAdbStream {
                     notify.notified().await;
                 }));
             }
-            let fut = self
-                .write_waiter
-                .as_mut()
-                .expect("write_waiter initialized");
+            let Some(fut) = self.write_waiter.as_mut() else {
+                return Poll::Pending;
+            };
             match fut.as_mut().poll(cx) {
                 Poll::Pending => {
                     if self.remote_closed.load(Ordering::Acquire)

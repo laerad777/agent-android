@@ -245,12 +245,23 @@ impl Default for SomOptions {
 /// Edges are rounded independently (so adjacent boxes stay adjacent) and the result keeps a
 /// minimum extent of `1px` when the source was non-empty.
 pub fn scale_bbox(b: BBox, sx: f64, sy: f64) -> BBox {
-    let x0 = (f64::from(b.x) * sx).round() as i32;
-    let y0 = (f64::from(b.y) * sy).round() as i32;
-    let x1 = (f64::from(b.x2()) * sx).round() as i32;
-    let y1 = (f64::from(b.y2()) * sy).round() as i32;
-    let mut w = x1 - x0;
-    let mut h = y1 - y0;
+    fn conv(v: f64) -> i32 {
+        if v.is_nan() {
+            0
+        } else if v <= f64::from(i32::MIN) {
+            i32::MIN
+        } else if v >= f64::from(i32::MAX) {
+            i32::MAX
+        } else {
+            v.round() as i32
+        }
+    }
+    let x0 = conv(f64::from(b.x) * sx);
+    let y0 = conv(f64::from(b.y) * sy);
+    let x1 = conv(f64::from(b.x2()) * sx);
+    let y1 = conv(f64::from(b.y2()) * sy);
+    let mut w = x1.saturating_sub(x0);
+    let mut h = y1.saturating_sub(y0);
     if b.width > 0 {
         w = w.max(1);
     }
@@ -262,7 +273,12 @@ pub fn scale_bbox(b: BBox, sx: f64, sy: f64) -> BBox {
 
 /// `true` when `b` lies entirely outside a `width x height` viewport.
 pub fn is_offscreen(b: &BBox, width: u32, height: u32) -> bool {
-    b.x2() <= 0 || b.y2() <= 0 || b.x >= width as i32 || b.y >= height as i32
+    let w = i64::from(width.min(i32::MAX as u32));
+    let h = i64::from(height.min(i32::MAX as u32));
+    i64::from(b.x2()) <= 0
+        || i64::from(b.y2()) <= 0
+        || i64::from(b.x) >= w
+        || i64::from(b.y) >= h
 }
 
 /// Overlay `#3A5CFF` Electric Cobalt Set-of-Mark badges (`0001..00NN`) aligned 1:1 with `@e1..@eN`.
@@ -896,5 +912,35 @@ mod tests {
         assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
 
         assert!(encode_rgb24_inline_image_bytes(&[0u8; 12], 10, 10, None, None, None).is_err());
+    }
+
+    #[test]
+    fn scale_bbox_sat_and_nonfinite() {
+        let nan = scale_bbox(BBox::new(10, 10, 20, 20), f64::NAN, f64::NAN);
+        assert_eq!(nan, BBox::new(0, 0, 1, 1));
+        let inf = scale_bbox(BBox::new(i32::MAX, 0, 10, 10), f64::INFINITY, 1.0);
+        let _ = (inf.x, inf.width);
+        let huge = scale_bbox(BBox::new(1_000_000, 1_000_000, 100, 100), 1e30, 1e30);
+        assert_eq!((huge.x, huge.y), (i32::MAX, i32::MAX));
+        assert!(is_offscreen(&BBox::new(i32::MAX, i32::MAX, i32::MAX, 1), u32::MAX, u32::MAX));
+        assert!(!is_offscreen(&BBox::new(0, 0, 10, 10), 100, 100));
+        assert!(is_offscreen(&BBox::new(-5, -5, 3, 3), 100, 100));
+    }
+
+    #[test]
+    fn encoders_reject_garbage_and_zero() {
+        assert!(encode_inline_image(&[], None, None, None).is_err());
+        assert!(encode_inline_image(b"junk", None, None, None).is_err());
+        assert!(encode_rgb24_inline_image_bytes(&[], 0, 0, None, None, None).is_err());
+        assert!(encode_rgb24_inline_image_bytes(&[0u8; 3], 1, 1, Some("png"), Some(0), None).is_ok());
+        assert!(transform_png(b"junk", None, None).is_err());
+        assert!(draw_coordinate_grid(b"junk", 40).is_err());
+        assert!(draw_som_markup(&[], &[]).is_err());
+        let good = blank_png(32, 32);
+        assert!(transform_png(&good, Some(RegionCrop { x: 9999, y: 0, width: 5, height: 5 }), None).is_err());
+        assert!(transform_png(&good, Some(RegionCrop { x: 0, y: 0, width: 0, height: 5 }), None).is_err());
+        let (out, w, h) = transform_png(&good, Some(RegionCrop { x: 30, y: 30, width: u32::MAX, height: u32::MAX }), None).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert!(out.starts_with(b"\x89PNG"));
     }
 }

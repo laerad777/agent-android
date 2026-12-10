@@ -2637,7 +2637,12 @@ fn unwrap_script_template(script: &str) -> &str {
 }
 
 /// Hard limits for one sandboxed flow-script evaluation.
+///
+/// Fields are consumed only by the `scripting`-feature evaluator; the
+/// disabled-feature stub preserves them so `FlowEngine::limits()` is
+/// feature-independent.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 struct FlowScriptLimits {
     timeout_ms: u64,
     max_memory_bytes: usize,

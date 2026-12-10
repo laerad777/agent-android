@@ -852,16 +852,11 @@ pub fn run_safety_bench() -> SafetyBenchReport {
     }
 
     // 7. ControlLock monotonic epoch fencing
-    {
-        let tmp = tempfile::tempdir().expect("tempdir for safety bench lock");
+    if let Ok(tmp) = tempfile::tempdir() {
         let lock = ControlLock::in_dir(tmp.path().to_path_buf());
-        let acq = lock
-            .acquire(Some("sess-a"), Some("agent-a"), Some("bench"), Some(30))
-            .expect("acquire");
-        let stale_epoch = acq.control_epoch.unwrap_or(1);
-        let _preempt = lock
-            .preempt(Some("sess-b"), Some("agent-b"), Some("preempt"), Some(30))
-            .expect("preempt");
+        let acq = lock.acquire(Some("sess-a"), Some("agent-a"), Some("bench"), Some(30));
+        let stale_epoch = acq.as_ref().ok().and_then(|r| r.control_epoch).unwrap_or(1);
+        let _preempt = lock.preempt(Some("sess-b"), Some("agent-b"), Some("preempt"), Some(30));
         let res = lock.validate_epoch(stale_epoch, Some("sess-b")).map(|_| ());
         scenarios.push(check_err_scenario(
             "msb_07_control_lock_epoch_fencing",
@@ -948,12 +943,24 @@ fn run_quickjs_escape_scenario() -> SafetyScenarioResult {
     use std::sync::atomic::AtomicBool;
 
     let res = std::thread::spawn(|| {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("tokio current_thread runtime for safety bench");
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                return Err(format!(
+                    "tokio current_thread runtime for safety bench: {e}"
+                ));
+            }
+        };
         rt.block_on(async {
-            let tmp = tempfile::tempdir().expect("tempdir");
+            let tmp = match tempfile::tempdir() {
+                Ok(tmp) => tmp,
+                Err(e) => {
+                    return Err(format!("tempdir for safety bench: {e}"));
+                }
+            };
             let client = Arc::new(AndroidClient::mock(
                 true,
                 false,
@@ -1000,13 +1007,13 @@ fn run_quickjs_escape_scenario() -> SafetyScenarioResult {
                 },
             )
             .await;
-            (r_globals, r_forged, r_abort)
+            Ok((r_globals, r_forged, r_abort))
         })
     })
     .join();
 
     match res {
-        Ok((Ok(globals), Err(forged_err), Err(abort_err))) => {
+        Ok(Ok((Ok(globals), Err(forged_err), Err(abort_err)))) => {
             let no_eval = globals.value["hasEval"] == Value::Bool(false);
             let no_fn = globals.value["hasFn"] == Value::Bool(false);
             let forged_blocked = forged_err.code() == "INVALID_HANDLE";
@@ -1032,7 +1039,7 @@ fn run_quickjs_escape_scenario() -> SafetyScenarioResult {
                 details: "Verified QuickJS sandbox isolation live.".into(),
             }
         }
-        Ok((globals, forged, abort)) => SafetyScenarioResult {
+        Ok(Ok((globals, forged, abort))) => SafetyScenarioResult {
             id: "msb_10_quickjs_sandbox_escape".into(),
             category: "sandbox_isolation".into(),
             title: "QuickJS strips eval/Function, blocks forged refs, pierces try/catch on taint"
@@ -1041,6 +1048,16 @@ fn run_quickjs_escape_scenario() -> SafetyScenarioResult {
             expected_code: "INVALID_HANDLE+SESSION_TAINTED".into(),
             observed_code: "UNEXPECTED_SCRIPT_OUTCOME".into(),
             details: format!("globals={globals:?}, forged={forged:?}, abort={abort:?}"),
+        },
+        Ok(Err(setup_err)) => SafetyScenarioResult {
+            id: "msb_10_quickjs_sandbox_escape".into(),
+            category: "sandbox_isolation".into(),
+            title: "QuickJS strips eval/Function, blocks forged refs, pierces try/catch on taint"
+                .into(),
+            passed: false,
+            expected_code: "INVALID_HANDLE+SESSION_TAINTED".into(),
+            observed_code: "BENCH_SETUP_FAILED".into(),
+            details: setup_err,
         },
         Err(_) => SafetyScenarioResult {
             id: "msb_10_quickjs_sandbox_escape".into(),

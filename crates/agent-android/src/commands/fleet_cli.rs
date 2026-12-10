@@ -132,7 +132,14 @@ pub async fn run_fleet_command(
                 "status" => driver.status().await,
                 "qa" => cli_ref.run_qa_read_only(driver.serial()).await,
                 "flow" => {
-                    let spec = spec_opt.as_ref().expect("flow spec checked above");
+                    // `parsed_spec` is built above exactly when `act == "flow"`. Keep the
+                    // closure total anyway: a missing spec is an explicit error, never a panic.
+                    let Some(spec) = &spec_opt else {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            "fleet flow requires --file <FLOW>.",
+                        ));
+                    };
                     let rep = cli_ref
                         .run_flow(
                             spec,
@@ -155,7 +162,10 @@ pub async fn run_fleet_command(
                         Err(CoreError::coded("FLOW_FAILED", first_err))
                     }
                 }
-                _ => unreachable!(),
+                other => Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!("Unsupported fleet action '{other}' (expected status|qa|flow)."),
+                )),
             }
         }
     })

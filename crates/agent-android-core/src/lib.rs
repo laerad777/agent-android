@@ -14,8 +14,8 @@ pub mod estop;
 pub mod eval;
 pub mod fleet;
 pub mod fleet_config;
-pub mod health;
 pub mod flow;
+pub mod health;
 pub mod html_report;
 pub mod ipc;
 pub mod journal;
@@ -73,9 +73,9 @@ pub use bench_corpus::{
     build_116_task_corpus, live_corpus_report_to_junit_xml, run_116_task_corpus_offline,
 };
 pub use control_lock::{
-    ControlLock, ControlLockResponse, ControlLockWaitResponse, ExternalDeviceLock, ExternalLockStatus,
-    KeepAwakeManager, PidLiveness, PublicLease, SESSION_ENV, WaitLockOptions, external_lock_status,
-    pid_liveness, read_lock_pid, resolve_session_key,
+    ControlLock, ControlLockResponse, ControlLockWaitResponse, ExternalDeviceLock,
+    ExternalLockStatus, KeepAwakeManager, PidLiveness, PublicLease, SESSION_ENV, WaitLockOptions,
+    external_lock_status, pid_liveness, read_lock_pid, resolve_session_key,
 };
 pub use driver::{
     ANDROID_DRIVER_ACTIONS, AndroidDriver, DeviceDriver, DevicePlatform, DriverCapabilities,
@@ -83,7 +83,8 @@ pub use driver::{
 };
 pub use error::{
     CoreError, CoreResult, EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT,
-    Outcome, is_ambiguous_protocol_error, is_policy_error_code,
+    Outcome, is_ambiguous_protocol_error, is_policy_error_code, lock_recover, rw_read_recover,
+    rw_write_recover, static_regex,
 };
 pub use estop::{ESTOP_KILL_SWITCH_ENV, EstopController, EstopRecord};
 pub use eval::{

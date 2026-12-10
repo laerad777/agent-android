@@ -171,7 +171,12 @@ pub fn resolve_key_spec(spec: &str) -> ProtocolResult<KeyStroke> {
         }
     }
 
-    let key_token = parts.last().expect("non-empty parts");
+    let Some(key_token) = parts.last() else {
+        return Err(ProtocolError::coded(
+            "INVALID_PARAMS",
+            "Key spec cannot be empty.",
+        ));
+    };
     let keycode = named_keycode(key_token).ok_or_else(|| {
         ProtocolError::coded(
             "INVALID_PARAMS",
@@ -922,7 +927,7 @@ pub fn build_multi_finger_plan(
                 y,
             });
         }
-        let &(xl, yl) = path.last().expect("non-empty path");
+        let &(xl, yl) = path.last().unwrap_or(&(x0, y0));
         steps.push(TouchPlanStep {
             t_ms: step_ms.saturating_mul(path.len().saturating_sub(1).max(1) as u32),
             pointer_id,

@@ -44,4 +44,4 @@ pub use server::{
     SseEvent, ensure_http_bearer_token, negotiate_protocol_version, serve_http_mcp,
     serve_http_mcp_with_options,
 };
-pub use workflows::{WorkflowGroup, WorkflowRegistry};
+pub use workflows::{WorkflowError, WorkflowGroup, WorkflowRegistry};

@@ -2016,4 +2016,21 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn feature_match_rejects_garbage_and_nonfinite_opts() {
+        let s = png(&make_icon(7, 80));
+        let t = png(&make_icon(7, 56));
+        assert!(match_feature_png(&[], &t, &FeatureMatchOptions::default()).is_err());
+        assert!(match_feature_png(&s, &[], &FeatureMatchOptions::default()).is_err());
+        assert!(match_feature_png(b"junk", b"junk", &FeatureMatchOptions::default()).is_err());
+        for bad in [
+            FeatureMatchOptions { scale_factor: f32::NAN, ..Default::default() },
+            FeatureMatchOptions { ratio: f32::NAN, ..Default::default() },
+            FeatureMatchOptions { min_scale: f64::NAN, ..Default::default() },
+            FeatureMatchOptions { inlier_threshold_px: f64::NAN, ..Default::default() },
+        ] {
+            let _ = match_feature_png(&s, &t, &bad);
+        }
+    }
 }

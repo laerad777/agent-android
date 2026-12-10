@@ -119,7 +119,7 @@ enum DiffOp {
 fn compute_line_diff(prev: &[String], curr: &[String]) -> Vec<(DiffOp, usize)> {
     let n = prev.len();
     let m = curr.len();
-    if n * m > 250_000 {
+    if !matches!(n.checked_mul(m), Some(p) if p <= 250_000) {
         let prev_set: HashSet<&str> = prev.iter().map(String::as_str).collect();
         let curr_set: HashSet<&str> = curr.iter().map(String::as_str).collect();
         let mut ops = Vec::with_capacity(n + m);
@@ -550,5 +550,40 @@ mod tests {
         no_pkg.package = None;
         assert!(!is_systemui_chrome(&no_pkg, h));
         assert_eq!(filter_systemui_chrome(&[no_pkg.clone()], h).len(), 1);
+    }
+
+    #[test]
+    fn escape_and_canonical_keys_handle_controls_unicode_and_extremes() {
+        let mut el = UiElement { label: "hi\u{0007}\u{001b}[31mred\nnext\tend".into(), role: "text".into(), bounds: BBox::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX), ..UiElement::default() };
+        let k1 = canonical_element_key(&el);
+        let k2 = structural_skeleton_key(&el);
+        assert!(!k1.contains('\u{001b}'));
+        assert!(!k2.contains('\u{001b}'));
+        el.label = "카카오톡 😀 \u{202e}rtl".into();
+        let _ = canonical_element_key(&el);
+        let _ = structural_skeleton_key(&el);
+        assert!(diff_elements(&[], &[]).diff_lines.is_empty());
+        let many: Vec<UiElement> = (0..600)
+            .map(|i| UiElement {
+                label: format!("x{i}"),
+                bounds: BBox::new(i, i, 10, 10),
+                ..UiElement::default()
+            })
+            .collect();
+        let d = diff_elements(&many, &many[..300]);
+        assert_eq!(d.removals, 300);
+        assert_eq!(d.unchanged, 300);
+        assert!(!structural_skeleton_equal(&many, &many[..300]));
+    }
+
+    #[test]
+    fn frame_diff_rejects_garbage_and_handles_ratio_extremes() {
+        use std::io::Cursor; use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+        let a = { let mut v = Vec::new(); DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([0, 0, 0]))).write_to(&mut Cursor::new(&mut v), ImageFormat::Png).unwrap(); v };
+        assert!(frame_diff_ratio(&a, &a, 0.0, 0).unwrap() == 0.0);
+        assert!(frame_diff_ratio(&a, &a, f64::NAN, 0).unwrap() == 0.0);
+        assert!(frame_diff_ratio(&a, &a, 99.0, 0).unwrap() == 0.0);
+        assert!(frame_diff_ratio(b"junk", &a, 0.0, 0).is_err());
+        let _ = frame_diff_ratio(&a, &a, f64::INFINITY, 255);
     }
 }

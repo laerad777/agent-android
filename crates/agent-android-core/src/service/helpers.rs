@@ -570,9 +570,12 @@ pub(super) fn redact_diagnose_text(raw: &str, serial: Option<&str>) -> String {
             s = s.replace(&h, "~");
         }
     }
-    let ip_re =
-        Regex::new(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")
-            .unwrap();
+    static IP_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let ip_re = IP_RE.get_or_init(|| {
+        crate::error::static_regex(
+            r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
+        )
+    });
     s = ip_re.replace_all(&s, "<REDACTED_IP>").into_owned();
     crate::privacy::redact_text(&s, false, crate::privacy::RedactionMode::Irreversible, None).0
 }

@@ -2249,4 +2249,53 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn parse_rgb_spec_edge_and_unicode_cases() {
+        for bad in ["", " ", "rgb()", "rgb(1,2)", "rgb(1,2,3,4)", "1,2,300", "-1,0,0", "1.5,0,0", "#12", "#1234", "#12345", "#1234567", "0xZZZZZZ", "rgb(58,92,255", "58;92;255", "\u{2603},0,0", "ff,ff,ff", "256,0,0"] {
+            assert!(parse_rgb_spec(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_rgb_spec("RGB(1, 2, 3)").unwrap(), [1, 2, 3]);
+        assert_eq!(parse_rgb_spec("0XaBcDeF").unwrap(), [0xAB, 0xCD, 0xEF]);
+        assert_eq!(parse_rgb_spec("#000").unwrap(), [0, 0, 0]);
+        assert_eq!(parse_rgb_spec("  #FfFfFf  ").unwrap(), [255, 255, 255]);
+    }
+
+    #[test]
+    fn matchers_reject_garbage_and_nonfinite_never_panic() {
+        let s = encode_rgb(&RgbImage::from_pixel(16, 16, Rgb([10, 20, 30])));
+        let t = encode_rgb(&RgbImage::from_pixel(4, 4, Rgb([10, 20, 30])));
+        assert!(match_template_png(&[], &t, 0.9, 1).is_err());
+        assert!(match_template_png(&s, &[], 0.9, 1).is_err());
+        assert!(match_template_png(b"garbage", b"garbage", 0.9, 1).is_err());
+        for thr in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(match_template_png(&s, &t, thr, 1).is_err(), "{thr}");
+            assert!(match_color_regions_by_distance_png(&s, [10, 20, 30], ColorDistanceMetric::Euclidean, thr, 1).is_err(), "{thr}");
+        }
+        let big_t = encode_rgb(&RgbImage::from_pixel(64, 64, Rgb([0, 0, 0])));
+        assert!(match_template_png(&s, &big_t, 0.9, 1).is_err());
+        assert!(match_templates_batch_png(&s, &[t.as_slice()], 0.9, &TemplateMatchOptions::default()).is_ok());
+        assert!(match_templates_batch_png(&s, &[big_t.as_slice()], 0.9, &TemplateMatchOptions::default()).unwrap()[0].is_none());
+        assert!(match_color_region_png(&s, [255, 0, 0], [0, 255, 255], 1).is_err());
+        let poisoned = TemplateMatchOptions { scales: vec![f32::NAN], ..TemplateMatchOptions::default() };
+        assert!(match_template_png_with_options(&s, &t, 0.9, 1, poisoned).is_err());
+        let poisoned = TemplateMatchOptions { scales: vec![-1.0], ..TemplateMatchOptions::default() };
+        assert!(match_template_png_with_options(&s, &t, 0.9, 1, poisoned).is_err());
+        let zero_ref = TemplateMatchOptions { scale_ref_width: Some(0), ..TemplateMatchOptions::default() };
+        assert!(match_template_png_with_options(&s, &t, 0.9, 1, zero_ref).is_err());
+    }
+
+    #[test]
+    fn fuzz_matcher_inputs_never_panic() {
+        let s = encode_rgb(&RgbImage::from_pixel(24, 24, Rgb([100, 100, 100])));
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1); (state >> 33) as u32 };
+        for _ in 0..120 {
+            let mut a = s.clone(); let mut b = s.clone();
+            for buf in [&mut a, &mut b] { for _ in 0..4 { let i = (next() as usize) % buf.len(); buf[i] = next() as u8; } }
+            let _ = match_template_png(&a, &b, 0.5, 2);
+            let _ = match_color_regions_png(&a, [0, 0, 0], [255, 255, 255], (next() % 5) as usize);
+            let _ = parse_rgb_spec(&format!("{},{}", next() % 300, next() % 300));
+        }
+    }
 }

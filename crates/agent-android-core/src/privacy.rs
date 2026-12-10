@@ -208,23 +208,25 @@ pub fn korean_rrn_valid(candidate: &str) -> bool {
 
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,24}\b").unwrap())
+    RE.get_or_init(|| {
+        crate::error::static_regex(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,24}\b")
+    })
 }
 
 fn rrn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b\d{6}-[1-8]\d{6}\b").unwrap())
+    RE.get_or_init(|| crate::error::static_regex(r"\b\d{6}-[1-8]\d{6}\b"))
 }
 
 fn iban_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").unwrap())
+    RE.get_or_init(|| crate::error::static_regex(r"(?i)\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"))
 }
 
 fn secret_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?x)
             \bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}\b
             | \bgh[pousr]_[A-Za-z0-9_]{20,}\b
@@ -235,58 +237,53 @@ fn secret_token_re() -> &'static Regex {
             | \beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b
             ",
         )
-        .unwrap()
     })
 }
 
 fn secret_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r#"(?i)\b(?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|token|secret)\s*[:=]\s*["']?([A-Za-z0-9._\-+/]{12,})["']?"#,
         )
-        .unwrap()
     })
 }
 
 fn card_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:\d[ \-]?){12,18}\d\b").unwrap())
+    RE.get_or_init(|| crate::error::static_regex(r"\b(?:\d[ \-]?){12,18}\d\b"))
 }
 
 fn phone_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?x)
             (?:\+\d{1,3}[\s\-]?)?(?:01[016789]|02|0[3-6]\d)[\s\-]?\d{3,4}[\s\-]?\d{4}\b
             | (?:\+1[\s\-.]?)?(?:\([2-9]\d{2}\)[\s\-.]?|\b[2-9]\d{2}[\s\-.])[2-9]\d{2}[\s\-.]\d{4}\b
             | \+[1-9]\d{0,2}[\s\-.]?(?:\(\d{1,4}\)[\s\-.]?)?\d{1,4}[\s\-.]\d{3,4}(?:[\s\-.]\d{2,4})?\b
             ",
         )
-        .unwrap()
     })
 }
 
 fn otp_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?ix)(?:\[Web발신\]\s*[^0-9\[]*?(?:인증번호|확인코드|보안코드|otp|인증코드|verification\ code|passcode)\s*[:：\-]?\s*\[?(\d{4,8})\]?
             |(?:인증번호|확인코드|보안코드|인증코드|otp|verification\ code|passcode|pin)[^0-9\[]*?(?:[:：\-]\s*)?\[?(\d{4,8})\]?
             |\[Web발신\][^0-9]{0,40}?\b(\d{4,8})\b)",
         )
-        .unwrap()
     })
 }
 
 fn korean_bank_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:계좌번호|계좌|입금계좌|출금계좌|받으실[^0-9]{0,12}계좌|KB국민은행|KB국민|국민은행|국민|신한은행|신한|우리은행|우리|하나은행|하나|NH농협은행|NH농협|농협은행|농협|NH|카카오뱅크|토스뱅크|케이뱅크|IBK기업은행|IBK기업|기업은행|기업|새마을금고|우체국|신협|수협|대구은행|부산은행|경남은행|광주은행|전북은행|제주은행|씨티은행|씨티)(?:은행|금고)?(?:번호)?[^0-9]{0,16}?(\d(?:[\- ]?\d){9,15})",
         )
-        .unwrap()
     })
 }
 
@@ -667,7 +664,8 @@ impl PseudonymStore {
     /// `<TOKEN#xxxxx>` placeholders so redacted tokens are never literally typed into apps.
     pub fn substitute_strict(&self, input: &str) -> CoreResult<String> {
         static REDACTED_RE: OnceLock<Regex> = OnceLock::new();
-        let red_re = REDACTED_RE.get_or_init(|| Regex::new(r"\[REDACTED:[A-Z_]+\]").unwrap());
+        let red_re =
+            REDACTED_RE.get_or_init(|| crate::error::static_regex(r"\[REDACTED:[A-Z_]+\]"));
         if red_re.is_match(input) {
             return Err(CoreError::policy(
                 "REDACTED_TOKEN_REFUSED",
@@ -675,7 +673,7 @@ impl PseudonymStore {
             ));
         }
         static PH_RE: OnceLock<Regex> = OnceLock::new();
-        let ph_re = PH_RE.get_or_init(|| Regex::new(r"<[A-Z_]+#[0-9a-z]{5}>").unwrap());
+        let ph_re = PH_RE.get_or_init(|| crate::error::static_regex(r"<[A-Z_]+#[0-9a-z]{5}>"));
         let mut out = String::with_capacity(input.len());
         let mut last = 0usize;
         for m in ph_re.find_iter(input) {
@@ -1054,7 +1052,12 @@ mod tests {
             assert!(red.contains("[REDACTED:PHONE]"), "{sample} -> {red}");
         }
         // RRN synthetic (valid date/gender fields)
-        let (red, ch) = redact_text("주민등록번호 900101-2123456", false, RedactionMode::Irreversible, None);
+        let (red, ch) = redact_text(
+            "주민등록번호 900101-2123456",
+            false,
+            RedactionMode::Irreversible,
+            None,
+        );
         assert!(ch && red.contains("[REDACTED:KR_RRN]") && !red.contains("900101"));
         // Invalid RRN date (month 13) must not be flagged as RRN.
         assert!(!korean_rrn_valid("901301-2123456"));
@@ -1084,4 +1087,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn redact_handles_empty_unicode_surrogates_and_oversized_inputs() {
+        // Empty / whitespace-only.
+        for s in ["", " ", "\n\t"] {
+            let (out, changed) = redact_text(s, false, RedactionMode::Irreversible, None);
+            assert_eq!(out, s);
+            assert!(!changed);
+        }
+        // Structural credential on empty text still yields empty (no panic).
+        let (out, _) = redact_text("", true, RedactionMode::Irreversible, None);
+        assert_eq!(out, "");
+        // Lone emoji / combining marks / ZWJ sequences pass through unchanged
+        // when no PII pattern matches (no boundary panic).
+        for s in [
+            "\u{1F600}\u{1F525}",
+            "e\u{301}clair",
+            "\u{1F468}\u{200D}\u{1F4BB}",
+        ] {
+            let (out, _) = redact_text(s, false, RedactionMode::Irreversible, None);
+            assert_eq!(out, s, "unicode passthrough: {s:?}");
+        }
+        // Very long benign input: completes and is unchanged.
+        let long = "hello world ".repeat(20_000);
+        let (out, changed) = redact_text(&long, false, RedactionMode::Irreversible, None);
+        assert!(!changed);
+        assert_eq!(out.len(), long.len());
+        // PII embedded after multibyte prefix redacts on char boundaries.
+        let mixed = "안녕 😀 contact test.user@example.com done";
+        let (out, changed) = redact_text(mixed, false, RedactionMode::Irreversible, None);
+        assert!(changed);
+        assert!(!out.contains("test.user@example.com"), "{out}");
+        assert!(out.contains("안녕 😀"));
+        // detect_pii_spans spans are always valid UTF-8 boundaries.
+        for s in ["", "a", "안녕", "😀😀", "x test.user@example.com y"] {
+            for sp in detect_pii_spans(s, false) {
+                assert!(sp.start <= sp.end && sp.end <= s.len(), "span {:?}", sp);
+                assert!(s.is_char_boundary(sp.start) && s.is_char_boundary(sp.end));
+            }
+        }
+    }
+
+    #[test]
+    fn pseudonym_strict_substitute_rejects_redacted_and_unknown() {
+        let mut store = PseudonymStore::default();
+        let ph = store.placeholder_for(PiiCategory::Email, "a@b.com");
+        assert_eq!(store.substitute_strict(&ph).unwrap(), "a@b.com");
+        // Irreversible placeholder must be refused for write paths.
+        let err = store.substitute_strict("[REDACTED:EMAIL]").unwrap_err();
+        assert_eq!(err.code(), "REDACTED_TOKEN_REFUSED");
+        // Unknown placeholder refused.
+        let err = store.substitute_strict("<EMAIL#zzzzz>").unwrap_err();
+        assert_eq!(err.code(), "UNRESOLVED_PSEUDONYM");
+        // Empty input round-trips.
+        assert_eq!(store.substitute_strict("").unwrap(), "");
+        // Mixed known + plain text.
+        let mixed = format!("mail {ph} end");
+        assert_eq!(store.substitute_strict(&mixed).unwrap(), "mail a@b.com end");
+    }
 }

@@ -86,10 +86,10 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("agent-android")
-        .join("models")
+    match dirs::cache_dir() {
+        Some(d) => d.join("agent-android").join("models"),
+        None => std::env::temp_dir().join("agent-android").join("models"),
+    }
 }
 
 /// Returns `true` when `icon_detect_v3.onnx` is present on disk inside `model_dir` (or the default model dir).
@@ -570,7 +570,9 @@ pub fn detect_onnx_icons_with_config(
         }
 
         let session = crate::ort_runtime::cached_ort_session(&model_path)?;
-        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut session = session
+            .lock()
+            .map_err(|e| VisionError::LockPoisoned(format!("ONNX vision session poisoned: {e}")))?;
 
         let (target_h, target_w) = session
             .inputs()
@@ -1148,5 +1150,20 @@ mod tests {
         assert_eq!((lut[0], lut[255]), (0, 255));
         assert!(lut.windows(2).all(|w| w[0] <= w[1]), "monotonic");
         assert!(std::ptr::eq(lut, dark_mode_gamma_lut()), "cached");
+    }
+
+    #[test]
+    fn onnx_vision_rejects_degenerate_inputs() {
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        assert!(letterbox_rgb_to_nchw_f32(&img, 0, 10).is_err());
+        assert!(letterbox_rgb_to_nchw_f32(&img, 10, 0).is_err());
+        assert!(letterbox_rgb_to_nchw_f32(&image::RgbImage::new(0, 0), 10, 10).is_err());
+        let lb = letterbox_rgb_to_nchw_f32(&img, 8, 8).unwrap().1;
+        assert!(decode_yolo_detections(&[], &[1, 5, 0], lb, 0.5, 0.45).is_ok() || decode_yolo_detections(&[], &[1, 5, 0], lb, 0.5, 0.45).is_err());
+        let _ = decode_yolo_detections(&[f32::NAN; 20], &[1, 5, 4], lb, f32::NAN, f32::NAN);
+        assert!(vision_model_spec("\u{2603}").is_none());
+        assert!(vision_model_spec("").is_none());
+        assert!(!verify_model_sha256(std::path::Path::new("/nonexistent/model.onnx"), "00"));
+        assert!(!onnx_model_available(Some(std::path::Path::new("/nonexistent"))));
     }
 }

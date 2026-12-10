@@ -781,7 +781,12 @@ impl HelperDexClient {
         let send_t0 = Instant::now();
         let mut write_started = false;
         let send_res: ProtocolResult<Value> = async {
-            let conn = guard.as_mut().expect("conn initialized");
+            let Some(conn) = guard.as_mut() else {
+                return Err(ProtocolError::coded(
+                    "HELPER_NOT_STARTED",
+                    "Helper connection was not initialized.",
+                ));
+            };
             let _ = &conn.socket_name;
             write_started = true;
             let line = tokio::time::timeout(timeout, async {

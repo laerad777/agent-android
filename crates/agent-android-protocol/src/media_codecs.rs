@@ -524,7 +524,12 @@ pub fn select_decoder_backend_with_hwaccels(
                 HardwareDecoderPreference::FfmpegSoftware => {
                     (HardwareDecoderPreference::FfmpegSoftware, None)
                 }
-                HardwareDecoderPreference::PureRustH264 => unreachable!(),
+                HardwareDecoderPreference::PureRustH264 => {
+                    return Err(ProtocolError::coded(
+                        "UNSUPPORTED_CODEC",
+                        "PureRustH264 must be handled by the dedicated pure-Rust branch.",
+                    ));
+                }
             };
             Ok(DecoderBackendSelection {
                 codec,

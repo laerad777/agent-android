@@ -68,7 +68,7 @@ impl EpState {
     }
 }
 
-fn ep_state() -> std::sync::MutexGuard<'static, EpState> {
+fn ep_state() -> VisionResult<std::sync::MutexGuard<'static, EpState>> {
     static EP_STATE: std::sync::OnceLock<Mutex<EpState>> = std::sync::OnceLock::new();
     EP_STATE
         .get_or_init(|| {
@@ -82,8 +82,9 @@ fn ep_state() -> std::sync::MutexGuard<'static, EpState> {
             }
         })
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|e| VisionError::LockPoisoned(format!("ep_state mutex poisoned: {e}")))
 }
+
 
 /// Map a user supplied EP name to its canonical spelling (`"cuda"`, `"directml"`, `"coreml"`,
 /// `"webgpu"`, `"dnnl"`, `"cpu"`); `None` for unknown names.
@@ -144,7 +145,10 @@ pub fn execution_provider_cascade(override_spec: Option<&str>) -> Vec<&'static s
 /// (`"cuda"`, `"directml"`, `"coreml"`, `"webgpu"` or `"cpu"`). Reports `"cpu"` until a session
 /// has been built, and always `"cpu"` when compiled without `--features onnx`.
 pub fn active_execution_provider() -> &'static str {
-    ep_state().active
+    match ep_state() {
+        Ok(g) => g.active,
+        Err(_) => "cpu",
+    }
 }
 
 /// `true` when this binary was compiled with `--features onnx` **and** the ONNX Runtime
@@ -267,7 +271,9 @@ pub fn run_ner_onnx_logits(
         }
 
         let session = cached_ort_session(model_path)?;
-        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut session = session
+            .lock()
+            .map_err(|e| VisionError::LockPoisoned(format!("NER session poisoned: {e}")))?;
 
         let input_names: Vec<String> = session
             .inputs()
@@ -340,7 +346,7 @@ pub use session_cache::cached_ort_session;
 mod session_cache {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, LazyLock, Mutex};
     use std::time::SystemTime;
 
     use ort::ep::ExecutionProviderDispatch;
@@ -356,8 +362,9 @@ mod session_cache {
     type SessionMap = HashMap<PathBuf, (CacheKey, Arc<Mutex<Session>>)>;
 
     fn cache() -> &'static Mutex<SessionMap> {
-        static CACHE: OnceLock<Mutex<SessionMap>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+        static CACHE: LazyLock<Mutex<SessionMap>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &CACHE
     }
 
     fn dispatch_for(name: &str) -> Option<ExecutionProviderDispatch> {
@@ -381,7 +388,7 @@ mod session_cache {
         let mut last_err: Option<VisionError> = None;
 
         for ep in cascade {
-            if ep != "cpu" && ep_state().is_ep_disabled(path, ep) {
+            if ep != "cpu" && ep_state()?.is_ep_disabled(path, ep) {
                 continue;
             }
             let mut builder = Session::builder(env)
@@ -393,12 +400,12 @@ mod session_cache {
             if let Some(dispatch) = dispatch_for(ep)
                 && dispatch.register(&mut builder).is_err()
             {
-                ep_state().disable_ep(path, ep);
+                ep_state()?.disable_ep(path, ep);
                 continue;
             }
             match builder.commit_from_file(path) {
                 Ok(session) => {
-                    ep_state().active = ep;
+                    ep_state()?.active = ep;
                     return Ok(session);
                 }
                 Err(e) => {
@@ -409,7 +416,7 @@ mod session_cache {
                         )));
                     } else {
                         // This EP cannot run this specific model: skip it for this model only.
-                        ep_state().disable_ep(path, ep);
+                        ep_state()?.disable_ep(path, ep);
                     }
                 }
             }
@@ -436,7 +443,9 @@ mod session_cache {
         let meta = std::fs::metadata(&canonical)?;
         let key: CacheKey = (canonical.clone(), meta.len(), meta.modified().ok());
 
-        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = cache()
+            .lock()
+            .map_err(|e| VisionError::LockPoisoned(format!("ORT session cache poisoned: {e}")))?;
         if let Some((existing_key, session)) = guard.get(&canonical)
             && *existing_key == key
         {
@@ -452,7 +461,10 @@ mod session_cache {
     /// Number of cached sessions (diagnostics / tests).
     #[allow(dead_code)]
     pub(crate) fn cached_session_count() -> usize {
-        cache().lock().unwrap_or_else(|e| e.into_inner()).len()
+        match cache().lock() {
+            Ok(g) => g.len(),
+            Err(_) => 0,
+        }
     }
 }
 
@@ -607,5 +619,24 @@ mod tests {
             let missing_err = run_ner_onnx_logits(&missing, &[101, 102], &[1, 1]).unwrap_err();
             assert!(matches!(missing_err, VisionError::OcrUnavailable(_)));
         }
+    }
+
+    #[test]
+    fn ep_helpers_handle_unicode_and_garbage() {
+        assert_eq!(normalize_ep_name("  CUDA  "), Some("cuda"));
+        assert_eq!(normalize_ep_name("cudaexecutionprovider"), Some("cuda"));
+        assert_eq!(normalize_ep_name(""), None);
+        assert_eq!(normalize_ep_name("\u{2603}"), None);
+        assert_eq!(normalize_ep_name("gpu"), None);
+        for spec in [None, Some(""), Some(",,,"), Some("unknown"), Some("cpu"), Some("cuda,cuda,CPU"), Some("\u{2603},cpu") ] {
+            let c = execution_provider_cascade(spec);
+            assert_eq!(c.last(), Some(&"cpu"));
+            assert!(c.windows(2).all(|w| w[0] != w[1]));
+        }
+        assert_eq!(resolve_ort_intra_threads(Some("0")), 1);
+        assert_eq!(resolve_ort_intra_threads(Some("999")), 16);
+        assert!(resolve_ort_intra_threads(Some("abc")) >= 1);
+        assert!(resolve_ort_intra_threads(Some("\u{2603}")) >= 1);
+        assert_eq!(active_execution_provider(), "cpu");
     }
 }

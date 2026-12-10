@@ -153,7 +153,7 @@ impl AndroidClient {
         // Stale-screen & takeover-generation guard when caller pins `observation_id`
         if let Some(ref pinned_id) = req.observation_id {
             let (current, obs_takeover_gen) = {
-                let guard = self.last_obs.lock().unwrap();
+                let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     guard.as_ref().map(|o| o.observation_id.clone()),
                     guard.as_ref().map(|o| o.takeover_gen),
@@ -358,7 +358,7 @@ impl AndroidClient {
                 // as well as plain `@e3`, failing closed on stale pinned generations!
                 let (base_ref, pinned_gen) = parse_generation_pinned_ref(raw_ref);
                 let (found, cached_nodes, actual_gen, obs_takeover_gen, cached_ime) = {
-                    let guard = self.last_obs.lock().unwrap();
+                    let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
                     let actual_gen = guard.as_ref().map(|o| o.refs_generation);
                     let obs_takeover_gen = guard.as_ref().map(|o| o.takeover_gen);
                     let found = guard.as_ref().and_then(|o| {
@@ -394,7 +394,7 @@ impl AndroidClient {
                     }
                 }
                 let el = found.ok_or_else(|| {
-                    let cause = self.ref_stabilizer.lock().unwrap().classify_missing(base_ref);
+                    let cause = self.ref_stabilizer.lock().unwrap_or_else(|e| e.into_inner()).classify_missing(base_ref);
                     CoreError::with_details(
                         "ELEMENT_NOT_FOUND",
                         format!("Element ref '{raw_ref}' not found in latest observation ({cause}); run `observe` first."),
@@ -487,7 +487,7 @@ impl AndroidClient {
                 // `last_obs` only if live dump fails) so `BlockedAppTapGuard`, `inspect_tap_risk`,
                 // `detect_hidden_secure_keypad`, and IME-occlusion guard cannot be bypassed by stale `last_obs`.
                 let (cached, cached_ime) = {
-                    let guard = self.last_obs.lock().unwrap();
+                    let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         guard
                             .as_ref()
@@ -581,7 +581,7 @@ impl AndroidClient {
                 resolved_xy = Some(pt);
             }
             let (cached, cached_ime) = {
-                let guard = self.last_obs.lock().unwrap();
+                let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     guard
                         .as_ref()
@@ -624,7 +624,7 @@ impl AndroidClient {
             let (sw, sh) = self
                 .last_obs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|o| (o.width, o.height))
                 .filter(|&(w, h)| w > 0 && h > 0)
@@ -1187,7 +1187,7 @@ impl AndroidClient {
                 } else {
                     self.pseudonyms
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .substitute_strict(raw_text)?
                 };
                 self.backend
@@ -1591,7 +1591,8 @@ impl AndroidClient {
                             if !found.is_empty() {
                                 let mut matched_node = found[0].clone();
                                 if privacy_mode_env_enabled() {
-                                    let mut store = self.pseudonyms.lock().unwrap();
+                                    let mut store =
+                                        self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
                                     let _ = redact_ax_nodes(
                                         std::slice::from_mut(&mut matched_node),
                                         RedactionMode::Irreversible,
@@ -1701,7 +1702,7 @@ impl AndroidClient {
                 } else {
                     self.pseudonyms
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .substitute_strict(raw_text)?
                 };
                 let method = req.type_method.as_deref().unwrap_or("auto");
@@ -1841,13 +1842,17 @@ impl AndroidClient {
                         .to_string();
                     self.prior_zen
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .entry(target.clone())
                         .or_insert_with(|| zen.clone());
                     let _ = self.settings_journal.record_zen_mode(&target, zen);
                     self.backend.set_dnd(&mode, Some(&target)).await
                 } else if mode == "off" {
-                    let prior = self.prior_zen.lock().unwrap().remove(&target);
+                    let prior = self
+                        .prior_zen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&target);
                     let _ = self.settings_journal.clear_zen_mode(&target);
                     let restore_mode = zen_mode_to_dnd_name(prior.as_deref().unwrap_or("0"));
                     self.backend.set_dnd(restore_mode, Some(&target)).await
@@ -2121,7 +2126,7 @@ impl AndroidClient {
 
         // Fresh observation & takeover generation requirement.
         let (latest, obs_takeover_gen) = {
-            let guard = self.last_obs.lock().unwrap();
+            let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.as_ref().map(|o| o.observation_id.clone()),
                 guard.as_ref().map(|o| o.takeover_gen),
@@ -2429,7 +2434,7 @@ impl AndroidClient {
         if let Some(ref raw_ref) = req.element_ref {
             let (base_ref, _) = parse_generation_pinned_ref(raw_ref);
             let (found_bounds, obs_takeover_gen) = {
-                let guard = self.last_obs.lock().unwrap();
+                let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
                 let tg = guard.as_ref().map(|o| o.takeover_gen);
                 let bounds = guard
                     .as_ref()
@@ -2480,7 +2485,7 @@ impl AndroidClient {
                 let nodes = self
                     .last_obs
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|o| o.ax_nodes.clone())
                     .unwrap_or_default();

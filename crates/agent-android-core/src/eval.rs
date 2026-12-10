@@ -264,7 +264,9 @@ impl<'de> Deserialize<'de> for Postcondition {
                 "Postcondition shorthand object must contain exactly one key (all|any|not|text|gone_text|selector|foreground|logcat_regex|screen_changed|content_provider_query|device_file_exists|sqlite_query|app_installed|notification_matches)",
             ));
         }
-        let (key, inner) = obj.iter().next().expect("checked obj.len() == 1");
+        let (key, inner) = obj.iter().next().ok_or_else(|| {
+            serde::de::Error::custom("Postcondition shorthand object must contain exactly one key")
+        })?;
         match key.as_str() {
             "all" => Ok(Self::All {
                 conditions: serde_json::from_value(inner.clone())
@@ -1193,5 +1195,26 @@ mod tests {
         assert_eq!(err1.code(), "BLOCKED_DEVICE_PATH");
         let err2 = validate_device_eval_path("/data/misc/keystore/user_0").unwrap_err();
         assert_eq!(err2.code(), "BLOCKED_DEVICE_PATH");
+    }
+
+    #[test]
+    fn postcondition_shorthand_rejects_empty_and_multi_key_objects() {
+        // Empty object: no keys -> explicit deserialize error, no panic.
+        let err = serde_json::from_value::<Postcondition>(serde_json::json!({})).unwrap_err();
+        assert!(err.to_string().contains("exactly one key"), "{err}");
+        // Multi-key shorthand (no `op`) -> explicit error.
+        let err = serde_json::from_value::<Postcondition>(
+            serde_json::json!({"text": "a", "foreground": "b"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exactly one key"), "{err}");
+        // Non-object -> explicit error.
+        assert!(serde_json::from_value::<Postcondition>(serde_json::json!([])).is_err());
+        assert!(serde_json::from_value::<Postcondition>(serde_json::json!(null)).is_err());
+        assert!(serde_json::from_value::<Postcondition>(serde_json::json!(42)).is_err());
+        // Valid single-key shorthand still parses (round-trip invariant).
+        let ok: Postcondition =
+            serde_json::from_value(serde_json::json!({"text": "hello"})).unwrap();
+        assert!(matches!(ok, Postcondition::TextContains { .. }));
     }
 }

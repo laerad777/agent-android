@@ -125,6 +125,18 @@ pub struct OAuthError {
     pub error_description: String,
 }
 
+fn oauth_poisoned_error() -> OAuthError {
+    OAuthError::new(
+        503,
+        "server_error",
+        "OAuth authorization server state is unavailable.",
+    )
+}
+
+fn checked_expiry(now: Instant, ttl: Duration) -> Instant {
+    now.checked_add(ttl).unwrap_or(now)
+}
+
 impl OAuthError {
     pub fn new(status: u16, error: impl Into<String>, desc: impl Into<String>) -> Self {
         Self {
@@ -407,7 +419,10 @@ impl OAuthServer {
             token_endpoint_auth_method: auth_method,
         };
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| oauth_poisoned_error())?;
         if st.clients.len() >= self.config.max_clients {
             return Err(OAuthError::new(
                 429,
@@ -482,7 +497,10 @@ impl OAuthServer {
         query: &OAuthAuthorizeQuery,
         now: Instant,
     ) -> Result<OAuthConsentChallenge, OAuthError> {
-        let mut st_guard = self.state.lock().unwrap();
+        let mut st_guard = self
+            .state
+            .lock()
+            .map_err(|_| oauth_poisoned_error())?;
         let st = &mut *st_guard;
         let client_name = {
             let client = self.validate_authorize_query(st, query)?;
@@ -511,7 +529,7 @@ impl OAuthServer {
                 code_challenge: query.code_challenge.clone(),
                 state: query.state.clone(),
                 scope: query.scope.clone(),
-                expires_at: now + self.config.code_ttl,
+                expires_at: checked_expiry(now, self.config.code_ttl),
             },
         );
 
@@ -556,7 +574,10 @@ impl OAuthServer {
             ));
         }
 
-        let mut st_guard = self.state.lock().unwrap();
+        let mut st_guard = self
+            .state
+            .lock()
+            .map_err(|_| oauth_poisoned_error())?;
         let st = &mut *st_guard;
         let _ = self.validate_authorize_query(st, query)?;
 
@@ -610,7 +631,7 @@ impl OAuthServer {
                 redirect_uri: query.redirect_uri.clone(),
                 code_challenge: query.code_challenge.clone(),
                 scope: query.scope.clone(),
-                expires_at: now + self.config.code_ttl,
+                expires_at: checked_expiry(now, self.config.code_ttl),
             },
         );
 
@@ -659,7 +680,10 @@ impl OAuthServer {
             ));
         }
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| oauth_poisoned_error())?;
         let Some(rec) = st.codes.remove(&req.code) else {
             return Err(OAuthError::new(
                 400,
@@ -692,8 +716,17 @@ impl OAuthServer {
         }
 
         st.tokens.retain(|t| t.expires_at > now);
+        if self.config.max_tokens == 0 {
+            return Err(OAuthError::new(
+                429,
+                "rate_limit_exceeded",
+                "Access token capacity is zero.",
+            ));
+        }
         while st.tokens.len() >= self.config.max_tokens {
-            st.tokens.pop_front();
+            if st.tokens.pop_front().is_none() {
+                break;
+            }
         }
 
         let access_token = format!(
@@ -705,7 +738,7 @@ impl OAuthServer {
         st.tokens.push_back(TokenRecord {
             token_sha256,
             client_id: rec.client_id,
-            expires_at: now + self.config.token_ttl,
+            expires_at: checked_expiry(now, self.config.token_ttl),
         });
 
         Ok(OAuthTokenResponse {
@@ -735,7 +768,10 @@ impl OAuthServer {
             return None;
         }
         let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut st = self.state.lock().unwrap();
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
         st.tokens.retain(|t| t.expires_at > now);
         let mut matched_client: Option<String> = None;
         for rec in &st.tokens {
@@ -752,7 +788,10 @@ impl OAuthServer {
             return false;
         }
         let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut st = self.state.lock().unwrap();
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
         let before = st.tokens.len();
         st.tokens
             .retain(|rec| !constant_time_eq(&candidate, &rec.token_sha256));
@@ -1219,4 +1258,420 @@ mod tests {
         assert!(!srv.validate_bearer(&tok.access_token));
         assert!(!srv.revoke_token(&tok.access_token));
     }
+    // ----- hardening: edge / boundary / roundtrip -----
+
+    fn poison_oauth_state(srv: &OAuthServer) {
+        std::thread::scope(|scope| {
+            let state = &srv.state;
+            let h = scope.spawn(move || {
+                let _g = state.lock().unwrap();
+                panic!("intentional poison");
+            });
+            let _ = h.join();
+        });
+    }
+
+    #[test]
+    fn pkce_rfc7636_vector_and_verifier_boundaries() {
+        // RFC 7636 Appendix B test vector.
+        assert_eq!(
+            compute_pkce_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345"),
+            "STsJoFqc4CypHBQZtFjIFIpJfeZADuXmgnrL4i5pWls"
+        );
+        assert_eq!(compute_pkce_s256(""), "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU");
+        let v42 = "a".repeat(42);
+        let v43 = "a".repeat(43);
+        let v128 = "a".repeat(128);
+        let v129 = "a".repeat(129);
+        assert!(!is_valid_pkce_verifier(""));
+        assert!(!is_valid_pkce_verifier(&v42));
+        assert!(is_valid_pkce_verifier(&v43));
+        assert!(is_valid_pkce_verifier(&v128));
+        assert!(!is_valid_pkce_verifier(&v129));
+        // Full unreserved alphabet accepted; reserved / non-ASCII rejected.
+        assert!(is_valid_pkce_verifier(&"-._~".repeat(11)));
+        for bad in ["+", "/", "=", "%", " ", "\u{00e9}", "\u{1f600}"] {
+            let mut s = "a".repeat(42);
+            s.push_str(bad);
+            assert!(!is_valid_pkce_verifier(&s), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_authority_and_redirect_uri_edge_table() {
+        for good in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "localhost:8080",
+            "127.0.0.1:65535",
+            "[::1]",
+            "[::1]:8443",
+            "localhost:080",
+        ] {
+            assert!(is_valid_loopback_authority(good), "good: {good}");
+        }
+        for bad in [
+            "",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:",
+            "localhost:80:90",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]junk",
+            "127.0.0.1@evil.example",
+            "evil.example",
+            "192.168.1.1",
+            "localhost/path",
+            "local host",
+            "localhost\t",
+            "0.0.0.0",
+            "::1",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(!is_valid_loopback_authority(bad), "bad: {bad:?}");
+        }
+        for good in [
+            "http://localhost/cb",
+            "http://localhost",
+            "http://127.0.0.1:49152/callback?x=1",
+            "https://[::1]:8443/cb",
+            "http://[::1]/cb",
+        ] {
+            assert!(is_valid_loopback_redirect_uri(good), "good: {good}");
+        }
+        for bad in [
+            "",
+            "http://localhost/cb#frag",
+            "http://localhost\\cb",
+            "http://exa mple/",
+            "ftp://localhost/cb",
+            "http://127.0.0.1%09@evil.example/",
+            "https://user:pw@localhost/cb",
+            "http://localhost:0/cb",
+            "http://localhost:99999/cb",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_valid_loopback_redirect_uri(bad), "bad: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn urlencoded_roundtrip_percent_edges_and_unicode() {
+        // url_encode -> parse_urlencoded_pairs roundtrip for reserved + unicode.
+        for original in [
+            "",
+            "simple",
+            "a+b c&d=e?f#g",
+            "%25%41",
+            "caf\u{00e9} \u{1f600}",
+            "a/b:c",
+            "~-._unreserved123",
+        ] {
+            let encoded = url_encode(original);
+            let map = parse_urlencoded_pairs(&format!("k={encoded}"));
+            assert_eq!(map.get("k").map(String::as_str), Some(original), "roundtrip {original:?} via {encoded:?}");
+        }
+        // '+' decodes to space; incomplete/invalid percent sequences stay literal.
+        let m = parse_urlencoded_pairs("a=b+c&b=%41%4&c=%zz&d=%&e=%GZ&f&g=");
+        assert_eq!(m.get("a").unwrap(), "b c");
+        assert_eq!(m.get("b").unwrap(), "A%4");
+        assert_eq!(m.get("c").unwrap(), "%zz");
+        assert_eq!(m.get("d").unwrap(), "%");
+        assert_eq!(m.get("e").unwrap(), "%GZ");
+        assert_eq!(m.get("f").unwrap(), "");
+        assert_eq!(m.get("g").unwrap(), "");
+        assert!(parse_urlencoded_pairs("").is_empty());
+        assert!(parse_urlencoded_pairs("&&&").is_empty());
+        // percent_decode: trailing %XX at end of input decodes.
+        assert_eq!(percent_decode("x%41"), "xA");
+        assert_eq!(percent_decode("%e2%98%83"), "\u{2603}");
+        // Invalid UTF-8 bytes become replacement chars, never panic.
+        assert_eq!(percent_decode("%ff%fe"), "\u{fffd}\u{fffd}");
+        // Duplicate keys: last wins (HashMap insert order).
+        assert_eq!(parse_urlencoded_pairs("k=1&k=2").get("k").unwrap(), "2");
+    }
+
+    #[test]
+    fn parse_token_request_empty_malformed_and_roundtrip() {
+        // Empty body falls to form branch with defaults.
+        let empty = parse_token_request("application/x-www-form-urlencoded", "").unwrap();
+        assert_eq!(empty.grant_type, "");
+        assert_eq!(empty.code, "");
+        // "{}" JSON with defaults.
+        let braces = parse_token_request("application/x-www-form-urlencoded", "{}").unwrap();
+        assert_eq!(braces.grant_type, "");
+        // Malformed JSON rejected (body-sniffed and content-type-sniffed).
+        for ct in ["application/json", "text/plain"] {
+            let err = parse_token_request(ct, "{bad json").unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.error, "invalid_request");
+        }
+        // JSON with wrong types rejected, not silently defaulted.
+        assert!(parse_token_request("application/json", "{\"grant_type\":123}").is_err());
+        // Form roundtrip incl unicode value.
+        let form = parse_token_request(
+            "application/x-www-form-urlencoded",
+            "grant_type=authorization_code&code=a%20b&code_verifier=caf%C3%A9",
+        )
+        .unwrap();
+        assert_eq!(form.grant_type, "authorization_code");
+        assert_eq!(form.code, "a b");
+        assert_eq!(form.code_verifier, "caf\u{00e9}");
+        // JSON roundtrip.
+        let js = parse_token_request(
+            "application/json; charset=utf-8",
+            "{\"grant_type\":\"authorization_code\",\"code\":\"x\",\"redirect_uri\":\"http://127.0.0.1/cb\",\"client_id\":\"c\",\"code_verifier\":\"v\"}",
+        )
+        .unwrap();
+        assert_eq!(js.client_id, "c");
+        assert_eq!(js.redirect_uri, "http://127.0.0.1/cb");
+    }
+
+    #[test]
+    fn zero_capacity_token_exchange_fails_fast_instead_of_looping() {
+        // Regression: max_tokens==0 used to spin forever in the eviction loop.
+        let mut cfg = OAuthConfig::new("http://127.0.0.1:4321", "http://127.0.0.1:4321/mcp");
+        cfg.max_tokens = 0;
+        let srv = OAuthServer::with_config(cfg);
+        let reg = srv
+            .register_client(OAuthRegisterRequest {
+                client_name: None,
+                redirect_uris: vec!["http://127.0.0.1:45678/cb".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            })
+            .unwrap();
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345";
+        let q = OAuthAuthorizeQuery {
+            response_type: "code".into(),
+            client_id: reg.client_id.clone(),
+            redirect_uri: "http://127.0.0.1:45678/cb".into(),
+            code_challenge: compute_pkce_s256(verifier),
+            code_challenge_method: "S256".into(),
+            state: None,
+            scope: None,
+        };
+        let consent = srv.request_consent(&q).unwrap();
+        let auth = srv
+            .authorize_with_consent(&q, &consent.consent_nonce, srv.consent_token())
+            .unwrap();
+        let err = srv
+            .exchange_token(&OAuthTokenRequest {
+                grant_type: "authorization_code".into(),
+                code: auth.code,
+                redirect_uri: "http://127.0.0.1:45678/cb".into(),
+                client_id: reg.client_id.clone(),
+                code_verifier: verifier.into(),
+            })
+            .unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(err.error, "rate_limit_exceeded");
+    }
+
+    #[test]
+    fn zero_capacity_clients_and_codes_fail_closed() {
+        let mut cfg = OAuthConfig::new("http://127.0.0.1:4321", "http://127.0.0.1:4321/mcp");
+        cfg.max_clients = 0;
+        cfg.max_codes = 0;
+        let srv = OAuthServer::with_config(cfg);
+        let err = srv
+            .register_client(OAuthRegisterRequest {
+                client_name: None,
+                redirect_uris: vec!["http://127.0.0.1:45678/cb".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.status, 429);
+    }
+
+    #[test]
+    fn huge_ttl_expiry_saturates_without_panic_and_expires_immediately() {
+        let now = Instant::now();
+        assert_eq!(checked_expiry(now, Duration::MAX), now);
+        assert_eq!(
+            checked_expiry(now, Duration::from_secs(60)),
+            now.checked_add(Duration::from_secs(60)).unwrap()
+        );
+        // End-to-end: oversized code_ttl config must not panic on consent issue;
+        // the code is born expired, so exchange fails closed.
+        let mut cfg = OAuthConfig::new("http://127.0.0.1:4321", "http://127.0.0.1:4321/mcp");
+        cfg.code_ttl = Duration::MAX;
+        let srv = OAuthServer::with_config(cfg);
+        let reg = srv
+            .register_client(OAuthRegisterRequest {
+                client_name: None,
+                redirect_uris: vec!["http://127.0.0.1:45678/cb".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            })
+            .unwrap();
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345";
+        let q = OAuthAuthorizeQuery {
+            response_type: "code".into(),
+            client_id: reg.client_id.clone(),
+            redirect_uri: "http://127.0.0.1:45678/cb".into(),
+            code_challenge: compute_pkce_s256(verifier),
+            code_challenge_method: "S256".into(),
+            state: None,
+            scope: None,
+        };
+        let t0 = Instant::now();
+        let consent = srv.request_consent_at(&q, t0).unwrap();
+        // Consent itself expires_at == t0 (saturated), so authorize at t0 sees it expired.
+        let err = srv
+            .authorize_with_consent_at(&q, &consent.consent_nonce, srv.consent_token(), t0)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+    }
+
+    #[test]
+    fn poisoned_oauth_state_fails_closed_everywhere() {
+        let srv = OAuthServer::new("http://127.0.0.1:8765", "http://127.0.0.1:8765/mcp");
+        let reg = srv
+            .register_client(OAuthRegisterRequest {
+                client_name: None,
+                redirect_uris: vec!["http://127.0.0.1:45678/cb".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            })
+            .unwrap();
+        poison_oauth_state(&srv);
+        let err = srv
+            .register_client(OAuthRegisterRequest {
+                client_name: None,
+                redirect_uris: vec!["http://127.0.0.1:45679/cb".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.error, "server_error");
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345";
+        let q = OAuthAuthorizeQuery {
+            response_type: "code".into(),
+            client_id: reg.client_id.clone(),
+            redirect_uri: "http://127.0.0.1:45678/cb".into(),
+            code_challenge: compute_pkce_s256(verifier),
+            code_challenge_method: "S256".into(),
+            state: None,
+            scope: None,
+        };
+        assert_eq!(srv.request_consent(&q).unwrap_err().status, 503);
+        assert_eq!(
+            srv.authorize_with_consent(&q, "nonce", srv.consent_token())
+                .unwrap_err()
+                .status,
+            503
+        );
+        assert_eq!(
+            srv.exchange_token(&OAuthTokenRequest {
+                grant_type: "authorization_code".into(),
+                code: "x".into(),
+                redirect_uri: "http://127.0.0.1:45678/cb".into(),
+                client_id: reg.client_id.clone(),
+                code_verifier: verifier.into(),
+            })
+            .unwrap_err()
+            .status,
+            503
+        );
+        // Fail-closed authentication: poisoned state validates nothing.
+        assert!(!srv.validate_bearer("anything"));
+        assert_eq!(srv.validate_bearer_client_id("anything"), None);
+        assert!(!srv.revoke_token("anything"));
+    }
+
+    #[test]
+    fn code_reuse_and_wrong_verifier_and_expiry_boundaries() {
+        let srv = OAuthServer::new("http://127.0.0.1:8765", "http://127.0.0.1:8765/mcp");
+        let reg = srv
+            .register_client(OAuthRegisterRequest {
+                client_name: None,
+                redirect_uris: vec!["http://127.0.0.1:45678/cb".into()],
+                grant_types: None,
+                response_types: None,
+                token_endpoint_auth_method: None,
+            })
+            .unwrap();
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345";
+        let wrong = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12346";
+        let q = OAuthAuthorizeQuery {
+            response_type: "code".into(),
+            client_id: reg.client_id.clone(),
+            redirect_uri: "http://127.0.0.1:45678/cb".into(),
+            code_challenge: compute_pkce_s256(verifier),
+            code_challenge_method: "S256".into(),
+            state: Some("s".into()),
+            scope: None,
+        };
+        let t0 = Instant::now();
+        let consent = srv.request_consent_at(&q, t0).unwrap();
+        // Consent reuse: second authorize with same nonce fails.
+        let a1 = srv
+            .authorize_with_consent_at(&q, &consent.consent_nonce, srv.consent_token(), t0)
+            .unwrap();
+        assert_eq!(
+            srv.authorize_with_consent_at(&q, &consent.consent_nonce, srv.consent_token(), t0)
+                .unwrap_err()
+                .error,
+            "access_denied"
+        );
+        // Wrong verifier consumes the code (single-use even on failure).
+        let bad = srv.exchange_token_at(
+            &OAuthTokenRequest {
+                grant_type: "authorization_code".into(),
+                code: a1.code.clone(),
+                redirect_uri: "http://127.0.0.1:45678/cb".into(),
+                client_id: reg.client_id.clone(),
+                code_verifier: wrong.into(),
+            },
+            t0,
+        );
+        assert_eq!(bad.unwrap_err().error, "invalid_grant");
+        let reuse = srv.exchange_token_at(
+            &OAuthTokenRequest {
+                grant_type: "authorization_code".into(),
+                code: a1.code,
+                redirect_uri: "http://127.0.0.1:45678/cb".into(),
+                client_id: reg.client_id.clone(),
+                code_verifier: verifier.into(),
+            },
+            t0,
+        );
+        assert_eq!(reuse.unwrap_err().error, "invalid_grant");
+        // Empty verifier / wrong grant type rejected before touching state.
+        assert_eq!(
+            srv.exchange_token(&OAuthTokenRequest {
+                grant_type: "authorization_code".into(),
+                code: "x".into(),
+                redirect_uri: "http://127.0.0.1:45678/cb".into(),
+                client_id: reg.client_id.clone(),
+                code_verifier: "".into(),
+            })
+            .unwrap_err()
+            .error,
+            "invalid_grant"
+        );
+        assert_eq!(
+            srv.exchange_token(&OAuthTokenRequest {
+                grant_type: "password".into(),
+                code: "x".into(),
+                redirect_uri: "http://127.0.0.1:45678/cb".into(),
+                client_id: reg.client_id.clone(),
+                code_verifier: verifier.into(),
+            })
+            .unwrap_err()
+            .error,
+            "unsupported_grant_type"
+        );
+    }
+
 }

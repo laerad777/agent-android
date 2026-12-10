@@ -35,11 +35,20 @@ fn extract_package_from_component(comp: &str) -> Option<String> {
     }
 }
 
+/// Compile `pattern` once into a shared [`OnceLock<Option<Regex>>`]; a pattern that
+/// fails to compile degrades to "no match" for that parser instead of panicking.
+fn cached_regex(cell: &'static OnceLock<Option<Regex>>, pattern: &str) -> Option<&'static Regex> {
+    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
+}
+
 fn iter_window_blocks(windows_out: &str) -> Vec<(String, Vec<&str>)> {
-    static WIN_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-    let re = WIN_HEADER_RE.get_or_init(|| {
-        Regex::new(r"Window\s+#\d+\s+Window\{[0-9a-fA-F]+\s+u\d+\s+([^}]+)\}").unwrap()
-    });
+    static WIN_HEADER_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = cached_regex(
+        &WIN_HEADER_RE,
+        r"Window\s+#\d+\s+Window\{[0-9a-fA-F]+\s+u\d+\s+([^}]+)\}",
+    ) else {
+        return Vec::new();
+    };
     let mut blocks = Vec::new();
     let mut cur_title: Option<String> = None;
     let mut cur_lines: Vec<&str> = Vec::new();
@@ -80,22 +89,28 @@ fn is_window_block_visible(block: &str) -> bool {
 
 /// Parse foreground package, activity, and visible multi-window packages from `dumpsys`.
 pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> ForegroundState {
-    static RESUMED_RE: OnceLock<Regex> = OnceLock::new();
-    static CURRENT_FOCUS_RE: OnceLock<Regex> = OnceLock::new();
-    static FOCUSED_APP_RE: OnceLock<Regex> = OnceLock::new();
+    static RESUMED_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static CURRENT_FOCUS_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static FOCUSED_APP_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let resumed_re = RESUMED_RE.get_or_init(|| {
-        Regex::new(
-            r"(?:topResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
-        )
-        .unwrap()
-    });
-    let current_focus_re = CURRENT_FOCUS_RE.get_or_init(|| {
-        Regex::new(r"mCurrentFocus=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}\n]+)\}").unwrap()
-    });
-    let focused_app_re = FOCUSED_APP_RE.get_or_init(|| {
-        Regex::new(r"mFocusedApp=(?:AppWindowToken|ActivityRecord)\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)").unwrap()
-    });
+    let Some(resumed_re) = cached_regex(
+        &RESUMED_RE,
+        r"(?:topResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
+    ) else {
+        return ForegroundState::default();
+    };
+    let Some(current_focus_re) = cached_regex(
+        &CURRENT_FOCUS_RE,
+        r"mCurrentFocus=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}\n]+)\}",
+    ) else {
+        return ForegroundState::default();
+    };
+    let Some(focused_app_re) = cached_regex(
+        &FOCUSED_APP_RE,
+        r"mFocusedApp=(?:AppWindowToken|ActivityRecord)\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
+    ) else {
+        return ForegroundState::default();
+    };
 
     let mut primary_activity: Option<String> = None;
     let mut primary_package: Option<String> = None;
@@ -330,14 +345,22 @@ pub fn parse_auth_state(
 
 /// Detect active or ringing cellular / VoIP calls across multi-SIM telephony & telecom.
 pub fn parse_call_state(telephony_out: &str, telecom_out: &str) -> CallState {
-    static PHONE_ID_RE: OnceLock<Regex> = OnceLock::new();
-    static CALL_STATE_RE: OnceLock<Regex> = OnceLock::new();
-    static TELECOM_STATE_RE: OnceLock<Regex> = OnceLock::new();
+    static PHONE_ID_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static CALL_STATE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static TELECOM_STATE_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let phone_re = PHONE_ID_RE.get_or_init(|| Regex::new(r"Phone Id\s*=\s*(\d+)").unwrap());
-    let state_re = CALL_STATE_RE.get_or_init(|| Regex::new(r"\bmCallState\s*=\s*(\d+)").unwrap());
-    let tc_re = TELECOM_STATE_RE
-        .get_or_init(|| Regex::new(r"\b(RINGING|ACTIVE|DIALING|CONNECTING)\b").unwrap());
+    let Some(phone_re) = cached_regex(&PHONE_ID_RE, r"Phone Id\s*=\s*(\d+)") else {
+        return CallState::default();
+    };
+    let Some(state_re) = cached_regex(&CALL_STATE_RE, r"\bmCallState\s*=\s*(\d+)") else {
+        return CallState::default();
+    };
+    let Some(tc_re) = cached_regex(
+        &TELECOM_STATE_RE,
+        r"\b(RINGING|ACTIVE|DIALING|CONNECTING)\b",
+    ) else {
+        return CallState::default();
+    };
 
     let mut phone_states = BTreeMap::new();
     let mut cur_phone = "0".to_string();
@@ -451,9 +474,9 @@ pub fn parse_banner_state(notification_out: &str, windows_out: &str) -> BannerSt
     }
 }
 
-fn viewport_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"DisplayViewport\{([^{}]*)\}").unwrap())
+fn viewport_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    cached_regex(&RE, r"DisplayViewport\{([^{}]*)\}")
 }
 
 fn viewport_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
@@ -470,7 +493,9 @@ fn active_viewport_rotation(
     display_out: &str,
     target_display: Option<u32>,
 ) -> (Option<u32>, String) {
-    let re = viewport_re();
+    let Some(re) = viewport_re() else {
+        return (None, display_out.to_string());
+    };
     let wanted = target_display.unwrap_or(0);
     let mut by_id: Option<u32> = None;
     let mut internal: Option<u32> = None;
@@ -520,10 +545,11 @@ fn active_viewport_rotation(
 /// Vivo / iQOO (OriginOS) prints `Viewport INTERNAL ... orientation=N` instead of
 /// `DisplayViewport{...}`.
 fn vivo_viewport_rotation(display_out: &str) -> Option<u32> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"Viewport\s+INTERNAL\b[^\n]*?\borientation\s*[=:]\s*([0-3])\b").unwrap()
-    });
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = cached_regex(
+        &RE,
+        r"Viewport\s+INTERNAL\b[^\n]*?\borientation\s*[=:]\s*([0-3])\b",
+    )?;
     re.captures(display_out)
         .and_then(|c| c[1].parse::<u32>().ok())
 }
@@ -541,25 +567,37 @@ pub fn parse_display_state_for(
     display_out: &str,
     target_display: Option<u32>,
 ) -> DisplayState {
-    static PHYS_SIZE_RE: OnceLock<Regex> = OnceLock::new();
-    static OVR_SIZE_RE: OnceLock<Regex> = OnceLock::new();
-    static PHYS_DEN_RE: OnceLock<Regex> = OnceLock::new();
-    static OVR_DEN_RE: OnceLock<Regex> = OnceLock::new();
-    static SURF_ROT_RE: OnceLock<Regex> = OnceLock::new();
-    static ROT_NAMED_RE: OnceLock<Regex> = OnceLock::new();
+    static PHYS_SIZE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static OVR_SIZE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static PHYS_DEN_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static OVR_DEN_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static SURF_ROT_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static ROT_NAMED_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let phys_size_re =
-        PHYS_SIZE_RE.get_or_init(|| Regex::new(r"Physical size:\s*(\d+)x(\d+)").unwrap());
-    let ovr_size_re =
-        OVR_SIZE_RE.get_or_init(|| Regex::new(r"Override size:\s*(\d+)x(\d+)").unwrap());
-    let phys_den_re = PHYS_DEN_RE.get_or_init(|| Regex::new(r"Physical density:\s*(\d+)").unwrap());
-    let ovr_den_re = OVR_DEN_RE.get_or_init(|| Regex::new(r"Override density:\s*(\d+)").unwrap());
-    let surf_rot_re = SURF_ROT_RE.get_or_init(|| {
-        Regex::new(r"(?:SurfaceOrientation|mCurrentOrientation|orientation)\s*[:=]\s*([0-3])\b")
-            .unwrap()
-    });
-    let rot_named_re =
-        ROT_NAMED_RE.get_or_init(|| Regex::new(r"(?:ROTATION_|Rotation)(0|90|180|270)\b").unwrap());
+    let Some(phys_size_re) = cached_regex(&PHYS_SIZE_RE, r"Physical size:\s*(\d+)x(\d+)") else {
+        return DisplayState::default();
+    };
+    let Some(ovr_size_re) = cached_regex(&OVR_SIZE_RE, r"Override size:\s*(\d+)x(\d+)") else {
+        return DisplayState::default();
+    };
+    let Some(phys_den_re) = cached_regex(&PHYS_DEN_RE, r"Physical density:\s*(\d+)") else {
+        return DisplayState::default();
+    };
+    let Some(ovr_den_re) = cached_regex(&OVR_DEN_RE, r"Override density:\s*(\d+)") else {
+        return DisplayState::default();
+    };
+    let Some(surf_rot_re) = cached_regex(
+        &SURF_ROT_RE,
+        r"(?:SurfaceOrientation|mCurrentOrientation|orientation)\s*[:=]\s*([0-3])\b",
+    ) else {
+        return DisplayState::default();
+    };
+    let Some(rot_named_re) = cached_regex(
+        &ROT_NAMED_RE,
+        r"(?:ROTATION_|Rotation)(0|90|180|270)\b",
+    ) else {
+        return DisplayState::default();
+    };
 
     let physical = phys_size_re.captures(wm_size).map(|c| {
         (
@@ -641,15 +679,21 @@ pub fn parse_active_uiautomation(
     processes_out: &str,
     accessibility_out: &str,
 ) -> UiAutomationOwner {
-    static ACTIVE_INSTR_RE: OnceLock<Regex> = OnceLock::new();
-    static COMP_RE: OnceLock<Regex> = OnceLock::new();
+    static ACTIVE_INSTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static COMP_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let active_re = ACTIVE_INSTR_RE.get_or_init(|| {
-        Regex::new(r"ActiveInstrumentation\{[^}]*\{([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)\}").unwrap()
-    });
-    let comp_re = COMP_RE.get_or_init(|| {
-        Regex::new(r"mClass=ComponentInfo\{([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)\}").unwrap()
-    });
+    let Some(active_re) = cached_regex(
+        &ACTIVE_INSTR_RE,
+        r"ActiveInstrumentation\{[^}]*\{([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)\}",
+    ) else {
+        return UiAutomationOwner::default();
+    };
+    let Some(comp_re) = cached_regex(
+        &COMP_RE,
+        r"mClass=ComponentInfo\{([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)\}",
+    ) else {
+        return UiAutomationOwner::default();
+    };
 
     let mut pkg = None;
     let mut comp = None;
@@ -771,27 +815,46 @@ pub fn parse_surfaceflinger_display_ids(
     cmd_display_out: &str,
     dumpsys_display_out: &str,
 ) -> Vec<SurfaceFlingerDisplay> {
-    static SF_RE: OnceLock<Regex> = OnceLock::new();
-    static SF_NAME_RE: OnceLock<Regex> = OnceLock::new();
-    static UNIQUE_RE: OnceLock<Regex> = OnceLock::new();
-    static INFO_NAME_RE: OnceLock<Regex> = OnceLock::new();
-    static INFO_ID_RE: OnceLock<Regex> = OnceLock::new();
-    static MDISPLAY_RE: OnceLock<Regex> = OnceLock::new();
-    static STATE_RE: OnceLock<Regex> = OnceLock::new();
+    static SF_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static SF_NAME_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static UNIQUE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static INFO_NAME_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static INFO_ID_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static MDISPLAY_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static STATE_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let sf_re = SF_RE.get_or_init(|| {
-        Regex::new(r"^\s*Display\s+(\d+)\s*(?:\(HWC display (\d+)\))?\s*:?(.*)$").unwrap()
-    });
-    let sf_name_re = SF_NAME_RE.get_or_init(|| Regex::new(r#"displayName="([^"]*)""#).unwrap());
-    let unique_re =
-        UNIQUE_RE.get_or_init(|| Regex::new(r#"uniqueId[=:\s]+["']?local:(\d+)"#).unwrap());
-    let info_name_re = INFO_NAME_RE
-        .get_or_init(|| Regex::new(r#"(?:DisplayDeviceInfo|DisplayInfo)\{"([^"]*)""#).unwrap());
-    let info_id_re = INFO_ID_RE.get_or_init(|| Regex::new(r"\bdisplayId[ =](\d+)").unwrap());
-    let mdisplay_re = MDISPLAY_RE.get_or_init(|| Regex::new(r"\bmDisplayId=(\d+)").unwrap());
-    let state_re = STATE_RE.get_or_init(|| {
-        Regex::new(r"\bstate[ =](ON|OFF|DOZE_SUSPEND|DOZE|ON_SUSPEND|VR|UNKNOWN)\b").unwrap()
-    });
+    let Some(sf_re) = cached_regex(
+        &SF_RE,
+        r"^\s*Display\s+(\d+)\s*(?:\(HWC display (\d+)\))?\s*:?(.*)$",
+    ) else {
+        return Vec::new();
+    };
+    let Some(sf_name_re) = cached_regex(&SF_NAME_RE, r#"displayName="([^"]*)""#) else {
+        return Vec::new();
+    };
+    let Some(unique_re) =
+        cached_regex(&UNIQUE_RE, r#"uniqueId[=:\s]+["']?local:(\d+)"#)
+    else {
+        return Vec::new();
+    };
+    let Some(info_name_re) = cached_regex(
+        &INFO_NAME_RE,
+        r#"(?:DisplayDeviceInfo|DisplayInfo)\{"([^"]*)""#,
+    ) else {
+        return Vec::new();
+    };
+    let Some(info_id_re) = cached_regex(&INFO_ID_RE, r"\bdisplayId[ =](\d+)") else {
+        return Vec::new();
+    };
+    let Some(mdisplay_re) = cached_regex(&MDISPLAY_RE, r"\bmDisplayId=(\d+)") else {
+        return Vec::new();
+    };
+    let Some(state_re) = cached_regex(
+        &STATE_RE,
+        r"\bstate[ =](ON|OFF|DOZE_SUSPEND|DOZE|ON_SUSPEND|VR|UNKNOWN)\b",
+    ) else {
+        return Vec::new();
+    };
 
     let mut builders: Vec<SfDisplayBuilder> = Vec::new();
 
@@ -929,19 +992,30 @@ fn notification_extra(block: &[&str], key: &str) -> String {
 /// extras (falling back to `android.bigText`), post time, ongoing flag and category. Records
 /// repeated across dump sections are de-duplicated by key.
 pub fn parse_notifications(dumpsys_notification_noredact: &str) -> Vec<NotificationEntry> {
-    static PKG_RE: OnceLock<Regex> = OnceLock::new();
-    static KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static FLAGS_RE: OnceLock<Regex> = OnceLock::new();
-    static CATEGORY_RE: OnceLock<Regex> = OnceLock::new();
-    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static PKG_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static KEY_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static FLAGS_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static CATEGORY_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static TIME_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let pkg_re = PKG_RE.get_or_init(|| Regex::new(r"\bpkg=([A-Za-z0-9_.]+)").unwrap());
-    let key_re = KEY_RE.get_or_init(|| Regex::new(r"\bkey=(\S+)").unwrap());
-    let flags_re = FLAGS_RE.get_or_init(|| Regex::new(r"\bflags=0x([0-9a-fA-F]+)").unwrap());
-    let category_re = CATEGORY_RE.get_or_init(|| Regex::new(r"\bcategory=([A-Za-z_]+)").unwrap());
-    let time_re = TIME_RE.get_or_init(|| {
-        Regex::new(r"\b(postTime|when|mCreationTimeMs|mRankingTimeMs)=(\d{10,})").unwrap()
-    });
+    let Some(pkg_re) = cached_regex(&PKG_RE, r"\bpkg=([A-Za-z0-9_.]+)") else {
+        return Vec::new();
+    };
+    let Some(key_re) = cached_regex(&KEY_RE, r"\bkey=(\S+)") else {
+        return Vec::new();
+    };
+    let Some(flags_re) = cached_regex(&FLAGS_RE, r"\bflags=0x([0-9a-fA-F]+)") else {
+        return Vec::new();
+    };
+    let Some(category_re) = cached_regex(&CATEGORY_RE, r"\bcategory=([A-Za-z_]+)") else {
+        return Vec::new();
+    };
+    let Some(time_re) = cached_regex(
+        &TIME_RE,
+        r"\b(postTime|when|mCreationTimeMs|mRankingTimeMs)=(\d{10,})",
+    ) else {
+        return Vec::new();
+    };
 
     let lines: Vec<&str> = dumpsys_notification_noredact.lines().collect();
     let mut entries: Vec<NotificationEntry> = Vec::new();
@@ -1034,11 +1108,11 @@ pub fn parse_notifications(dumpsys_notification_noredact: &str) -> Vec<Notificat
 /// Parse `dumpsys power` wakefulness: `Some(true)` for `mWakefulness=Awake`, `Some(false)` for
 /// `Asleep`/`Dozing`/`Dreaming`, `None` when absent.
 pub fn parse_wakefulness_awake(power_out: &str) -> Option<bool> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"\b(?:mWakefulness(?:Raw)?|getWakefulnessLocked\(\))\s*=\s*([A-Za-z]+)")
-            .unwrap()
-    });
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = cached_regex(
+        &RE,
+        r"\b(?:mWakefulness(?:Raw)?|getWakefulnessLocked\(\))\s*=\s*([A-Za-z]+)",
+    )?;
     re.captures(power_out)
         .map(|c| c[1].eq_ignore_ascii_case("awake"))
 }
@@ -1047,15 +1121,12 @@ pub fn parse_wakefulness_awake(power_out: &str) -> Option<bool> {
 /// (`CredentialType: PIN|PASSWORD|PATTERN|NONE`, legacy numeric types, or `quality=`).
 /// Returns `PIN`, `PASSWORD`, `PATTERN`, or `NONE`.
 pub fn parse_credential_type(lock_settings_out: &str) -> Option<String> {
-    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
-    static QUALITY_RE: OnceLock<Regex> = OnceLock::new();
-    let type_re = TYPE_RE.get_or_init(|| {
-        Regex::new(r"(?i)\bCredential\s*Type\s*[:=]\s*(-?\d+|[A-Za-z_]+)").unwrap()
-    });
-    let quality_re =
-        QUALITY_RE.get_or_init(|| Regex::new(r"(?i)\bquality\s*[:=]\s*(\d+)").unwrap());
+    static TYPE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static QUALITY_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let type_re = cached_regex(&TYPE_RE, r"(?i)\bCredential\s*Type\s*[:=]\s*(-?\d+|[A-Za-z_]+)");
+    let quality_re = cached_regex(&QUALITY_RE, r"(?i)\bquality\s*[:=]\s*(\d+)");
 
-    if let Some(c) = type_re.captures(lock_settings_out) {
+    if let Some(c) = type_re.and_then(|re| re.captures(lock_settings_out)) {
         let raw = c[1].to_ascii_uppercase();
         let mapped = match raw.as_str() {
             "PIN" | "3" => Some("PIN"),
@@ -1069,7 +1140,7 @@ pub fn parse_credential_type(lock_settings_out: &str) -> Option<String> {
         }
     }
     let quality = quality_re
-        .captures(lock_settings_out)
+        .and_then(|re| re.captures(lock_settings_out))
         .and_then(|c| c[1].parse::<u64>().ok())?;
     let kind = match quality {
         0 => "NONE",

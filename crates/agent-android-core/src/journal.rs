@@ -146,7 +146,7 @@ impl ExecutionJournal {
             ax_diff_summary: extras.ax_diff_summary,
             thumbnail_b64: extras.thumbnail_b64,
         };
-        let mut guard = self.entries.lock().unwrap();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= self.capacity {
             guard.pop_front();
         }
@@ -159,24 +159,30 @@ impl ExecutionJournal {
         if limit == 0 {
             return Vec::new();
         }
-        let guard = self.entries.lock().unwrap();
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let skip = guard.len().saturating_sub(limit);
         guard.iter().skip(skip).cloned().collect()
     }
 
     /// Current number of entries retained in the ring buffer.
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether the ring buffer currently contains zero entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.lock().unwrap().is_empty()
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     /// Clear all retained entries from the ring buffer.
     pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -259,7 +265,7 @@ impl TaintTracker {
     /// Mark the session tainted (e.g., after `Outcome::Unknown`), flipping the abort flag
     /// to `true`, incrementing `generation`, and persisting `0600` `taint.json` when backed by disk.
     pub fn mark_tainted(&self, action: &str, reason: &str, seq: Option<u64>) -> TaintState {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.tainted = true;
         st.action = Some(action.to_string());
         st.reason = Some(reason.to_string());
@@ -277,7 +283,7 @@ impl TaintTracker {
     /// Clear taint after a fresh device observation (`observation_id`), reset the abort flag,
     /// and remove the persisted `taint.json` file when backed by disk.
     pub fn clear_on_observe(&self, observation_id: &str) -> TaintState {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !observation_id.trim().is_empty() {
             st.tainted = false;
             st.reason = None;
@@ -299,7 +305,7 @@ impl TaintTracker {
     /// Fail closed with `SESSION_TAINTED` (`EXIT_POLICY`) whenever the session is tainted
     /// (re-checking the backing `taint.json` file when configured).
     pub fn assert_clean(&self) -> CoreResult<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref p) = self.path {
             match read_private_bytes(p) {
                 Ok(Some(bytes)) => match serde_json::from_slice::<TaintState>(&bytes) {
@@ -353,7 +359,7 @@ impl TaintTracker {
 
     /// Return a snapshot of the current taint state.
     pub fn state(&self) -> TaintState {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 

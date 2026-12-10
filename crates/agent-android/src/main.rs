@@ -4333,7 +4333,12 @@ async fn dispatch_command(
                 .await
         }
         Commands::Health { .. } => {
-            unreachable!("health handled before dispatch")
+            // `health` is intercepted in `run_cli` before dispatch (it bypasses the
+            // daemon split). Keep dispatch total: a direct call gets an explicit error.
+            Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "`health` is handled before dispatch and cannot be routed to the daemon.",
+            ))
         }
         Commands::WaitAuth {
             until_unlocked,
@@ -4861,12 +4866,17 @@ async fn dispatch_command(
             )
             .await
         }
+        // These commands are intercepted in `run_cli` before dispatch. Keep dispatch
+        // total: a direct call gets an explicit error instead of a panic.
         Commands::Repl
         | Commands::Schema { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp { .. }
         | Commands::AddMcp { .. }
-        | Commands::ServeMirror { .. } => unreachable!(),
+        | Commands::ServeMirror { .. } => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            "this command is handled before daemon dispatch and cannot be routed here.",
+        )),
     }
 }
 
@@ -6947,5 +6957,82 @@ mod tests {
                 "expected receipt validation via run_cli_act for {argv:?}"
             );
         }
+    }
+
+    // ----- hardening: dispatch totality + pure-helper boundaries -----
+
+    #[tokio::test]
+    async fn dispatch_is_total_for_pre_dispatch_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        for args in [
+            &["agent-android", "--mock", "health"][..],
+            &["agent-android", "--mock", "health", "--all"][..],
+            &["agent-android", "--mock", "repl"][..],
+            &["agent-android", "--mock", "serve-mirror"][..],
+            &["agent-android", "--mock", "schema"][..],
+        ] {
+            let cli = parse_cli(args).unwrap();
+            let client = build_client(&cli, tmp.path());
+            let err = dispatch_command(client, &cli, None).await.unwrap_err();
+            assert_eq!(err.code(), "INVALID_PARAMS", "args={args:?}");
+            assert!(!err.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn pure_helpers_boundary_cases() {
+        // parse_var_pairs: duplicates last-wins, empty value allowed, junk rejected.
+        let m = parse_var_pairs(&["A=1".into(), "A=2".into(), "B=".into()]).unwrap();
+        assert_eq!(m.get("A").map(String::as_str), Some("2"));
+        assert_eq!(m.get("B").map(String::as_str), Some(""));
+        assert!(parse_var_pairs(&["NOEQUALS".into()]).is_err());
+        assert!(parse_var_pairs(&[]).unwrap().is_empty());
+        let kor = parse_var_pairs(&["키=값".into()]).unwrap();
+        assert_eq!(kor.get("키").map(String::as_str), Some("값"));
+
+        // parse_touch_plan_json / parse_match_order empty-input defaults.
+        assert!(parse_touch_plan_json(None).unwrap().is_none());
+        assert!(parse_touch_plan_json(Some("  ")).unwrap().is_none());
+        assert!(parse_touch_plan_json(Some("{bad")).is_err());
+        assert_eq!(parse_match_order(None).unwrap(), MatchOrder::Score);
+        assert_eq!(parse_match_order(Some(" SCORE ")).unwrap(), MatchOrder::Score);
+        assert!(parse_match_order(Some("diagonal")).is_err());
+
+        // is_resume_confirmation accepts only explicit yes spellings.
+        for yes in ["y", "Y", " yes ", "YES", "resume", "ReSuMe"] {
+            assert!(is_resume_confirmation(yes), "{yes:?}");
+        }
+        for no in ["", "n", "no", "yes please", "yess", "1", "r"] {
+            assert!(!is_resume_confirmation(no), "{no:?}");
+        }
+
+        // parse_cli_approval_receipt: blank is None, junk is an error, never a panic.
+        assert!(parse_cli_approval_receipt(None).unwrap().is_none());
+        assert!(parse_cli_approval_receipt(Some("   ")).unwrap().is_none());
+        assert!(parse_cli_approval_receipt(Some("not-json")).is_err());
+        assert!(parse_cli_approval_receipt(Some("@/nonexistent/receipt.json")).is_err());
+    }
+
+    #[test]
+    fn region_and_bench_category_edges() {
+        let r = parse_region("0,0,4294967295,1").unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 0, u32::MAX, 1));
+        let spaced = parse_region(" 10 , 20 , 30 , 40 ").unwrap();
+        assert_eq!((spaced.x, spaced.y, spaced.width, spaced.height), (10, 20, 30, 40));
+        for bad in ["", "1,2,3", "1,2,3,4,5", "1,2,3,-4", "1,2,3,4294967296", "a,b,c,d", "1,,3,4"] {
+            assert!(parse_region(bad).is_err(), "region={bad:?}");
+        }
+        assert!(matches!(
+            parse_bench_category("contacts").unwrap(),
+            BenchCategory::Contacts
+        ));
+        assert!(matches!(
+            parse_bench_category("finance-ledger").unwrap(),
+            BenchCategory::FinanceLedger
+        ));
+        assert!(parse_bench_category("CONTACTS").is_ok());
+        assert!(parse_bench_category("full-eval").is_err());
+        assert!(parse_bench_category("eval").is_err());
+        assert!(parse_bench_category("").is_err());
     }
 }

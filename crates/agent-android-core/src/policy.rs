@@ -120,10 +120,9 @@ pub fn is_safe_label(raw: &str) -> bool {
     let norm = normalize_for_matching(raw);
     static SAFE_RE: OnceLock<Regex> = OnceLock::new();
     let re = SAFE_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)^\s*(?:검색(?:창|어)?\s*(?:지우기|삭제)|(?:입력(?:창|칸)?|글자|텍스트|검색어)\s*(?:모두\s*)?지우기|허용\s*안\s*함|허용하지\s*않음|거부|clear(?:\s+(?:query|text|search))?|don'?t\s+allow|deny)\s*$",
         )
-        .unwrap()
     });
     re.is_match(&norm)
 }
@@ -147,17 +146,16 @@ pub fn match_risky_label(raw: &str) -> Option<String> {
     static EN_RE: OnceLock<Regex> = OnceLock::new();
 
     let ko_re = KO_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"전송|보내기|발송|답장|삭제|지우기|휴지통|결제|정기\s?결제|구독(?:하기)?|무료\s?체험|멤버십\s?가입|구매|주문|송금|이체|리볼빙|해지|충전하기|전화\s?걸기|통화하기|음성\s?통화|영상\s?통화|발신|설치|제거|게시하기|올리기|(?:일정|모임)\s?참여|참여하기|참가하기|참가\s?신청|신청하기|가입하기|공유|초기화|로그아웃|탈퇴|허용|승인|동의|음성\s?(?:검색|입력|인식)|마이크|녹음",
         )
-        .unwrap()
     });
-    let ko_exact_re = KO_EXACT_RE.get_or_init(|| Regex::new(r"^\s*(?:전화|통화)\s*$").unwrap());
+    let ko_exact_re =
+        KO_EXACT_RE.get_or_init(|| crate::error::static_regex(r"^\s*(?:전화|통화)\s*$"));
     let en_re = EN_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:^|[^A-Za-z0-9])(factory reset|erase all data|delete account|wire money|pay now|place order|confirm payment|start\s+(?:your\s+)?(?:free\s+)?trial|free\s+trial|auto[\-\s]?renew|upgrade\s+plan|subscribe|subscription|voice\s?(?:search|input)|microphone|mic|send|delete|remove|pay|payment|purchase|buy|transfer|call|dial|install|uninstall|publish|upload|reset|log\s?out|sign\s?out|allow|approve|submit)(?:$|[^A-Za-z0-9])",
         )
-        .unwrap()
     });
 
     if let Some(m) = ko_re.find(trimmed) {
@@ -189,16 +187,14 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
     static IRREV_KO_RE: OnceLock<Regex> = OnceLock::new();
 
     let en_re = IRREV_EN_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|wipe(?:\s+(?:data|device|phone|all))?|delete\s+(?:my\s+|your\s+)?account|remove\s+account|close\s+account|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
         )
-        .unwrap()
     });
     let ko_re = IRREV_KO_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"공장\s*초기화|기기\s*초기화|전체\s*초기화|모든\s*데이터\s*(?:삭제|지우기|초기화)|계정\s*(?:영구\s*)?(?:삭제|탈퇴|해지)|회원\s*탈퇴|저장공간\s*포맷|SD\s*카드\s*포맷|포맷하기",
         )
-        .unwrap()
     });
 
     if let Some(m) = ko_re.find(trimmed) {
@@ -227,16 +223,14 @@ pub fn match_financial_action_label(raw: &str) -> Option<String> {
     static FIN_KO_RE: OnceLock<Regex> = OnceLock::new();
 
     let en_re = FIN_EN_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:^|[^A-Za-z0-9])(pay(?:\s+now)?|payment|transfer|wire|send|confirm|delete|withdraw|withdrawal|remit|purchase|buy|submit|approve|order|sign)(?:$|[^A-Za-z0-9])",
         )
-        .unwrap()
     });
     let ko_re = FIN_KO_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"결제|송금|이체|보내기|전송|확인|삭제|출금|인출|구매|주문|승인|서명|해지|리볼빙|충전하기|탈퇴",
         )
-        .unwrap()
     });
 
     if let Some(m) = ko_re.find(trimmed) {
@@ -261,17 +255,22 @@ const SAFETY_HITBOX_MARGIN_PX: i32 = 12;
 
 fn node_contains_point(node: &AxNode, x: i32, y: i32) -> bool {
     let b = node.bounds;
-    x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height
+    if b.width <= 0 || b.height <= 0 {
+        return false;
+    }
+    let x_max = b.x.saturating_add(b.width);
+    let y_max = b.y.saturating_add(b.height);
+    x >= b.x && x <= x_max && y >= b.y && y <= y_max
 }
 
 fn node_contains_point_with_margin(node: &AxNode, x: i32, y: i32, margin: i32) -> bool {
     let b = node.bounds;
     b.width > 0
         && b.height > 0
-        && x >= b.x - margin
-        && x <= b.x + b.width + margin
-        && y >= b.y - margin
-        && y <= b.y + b.height + margin
+        && x >= b.x.saturating_sub(margin)
+        && x <= b.x.saturating_add(b.width).saturating_add(margin)
+        && y >= b.y.saturating_sub(margin)
+        && y <= b.y.saturating_add(b.height).saturating_add(margin)
 }
 
 fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
@@ -288,10 +287,9 @@ fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
     }
     static PAY_RE: OnceLock<Regex> = OnceLock::new();
     let re = PAY_RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:결제|송금|이체|출금|정기\s?결제|(?:^|[^A-Za-z0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|purchase|buy\s+now|checkout|transfer)(?:$|[^A-Za-z0-9]))",
         )
-        .unwrap()
     });
     re.find(trimmed).map(|m| m.as_str().trim().to_string())
 }
@@ -299,10 +297,14 @@ fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
 fn node_inside(child: &AxNode, parent: &AxNode) -> bool {
     let a = child.bounds;
     let b = parent.bounds;
-    a.x >= b.x
+    a.width >= 0
+        && a.height >= 0
+        && b.width >= 0
+        && b.height >= 0
+        && a.x >= b.x
         && a.y >= b.y
-        && (a.x + a.width) <= (b.x + b.width)
-        && (a.y + a.height) <= (b.y + b.height)
+        && a.x.saturating_add(a.width) <= b.x.saturating_add(b.width)
+        && a.y.saturating_add(a.height) <= b.y.saturating_add(b.height)
 }
 
 fn split_resource_id_tokens(resource_id: &str) -> Vec<String> {
@@ -358,8 +360,7 @@ fn is_settings_toggle_node(node: &AxNode) -> bool {
     }
     static TOGGLE_WORD_RE: OnceLock<Regex> = OnceLock::new();
     let re = TOGGLE_WORD_RE.get_or_init(|| {
-        Regex::new(r"(?i)켜기|끄기|켜세요|사용\s*안\s*함|^\s*사용\s*$|사용하기|활성화|비활성화|turn\s+on|turn\s+off|enable|disable")
-            .unwrap()
+        crate::error::static_regex(r"(?i)켜기|끄기|켜세요|사용\s*안\s*함|^\s*사용\s*$|사용하기|활성화|비활성화|turn\s+on|turn\s+off|enable|disable")
     });
     for s in [&node.text, &node.content_desc, &node.label] {
         let norm = normalize_for_matching(s);
@@ -1127,14 +1128,14 @@ impl ControlPolicy {
         if let Some(ref rt) = self.runtime_dir {
             if let Some(rec) = load_pause_record(rt) {
                 if rec.paused {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.paused = true;
                     st.pause_reason = rec.reason;
                     return true;
                 }
             } else {
                 // If pause.json was cleared by local operator `resume`, sync in-memory state.
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.paused {
                     st.paused = false;
                     st.pause_reason = None;
@@ -1142,12 +1143,16 @@ impl ControlPolicy {
                 return false;
             }
         }
-        self.state.lock().unwrap().paused
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
     }
 
     pub fn pause_reason(&self) -> Option<String> {
         let _ = self.is_paused();
-        self.state.lock().unwrap().pause_reason.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause_reason
+            .clone()
     }
 
     pub fn pause(&self, reason: Option<String>) {
@@ -1155,7 +1160,7 @@ impl ControlPolicy {
         if let Some(ref rt) = self.runtime_dir {
             let _ = save_pause_record(rt, eff_reason.clone());
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.paused = true;
         st.pause_reason = eff_reason;
     }
@@ -1171,7 +1176,7 @@ impl ControlPolicy {
         if let Some(ref rt) = self.runtime_dir {
             clear_pause_record(rt)?;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.paused = false;
         st.pause_reason = None;
         Ok(())
@@ -1219,7 +1224,7 @@ impl ControlPolicy {
         let Some(raw) = request_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(false);
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_request_ids_from_disk(&mut st);
         if let Some(existing) = st.request_ids.entries.get(raw) {
             let reason = match existing.state {
@@ -1270,7 +1275,7 @@ impl ControlPolicy {
         let Some(raw) = request_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return;
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_request_ids_from_disk(&mut st);
         match outcome {
             Outcome::NotSent => {
@@ -1319,7 +1324,7 @@ impl ControlPolicy {
         let Some(raw) = request_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_request_ids_from_disk(&mut st);
         if let Some(existing) = st.request_ids.entries.get(raw) {
             return Err(CoreError::policy_with_details(
@@ -1340,11 +1345,17 @@ impl ControlPolicy {
     }
 
     pub fn record_policy_refusal(&self) {
-        self.state.lock().unwrap().policy_refusals += 1;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy_refusals += 1;
     }
 
     pub fn policy_refusal_count(&self) -> usize {
-        self.state.lock().unwrap().policy_refusals
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy_refusals
     }
 
     pub fn is_sensitive_package(&self, pkg: &str) -> bool {
@@ -1758,7 +1769,7 @@ impl ControlPolicy {
     /// (used when receipt-verified actions bypass the preflight `APPROVAL_RECEIPT_REQUIRED` early return).
     pub fn enforce_rate_limit(&self) -> CoreResult<()> {
         if self.min_action_interval_ms > 0.0 {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if let Some(prev) = st.last_action_at {
                 let elapsed_ms = prev.elapsed().as_secs_f64() * 1000.0;
@@ -3301,5 +3312,73 @@ mod tests {
         }
         assert!(audit.contains("[REDACTED:EMAIL]"));
         assert!(audit.contains("[REDACTED:PHONE]"));
+    }
+
+    #[test]
+    fn geometry_helpers_are_overflow_safe_at_i32_extremes() {
+        use agent_android_protocol::AxBounds;
+        let extreme = AxNode {
+            bounds: AxBounds::new(i32::MAX - 2, i32::MIN + 2, 100, 100),
+            ..Default::default()
+        };
+        // Must not panic (debug overflow) nor wrap into a false containment.
+        let _ = node_contains_point(&extreme, i32::MAX, 0);
+        let _ = node_contains_point_with_margin(&extreme, i32::MIN, i32::MAX, i32::MAX);
+        let _ = node_inside(&extreme, &extreme);
+        // Degenerate (zero/negative size) bounds never contain.
+        let empty = AxNode {
+            bounds: AxBounds::new(10, 10, 0, 0),
+            ..Default::default()
+        };
+        assert!(!node_contains_point(&empty, 10, 10));
+        assert!(!node_contains_point_with_margin(&empty, 10, 10, 5));
+        let neg = AxNode {
+            bounds: AxBounds::new(10, 10, -5, 10),
+            ..Default::default()
+        };
+        assert!(!node_contains_point(&neg, 10, 10));
+        // Normal containment still works.
+        let n = AxNode {
+            bounds: AxBounds::new(0, 0, 100, 50),
+            ..Default::default()
+        };
+        assert!(node_contains_point(&n, 0, 0));
+        assert!(node_contains_point(&n, 100, 50));
+        assert!(!node_contains_point(&n, 101, 50));
+        assert!(node_contains_point_with_margin(&n, -12, -12, 12));
+        assert!(!node_contains_point_with_margin(&n, -13, 0, 12));
+        // node_inside: child at extremes saturates instead of wrapping.
+        let child = AxNode {
+            bounds: AxBounds::new(i32::MAX - 1, 0, 50, 10),
+            ..Default::default()
+        };
+        let parent = AxNode {
+            bounds: AxBounds::new(0, 0, i32::MAX, 10),
+            ..Default::default()
+        };
+        let _ = node_inside(&child, &parent);
+    }
+
+    #[test]
+    fn label_matchers_handle_empty_unicode_and_oversized_inputs() {
+        for raw in ["", "   ", "\u{200B}\u{FEFF}", "\u{D55C}\u{AD6D}\u{C5B4}"] {
+            assert_eq!(match_risky_label(raw), None, "risky: {raw:?}");
+            assert_eq!(
+                match_irreversible_destructive_label(raw),
+                None,
+                "irrev: {raw:?}"
+            );
+            assert_eq!(match_financial_action_label(raw), None, "fin: {raw:?}");
+        }
+        // Oversized label (> RISKY_LABEL_MAX_CHARS) is ignored even if risky words present.
+        let huge = "pay ".repeat(100);
+        assert_eq!(match_risky_label(&huge), None);
+        // Safe labels never escalate.
+        for safe in ["어용 안 함", "Deny", "clear search"] {
+            assert_eq!(match_risky_label(safe), None, "safe: {safe}");
+        }
+        // Known risky still detected after the refactor.
+        assert!(match_risky_label("결제하기").is_some());
+        assert!(match_irreversible_destructive_label("Factory Reset").is_some());
     }
 }

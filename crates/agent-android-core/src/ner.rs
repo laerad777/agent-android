@@ -58,65 +58,59 @@ fn map_norm_span(map: &[(usize, usize)], start: usize, end: usize) -> Option<(us
 fn korean_name_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?:수취인|받는\s*분|받는\s*사람|예금주|성명|이름|고객명|보내는\s*분|입금자|송금인|가입자)[ \t]*[:：\-]?[ \t]*([가-힣]{2,5})",
         )
-        .unwrap()
     })
 }
 
 fn english_name_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)\b(?:account\s+holder|full\s+name|customer\s+name|recipient|holder|payee|beneficiary|sender)[ \t]*[:：\-]?[ \t]*([A-Za-z][A-Za-z.'\-]{1,24}(?:[ \t]+[A-Za-z][A-Za-z.'\-]{1,24}){0,2})",
         )
-        .unwrap()
     })
 }
 
 fn korean_address_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?:서울특별시|서울시|서울|부산광역시|부산시|부산|대구광역시|대구시|대구|인천광역시|인천시|인천|광주광역시|광주시|광주|대전광역시|대전시|대전|울산광역시|울산시|울산|세종특별자치시|세종시|세종|경기도|경기|강원특별자치도|강원도|강원|충청북도|충북|충청남도|충남|전북특별자치도|전라북도|전북|전라남도|전남|경상북도|경북|경상남도|경남|제주특별자치도|제주도|제주)(?:[ \t]+[가-힣0-9]{1,12}(?:시|군|구)){0,2}[ \t]+[가-힣0-9·\-]{1,20}(?:대로|번길|로|길|동|읍|면|가)[ \t]+\d{1,5}(?:-\d{1,5})?(?:번지|호)?(?:[ \t]+\d{1,4}(?:동|층|호))?",
         )
-        .unwrap()
     })
 }
 
 fn korean_bank_account_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:KB국민은행|KB국민|국민은행|국민|신한은행|신한|우리은행|우리|하나은행|하나|NH농협은행|NH농협|농협은행|농협|NH|카카오뱅크|토스뱅크|케이뱅크|IBK기업은행|IBK기업|기업은행|기업|KB|SC제일은행|SC제일|SC|새마을금고|새마을|우체국|신협|수협|대구은행|부산은행|경남은행|광주은행|전북은행|제주은행|씨티은행|씨티)(?:은행|금고)?(?:[ \t]*(?:계좌번호|계좌))?[ \t]*[:：\-]?[ \t]*(\d(?:[\- ]?\d){9,13})",
         )
-        .unwrap()
     })
 }
 
 fn korean_driver_license_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?:서울|부산|대구|인천|광주|대전|울산|경기|강원|충북|충남|전북|전남|경북|경남|제주|1[1-9]|2[0-8])-\d{2}-\d{6}-\d{2}",
         )
-        .unwrap()
     })
 }
 
 fn korean_passport_standalone_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:[MSRG]\d{8}|M\d{3}[A-Z]\d{4})\b").unwrap())
+    RE.get_or_init(|| crate::error::static_regex(r"\b(?:[MSRG]\d{8}|M\d{3}[A-Z]\d{4})\b"))
 }
 
 fn passport_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        crate::error::static_regex(
             r"(?i)(?:여권번호|여권|passport(?:\s*(?:no\.?|number|#))?)[ \t]*[:：\-]?[ \t]*([A-Z0-9]{6,10})\b",
         )
-        .unwrap()
     })
 }
 
