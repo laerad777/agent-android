@@ -15,4 +15,15 @@ mod tests {
         assert_eq!(id_selector("wifi_switch"), "id=wifi_switch");
         assert_eq!(id_selector("  com.example:id/btn  "), "id=com.example:id/btn");
     }
+
+    #[test]
+    fn id_selector_edges() {
+        assert_eq!(id_selector(""), "id=");
+        assert_eq!(id_selector("   "), "id=");
+        assert_eq!(id_selector("앱:id/버튼"), "id=앱:id/버튼");
+        // Only outer whitespace is trimmed; inner content is preserved verbatim.
+        assert_eq!(id_selector(" a b "), "id=a b");
+        let long = "x".repeat(4096);
+        assert_eq!(id_selector(&long).len(), 3 + 4096);
+    }
 }

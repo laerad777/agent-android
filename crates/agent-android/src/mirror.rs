@@ -272,7 +272,9 @@ impl MirrorBackpressure {
             return false;
         }
         self.in_flight.push_back((size, Instant::now()));
-        self.in_flight_bytes += size;
+        // Saturating: the budget check above already admits `size == max_bytes` at the
+        // ceiling, where a plain `+=` would overflow in debug builds.
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(size);
         self.sent += 1;
         true
     }
@@ -401,21 +403,22 @@ pub fn decode_ws_frame(
     }
     let len7 = usize::from(b1 & 0x7F);
     let mut pos = 2usize;
+    // Length parsing uses checked arithmetic: `pos + len` must never wrap (a crafted
+    // 64-bit length near `usize::MAX` would otherwise overflow/panic in debug builds).
     let len = match len7 {
         126 => {
-            if buf.len() < pos + 2 {
+            let Some((ext, next)) = buf.get(pos..pos.saturating_add(2)).map(|s| (s, pos + 2)) else {
                 return Ok(None);
-            }
-            let v = usize::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
-            pos += 2;
-            v
+            };
+            pos = next;
+            usize::from(u16::from_be_bytes([ext[0], ext[1]]))
         }
         127 => {
-            if buf.len() < pos + 8 {
+            let Some(ext) = buf.get(pos..pos.saturating_add(8)) else {
                 return Ok(None);
-            }
+            };
             let mut raw = [0u8; 8];
-            raw.copy_from_slice(&buf[pos..pos + 8]);
+            raw.copy_from_slice(ext);
             pos += 8;
             let v = u64::from_be_bytes(raw);
             if v >> 63 != 0 {
@@ -432,19 +435,21 @@ pub fn decode_ws_frame(
         return Err(WsError::TooLarge);
     }
     let mask = if masked {
-        if buf.len() < pos + 4 {
+        let Some(m) = buf
+            .get(pos..pos.saturating_add(4))
+            .map(|s| [s[0], s[1], s[2], s[3]])
+        else {
             return Ok(None);
-        }
-        let m = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        };
         pos += 4;
         Some(m)
     } else {
         None
     };
-    if buf.len() < pos + len {
+    let Some(payload) = buf.get(pos..pos.checked_add(len).ok_or(WsError::TooLarge)?) else {
         return Ok(None);
-    }
-    let mut payload = buf[pos..pos + len].to_vec();
+    };
+    let mut payload = payload.to_vec();
     if let Some(m) = mask {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= m[i & 3];
@@ -578,9 +583,15 @@ impl Request {
 
     fn bearer_or_query_token(&self) -> Option<String> {
         if let Some(h) = self.header("authorization") {
+            // Compare on bytes / strip the scheme without byte-indexing the `&str`
+            // (a multi-byte char at byte 7 of a malformed header would panic the slice).
             let h = h.trim();
-            if h.len() > 7 && h[..7].eq_ignore_ascii_case("bearer ") {
-                return Some(h[7..].trim().to_string());
+            if let Some(token) = h
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                .and_then(|_| h.get(7..))
+            {
+                return Some(token.trim().to_string());
             }
         }
         self.query_param("token").map(str::to_string)
@@ -1913,12 +1924,24 @@ impl VideoPacket {
         if !Self::flags_valid(flags) {
             return Err(VideoEnvelopeError::BadFlags(flags));
         }
-        let pts_us = u64::from_be_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
-        let len = u32::from_be_bytes(buf[16..20].try_into().unwrap_or([0; 4])) as usize;
+        // Header length is checked above, so the fixed-width reads cannot fail; use
+        // `get(..)` + an explicit error instead of a silent zero fallback.
+        let pts_bytes: [u8; 8] = buf
+            .get(8..16)
+            .and_then(|s| <&[u8] as TryInto<[u8; 8]>>::try_into(s).ok())
+            .ok_or(VideoEnvelopeError::TooShort)?;
+        let pts_us = u64::from_be_bytes(pts_bytes);
+        let len_bytes: [u8; 4] = buf
+            .get(16..20)
+            .and_then(|s| <&[u8] as TryInto<[u8; 4]>>::try_into(s).ok())
+            .ok_or(VideoEnvelopeError::TooShort)?;
+        let len = u32::from_be_bytes(len_bytes) as usize;
         if len > MAX_VIDEO_PAYLOAD {
             return Err(VideoEnvelopeError::TooLarge);
         }
-        if buf.len() != VIDEO_ENVELOPE_HEADER_LEN + len {
+        // `len` is a `u32` widened to `usize`; on 64-bit this cannot overflow, but spell
+        // the length invariant as a subtraction so no addition depends on the target width.
+        if buf.len() - VIDEO_ENVELOPE_HEADER_LEN != len {
             return Err(VideoEnvelopeError::LengthMismatch);
         }
         Ok(Self {
@@ -2189,11 +2212,11 @@ impl FpsMeter {
         if n < 2 {
             return 0.0;
         }
-        let span = g
-            .back()
-            .unwrap()
-            .duration_since(*g.front().unwrap())
-            .as_secs_f64();
+        // `n >= 2` above guarantees both ends exist; stay total regardless.
+        let (Some(front), Some(back)) = (g.front(), g.back()) else {
+            return 0.0;
+        };
+        let span = back.duration_since(*front).as_secs_f64();
         if span <= 0.0 {
             0.0
         } else {
@@ -4483,5 +4506,189 @@ mod tests {
         }
 
         h.shutdown().await;
+    }
+
+    // ----- hardening: synthetic boundary / fuzz-shaped cases -----
+
+    #[test]
+    fn ws_decode_empty_and_truncated_inputs_need_more_bytes() {
+        for buf in [&b""[..], &b"\x81"[..]] {
+            assert_eq!(decode_ws_frame(buf, 1024, false), Ok(None));
+        }
+        // Extended-length and mask bytes cut short also wait for more input.
+        assert_eq!(decode_ws_frame(&[0x82, 126, 0], 1024, false), Ok(None));
+        assert_eq!(decode_ws_frame(&[0x82, 127, 0, 0, 0], 1024, false), Ok(None));
+        assert_eq!(decode_ws_frame(&[0x82, 0x81, 1, 2], 1024, false), Ok(None));
+    }
+
+    #[test]
+    fn ws_decode_rejects_oversized_and_reserved_lengths() {
+        // 64-bit length with MSB set is a protocol error, not an overflow.
+        let mut f = vec![0x82, 127];
+        f.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(decode_ws_frame(&f, usize::MAX, false), Err(WsError::Protocol));
+        // 64-bit length one past the payload budget (no overflow in `pos + len`).
+        // 63-bit length far past the payload budget is TooLarge (never wraps).
+        let mut g = vec![0x82, 127];
+        g.extend_from_slice(&((1u64 << 63) - 1).to_be_bytes());
+        assert_eq!(decode_ws_frame(&g, 1024, false), Err(WsError::TooLarge));
+        // Zero budget rejects any non-empty payload.
+        let enc = encode_ws_frame(WS_OP_BINARY, b"x");
+        assert_eq!(decode_ws_frame(&enc, 0, false), Err(WsError::TooLarge));
+        assert_eq!(
+            decode_ws_frame(&encode_ws_frame(WS_OP_BINARY, b""), 0, false).unwrap(),
+            Some((
+                WsFrame { fin: true, opcode: WS_OP_BINARY, payload: Vec::new() },
+                2
+            ))
+        );
+    }
+
+    #[test]
+    fn ws_frame_roundtrip_boundary_lengths() {
+        for len in [0usize, 1, 125, 126, 127, 65535, 65536] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let enc = encode_ws_frame(WS_OP_BINARY, &payload);
+            let (f, used) = decode_ws_frame(&enc, 1 << 20, false).unwrap().unwrap();
+            assert_eq!(f.payload, payload, "len={len}");
+            assert_eq!(used, enc.len(), "len={len}");
+            // Every proper prefix needs more bytes (except the empty frame).
+            if len > 0 {
+                assert_eq!(decode_ws_frame(&enc[..enc.len() - 1], 1 << 20, false), Ok(None));
+            }
+        }
+        // Trailing bytes belong to the next frame; `used` must not over-consume.
+        let mut two = encode_ws_frame(WS_OP_TEXT, b"hi");
+        two.extend_from_slice(&encode_ws_frame(WS_OP_TEXT, b"yo"));
+        let (f, used) = decode_ws_frame(&two, 1024, false).unwrap().unwrap();
+        assert_eq!(f.payload, b"hi");
+        assert_eq!(used, 4);
+    }
+
+    #[test]
+    fn bearer_token_parsing_is_unicode_safe() {
+        let req_with = |auth: &str, query: &str| Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: query.to_string(),
+            headers: vec![("authorization".into(), auth.to_string())],
+            body: Vec::new(),
+        };
+        // Multi-byte char straddling byte 7: must not panic, falls back to query.
+        assert_eq!(req_with("Bearéé token", "token=qq").bearer_or_query_token().as_deref(), Some("qq"));
+        // Bare "Bearer " trims to "Bearer" (no scheme space left) -> falls back to query.
+        assert_eq!(req_with("Bearer ", "token=q").bearer_or_query_token().as_deref(), Some("q"));
+        assert_eq!(req_with("bearer abc", "").bearer_or_query_token().as_deref(), Some("abc"));
+        assert_eq!(req_with("BEARER  spaced ", "").bearer_or_query_token().as_deref(), Some("spaced"));
+        assert_eq!(req_with("Basic abc", "token=q").bearer_or_query_token().as_deref(), Some("q"));
+        assert_eq!(req_with("Bearer", "token=q").bearer_or_query_token().as_deref(), Some("q"));
+        // Korean (3-byte) header value: byte 7 lands mid-char.
+        assert_eq!(req_with("Bearer한글", "").bearer_or_query_token(), None);
+    }
+
+    #[test]
+    fn ct_eq_and_token_edges() {
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"", b"x"));
+        assert!(ct_eq(b"\x00\xff", b"\x00\xff"));
+        assert!(!ct_eq(b"\x00\xff", b"\x00\xfe"));
+        for _ in 0..16 {
+            let t = generate_session_token().unwrap();
+            assert_eq!(t.len(), 64);
+            assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn video_envelope_roundtrip_and_rejects_truncated_variants() {
+        for payload_len in [0usize, 1, 257] {
+            let p = VideoPacket::keyframe(
+                VideoCodec::H264,
+                0x0102_0304_0506_0708,
+                (0..payload_len).map(|i| (i % 251) as u8).collect(),
+            );
+            let raw = p.encode_envelope();
+            assert_eq!(VideoPacket::decode_envelope(&raw).unwrap(), p, "len={payload_len}");
+        }
+        let raw = VideoPacket::config(VideoCodec::Av1, 9, b"cfg".to_vec()).encode_envelope();
+        assert!(VideoPacket::decode_envelope(&raw[..raw.len() - 1]).is_err());
+        assert!(VideoPacket::decode_envelope(&[]).is_err());
+        assert!(VideoPacket::decode_envelope(&raw[..VIDEO_ENVELOPE_HEADER_LEN - 1]).is_err());
+        let mut two_flag = raw.clone();
+        two_flag[5] = VIDEO_FLAG_CONFIG | VIDEO_FLAG_KEYFRAME;
+        assert_eq!(VideoPacket::decode_envelope(&two_flag), Err(VideoEnvelopeError::BadFlags(two_flag[5])));
+        let mut no_flag = raw.clone();
+        no_flag[5] = 0;
+        assert!(VideoPacket::decode_envelope(&no_flag).is_err());
+        let mut big = raw.clone();
+        big[16..20].copy_from_slice(&((MAX_VIDEO_PAYLOAD + 1) as u32).to_be_bytes());
+        assert_eq!(VideoPacket::decode_envelope(&big), Err(VideoEnvelopeError::TooLarge));
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert_eq!(VideoPacket::decode_envelope(&trailing), Err(VideoEnvelopeError::LengthMismatch));
+    }
+
+    #[test]
+    fn host_port_and_origin_edges() {
+        assert!(!host_header_allowed("", 8080));
+        assert!(!host_header_allowed("127.0.0.1:99999", 8080));
+        assert!(!host_header_allowed("127.0.0.1:abc", 8080));
+        assert!(!host_header_allowed("127.0.0.1:", 8080));
+        assert!(!host_header_allowed("[::1", 8080));
+        assert!(!host_header_allowed("[::1]x", 8080));
+        assert!(!host_header_allowed("[::1]:", 8080));
+        assert!(host_header_allowed("LOCALHOST:8080", 8080));
+        assert!(host_header_allowed("127.0.0.1", 80));
+        assert!(!origin_header_allowed("http://127.0.0.1:8080/path", 8080));
+        assert!(!origin_header_allowed("http://user@127.0.0.1:8080", 8080));
+        assert!(!validate_loopback_bind("   ").is_ok());
+        assert!(validate_loopback_bind(" 127.0.0.1 ").is_ok());
+        assert!(validate_loopback_bind("[::1]").is_ok());
+        // Bracket trimming is liberal (`[[::1]]` bare-parses as `::1`); it still only
+        // ever yields a loopback IP, so acceptance here is fail-safe.
+        assert!(validate_loopback_bind("[[::1]]").is_ok());
+    }
+
+    #[test]
+    fn backpressure_boundary_and_overflow_edges() {
+        let mut bp = MirrorBackpressure::with_limits(0, 0, Duration::ZERO);
+        // max_frames clamps to 1; zero byte budget still rejects a 1-byte frame.
+        assert!(!bp.try_reserve(1));
+        assert!(bp.try_reserve(0));
+        assert!(bp.ack());
+        assert!(!bp.try_reserve(usize::MAX));
+        // Saturating byte accounting: a second reserve at the ceiling cannot wrap.
+        let mut bp2 =
+            MirrorBackpressure::with_limits(2, usize::MAX, Duration::from_secs(60));
+        assert!(bp2.try_reserve(usize::MAX));
+        assert!(bp2.try_reserve(1), "saturated budget must not wrap to a small value");
+        assert!(!bp2.try_reserve(0), "frame window of 2 is full");
+        assert!(bp2.ack() && bp2.ack());
+        assert_eq!(bp2.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn fps_meter_empty_and_single_stamp() {
+        let m = FpsMeter::default();
+        assert_eq!(m.fps(), 0.0);
+        m.record();
+        assert_eq!(m.fps(), 0.0);
+        m.record();
+        assert!(m.fps() >= 0.0);
+    }
+
+    #[test]
+    fn curtain_evaluates_unicode_and_malformed_status() {
+        for bad in [json![null], json![42], json![""], json![{"flag_secure": "yes"}], json![{"locked": 1}]] {
+            let c = evaluate_privacy_curtain(&bad, &[]);
+            // Non-object fails closed; wrong-typed bools are not truthy.
+            if bad.is_object() { assert!(!c.active, "{bad}"); } else { assert!(c.active, "{bad}"); }
+        }
+        let s = json!({"foreground_package": "com.example.앱", "visible_packages": ["com.example.앱"]});
+        let c = evaluate_privacy_curtain(&s, &["com.example.앱".to_string()]);
+        assert!(c.active);
+        assert_eq!(c.foreground_package.as_deref(), Some("com.example.앱"));
+        let empty_prefix = evaluate_privacy_curtain(&clean_status(), &["".to_string(), "  ".to_string()]);
+        assert!(!empty_prefix.active, "empty prefixes must never match everything");
     }
 }

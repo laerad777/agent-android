@@ -518,14 +518,19 @@ fn classify_line(line: &str) -> StmtKind {
 /// Scan one line, updating multi-line string / bracket state. `value_mode` is true once an `=`
 /// has been seen in the current statement (only then do brackets count).
 fn scan_line(line: &str, ml: &mut Option<char>, depth: &mut i32, value_mode: &mut bool) {
-    let b: Vec<char> = line.chars().collect();
-    let triple = |i: usize, q: char| b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q);
+    // Byte-wise scan without allocating a `Vec<char>` per line: every character the
+    // scanner treats specially (`#`, `=`, quotes, brackets, backslash) is ASCII, and
+    // ASCII bytes never occur inside a multi-byte UTF-8 sequence, so byte indexing is
+    // equivalent to char indexing here.
+    let b = line.as_bytes();
+    let triple = |i: usize, q: u8| b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q);
     let mut i = 0;
     while i < b.len() {
         if let Some(q) = *ml {
-            if q == '"' && b[i] == '\\' {
+            let qb = q as u8;
+            if qb == b'"' && b[i] == b'\\' {
                 i += 2;
-            } else if b[i] == q && triple(i, q) {
+            } else if b[i] == qb && triple(i, qb) {
                 *ml = None;
                 i += 3;
             } else {
@@ -534,19 +539,19 @@ fn scan_line(line: &str, ml: &mut Option<char>, depth: &mut i32, value_mode: &mu
             continue;
         }
         match b[i] {
-            '#' => break,
-            '=' => {
+            b'#' => break,
+            b'=' => {
                 *value_mode = true;
                 i += 1;
             }
-            q @ ('"' | '\'') => {
+            q @ (b'"' | b'\'') => {
                 if triple(i, q) {
-                    *ml = Some(q);
+                    *ml = Some(q as char);
                     i += 3;
                 } else {
                     i += 1;
                     while i < b.len() {
-                        if q == '"' && b[i] == '\\' {
+                        if q == b'"' && b[i] == b'\\' {
                             i += 2;
                             continue;
                         }
@@ -558,11 +563,11 @@ fn scan_line(line: &str, ml: &mut Option<char>, depth: &mut i32, value_mode: &mu
                     i += 1;
                 }
             }
-            '[' | '{' if *value_mode => {
+            b'[' | b'{' if *value_mode => {
                 *depth += 1;
                 i += 1;
             }
-            ']' | '}' if *value_mode => {
+            b']' | b'}' if *value_mode => {
                 *depth -= 1;
                 i += 1;
             }
@@ -1326,5 +1331,111 @@ list = [
         }
         assert_eq!(v["client"], "cursor");
         assert_eq!(v["action"], "dry_run");
+    }
+
+    // ----- hardening: synthetic boundary / fuzz-shaped cases -----
+
+    #[test]
+    fn client_parse_and_profile_edges() {
+        assert_eq!(McpClient::parse(" CODEX ").unwrap(), McpClient::Codex);
+        assert_eq!(McpClient::parse("Claude_Desktop").unwrap(), McpClient::ClaudeDesktop);
+        assert_eq!(McpClient::parse("agy").unwrap(), McpClient::Antigravity);
+        for bad in ["", " ", "claude2", "vscode", "앱", "claude-code-extra"] {
+            assert!(McpClient::parse(bad).is_err(), "client={bad:?}");
+        }
+        assert_eq!(normalize_profile(None).unwrap(), "full");
+        assert_eq!(normalize_profile(Some("")).unwrap(), "full");
+        assert_eq!(normalize_profile(Some(" COMPACT ")).unwrap(), "compact");
+        assert!(normalize_profile(Some("bogus")).is_err());
+        // Every client round-trips through parse(as_str).
+        for c in McpClient::ALL {
+            assert_eq!(McpClient::parse(c.as_str()).unwrap(), c);
+        }
+    }
+
+    #[test]
+    fn json_config_edges_never_panic() {
+        let entry = json!({"command": "agent-android-mcp"});
+        // Empty/whitespace documents parse as an empty root (upsert succeeds);
+        // non-object roots and invalid JSON are refused.
+        for ok in ["", "   "] {
+            assert!(upsert_json_config(Some(ok), &entry).is_ok(), "input={ok:?}");
+        }
+        for bad in ["{", "[1,2]", "\"str\"", "null", "{bad json}", "\u{0}"] {
+            assert!(upsert_json_config(Some(bad), &entry).is_err(), "input={bad:?}");
+            assert!(remove_json_config(Some(bad)).is_err(), "input={bad:?}");
+        }
+        assert_eq!(remove_json_config(None).unwrap(), (None, false));
+        assert_eq!(remove_json_config(Some("")).unwrap(), (None, false));
+        assert_eq!(remove_json_config(Some("{}")).unwrap(), (None, false));
+        // Upsert returns `existed`: false on create, true on re-upsert. Round-trip invariant.
+        let (text, existed1) = upsert_json_config(None, &entry).unwrap();
+        assert!(!existed1, "first upsert into an empty document creates the entry");
+        let (text2, existed2) = upsert_json_config(Some(&text), &entry).unwrap();
+        assert!(existed2, "second upsert finds the existing entry");
+        assert_eq!(text, text2, "idempotent upsert must be a fixed point");
+        let (removed, existed) = remove_json_config(Some(&text)).unwrap();
+        assert!(existed);
+        assert!(removed.is_none() || !removed.unwrap().contains(SERVER_NAME));
+        // Sibling servers and unknown keys survive an upsert/remove cycle.
+        let doc = r#"{"mcpServers":{"other":{"command":"x"}},"theme":"dark"}"#;
+        let (text, _) = upsert_json_config(Some(doc), &entry).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["mcpServers"]["other"]["command"], "x");
+        assert_eq!(v["mcpServers"][SERVER_NAME]["command"], "agent-android-mcp");
+    }
+
+    #[test]
+    fn toml_scanner_unicode_and_unbalanced_edges() {
+        // Multi-byte chars inside strings must not perturb bracket depth.
+        let mut ml: Option<char> = None;
+        let mut depth = 0i32;
+        let mut vm = false;
+        scan_line("args = [\"앱]\", ']']", &mut ml, &mut depth, &mut vm);
+        assert_eq!(depth, 0, "quoted brackets are not structure");
+        let mut ml2: Option<char> = None;
+        let mut d2 = 0i32;
+        let mut v2 = false;
+        scan_line("x = \"\"\"앱", &mut ml2, &mut d2, &mut v2);
+        assert_eq!(ml2, Some('"'));
+        scan_line("still 앱 \"\"\" ] }", &mut ml2, &mut d2, &mut v2);
+        assert_eq!(ml2, None);
+        // CRLF and empty inputs classify without panic.
+        assert_eq!(classify_line(""), StmtKind::Blank);
+        assert_eq!(classify_line("   # comment"), StmtKind::Blank);
+        assert!(matches!(
+            classify_line("[mcp_servers.agent-android]"),
+            StmtKind::Header { .. }
+        ));
+        assert!(parse_dotted_key("").is_none());
+        assert!(parse_dotted_key("\"unterminated").is_none());
+        assert!(parse_dotted_key("'unterminated").is_none());
+        assert!(parse_dotted_key("a.\"b.c\".d = 1").is_some());
+        assert!(parse_dotted_key("..").is_none());
+    }
+
+    #[test]
+    fn toml_roundtrip_preserves_unrelated_content() {
+        let existing = "# my config\n[other]\nkey = \"앱\"\n\n[mcp_servers.agent-android]\ncommand = \"old\"\nargs = [\"--x\"]\nstartup_timeout_sec = 30\n";
+        let (text, existed) = upsert_codex_toml(existing, "/bin/mcp", &["--profile".into(), "compact".into()]).unwrap();
+        assert!(existed);
+        assert!(text.contains("startup_timeout_sec = 30"), "{text}");
+        assert!(text.contains("# my config"), "{text}");
+        assert!(text.contains("[other]"), "{text}");
+        assert!(text.contains("key = \"앱\""), "{text}");
+        assert!(text.contains("/bin/mcp"), "{text}");
+        // Idempotent: applying again is a fixed point.
+        let (text2, _) = upsert_codex_toml(&text, "/bin/mcp", &["--profile".into(), "compact".into()]).unwrap();
+        assert_eq!(text, text2);
+        let (removed, existed2) = remove_codex_toml(&text).unwrap();
+        assert!(existed2);
+        let removed = removed.unwrap();
+        assert!(!removed.contains("[mcp_servers.agent-android]"), "{removed}");
+        // The whole server table (incl. its keys) is removed; earlier tables survive.
+        assert!(!removed.contains("startup_timeout_sec"), "{removed}");
+        assert!(removed.contains("key = \"앱\""), "{removed}");
+        assert_eq!(remove_codex_toml("").unwrap(), (None, false));
+        assert_eq!(remove_codex_toml("# only a comment\n").unwrap(), (None, false));
     }
 }
