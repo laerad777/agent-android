@@ -757,8 +757,8 @@ fn eval_spec(
                 Err(e) => return Err(e),
             };
             if let Some(mut fm) = fm_opt {
-                fm.bounds.x += ox;
-                fm.bounds.y += oy;
+                fm.bounds.x = fm.bounds.x.saturating_add(ox);
+                fm.bounds.y = fm.bounds.y.saturating_add(oy);
                 Ok(Ok(EvalHit {
                     engine: "feature".to_string(),
                     bounds: Some(fm.bounds),
@@ -791,8 +791,8 @@ fn eval_spec(
             if let Some((mut bounds, px)) =
                 match_color_region_png(slice, *rgb_min, *rgb_max, *min_pixels)?
             {
-                bounds.x += ox;
-                bounds.y += oy;
+                bounds.x = bounds.x.saturating_add(ox);
+                bounds.y = bounds.y.saturating_add(oy);
                 Ok(Ok(EvalHit {
                     engine: "color".to_string(),
                     bounds: Some(bounds),
@@ -3305,5 +3305,23 @@ mod tests {
         assert_eq!(res3.outcome, DagLoopOutcome::Completed);
         assert_eq!(res3.final_node.as_deref(), Some("recover"));
         assert_eq!(res3.interrupts_fired, 2);
+    }
+
+    #[test]
+    fn dag_json_rejects_garbage_and_extremes() {
+        for bad in ["", "not json", "[]", "123", "{\"nodes\":{}}", "{\"edges\":[]}"] {
+            let _ = VisionDag::from_json_str(bad);
+        }
+        assert!(VisionDag::from_json_str("not json").is_err());
+        assert!(VisionDag::from_json_str("{}").is_err());
+        assert!(VisionDag::from_json_str("{\"nodes\":{}}").is_ok());
+        let dag = VisionDag::default();
+        let json = dag.to_json_pretty().unwrap();
+        let back = VisionDag::from_json_str(&json).unwrap();
+        assert_eq!(back.to_json_pretty().unwrap(), json);
+        let mut d2 = VisionDag::default();
+        d2.insert(crate::dag::VisionNode::new("\u{2603}node", crate::dag::RecognitionSpec::DirectHit));
+        let j2 = d2.to_json_pretty().unwrap();
+        assert!(VisionDag::from_json_str(&j2).is_ok());
     }
 }

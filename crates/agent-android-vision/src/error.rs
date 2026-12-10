@@ -18,6 +18,12 @@ pub enum VisionError {
     #[error("OCR / vision backend error: {0}")]
     Backend(String),
 
+    #[error("non-finite numeric value: {0}")]
+    NonFinite(String),
+
+    #[error("internal lock poisoned: {0}")]
+    LockPoisoned(String),
+
     #[error("OCR / vision backend unavailable: {0}")]
     OcrUnavailable(String),
 }

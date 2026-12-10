@@ -74,10 +74,11 @@ pub struct BudgetedImage {
     pub steps_tried: usize,
 }
 
-/// Base64 length (with padding) of `n` raw bytes.
+/// Base64 length (with padding) of `n` raw bytes, saturating at `usize::MAX`.
 pub fn base64_len(n: usize) -> usize {
-    n.div_ceil(3) * 4
+    n.div_ceil(3).saturating_mul(4)
 }
+
 
 fn fits(cfg: &ImageBudgetConfig, raw: usize) -> bool {
     raw <= cfg.max_raw_bytes && base64_len(raw) <= cfg.max_b64_bytes
@@ -257,6 +258,54 @@ mod tests {
             let data = vec![7u8; n];
             let enc = base64::engine::general_purpose::STANDARD.encode(&data);
             assert_eq!(base64_len(n), enc.len(), "n={n}");
+        }
+    }
+
+    #[test]
+    fn base64_len_saturates_at_usize_max() {
+        assert_eq!(base64_len(usize::MAX), usize::MAX);
+        assert_eq!(base64_len(usize::MAX - 1), usize::MAX);
+        assert_eq!(base64_len(0), 0);
+        assert_eq!(base64_len(1), 4);
+        assert_eq!(base64_len(3), 4);
+        assert_eq!(base64_len(4), 8);
+    }
+
+    #[test]
+    fn enforce_rejects_empty_and_garbage_input() {
+        assert!(enforce_image_budget(&[], &ImageBudgetConfig::default()).is_err());
+        assert!(enforce_image_budget(b"\xff\xd8garbage", &ImageBudgetConfig::default()).is_err());
+        assert!(enforce_image_budget(b"not a png at all", &ImageBudgetConfig::default()).is_err());
+    }
+
+    #[test]
+    fn enforce_rejects_subminimum_budgets() {
+        let png = to_png(RgbImage::from_pixel(8, 8, Rgb([1, 2, 3])));
+        for (raw, b64) in [(0usize, usize::MAX), (usize::MAX, 0), (1023, 1024), (1024, 1023)] {
+            let cfg = ImageBudgetConfig { max_raw_bytes: raw, max_b64_bytes: b64, ladder: vec![(64, 50)] };
+            let err = enforce_image_budget(&png, &cfg).unwrap_err();
+            assert!(matches!(err, VisionError::InvalidArgs(_)), "{err:?} raw={raw} b64={b64}");
+        }
+    }
+
+    #[test]
+    fn fuzz_budget_inputs_never_panic() {
+        let png = to_png(noisy(32, 32));
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (state >> 33) as u32 };
+        for _ in 0..200 {
+            let mut buf = png.clone();
+            if !buf.is_empty() {
+                for _ in 0..(next() % 8 + 1) {
+                    let i = (next() as usize) % buf.len();
+                    buf[i] = next() as u8;
+                }
+            }
+            let raw = [1024usize, 2048, 1_000_000, usize::MAX][(next() % 4) as usize];
+            let b64 = [1024usize, 2048, 1_000_000, usize::MAX][(next() % 4) as usize];
+            let cfg = ImageBudgetConfig { max_raw_bytes: raw, max_b64_bytes: b64, ladder: vec![(64, 50), (16, 30)] };
+            let _ = enforce_image_budget(&buf, &cfg);
+            let _ = enforce_image_budget(&buf[..buf.len().min(16)], &cfg);
         }
     }
 

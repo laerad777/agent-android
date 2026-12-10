@@ -46,11 +46,11 @@ pub struct AxTreeQuality {
 }
 
 /// Area of the union of `rects` clipped to `0..w x 0..h` (sweep over x-slabs).
-fn union_area(rects: &[(i64, i64, i64, i64)]) -> i64 {
+fn union_area(rects: &[(i64, i64, i64, i64)]) -> i128 {
     let mut xs: Vec<i64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
     xs.sort_unstable();
     xs.dedup();
-    let mut total = 0i64;
+    let mut total: i128 = 0;
     let mut spans: Vec<(i64, i64)> = Vec::new();
     for pair in xs.windows(2) {
         let (x0, x1) = (pair[0], pair[1]);
@@ -62,16 +62,16 @@ fn union_area(rects: &[(i64, i64, i64, i64)]) -> i64 {
                 .map(|r| (r.1, r.3)),
         );
         spans.sort_unstable();
-        let mut covered = 0i64;
+        let mut covered: i128 = 0;
         let mut cur_end = i64::MIN;
         for &(y0, y1) in spans.iter() {
             let start = y0.max(cur_end);
             if y1 > start {
-                covered += y1 - start;
+                covered += i128::from(y1 - start);
                 cur_end = y1;
             }
         }
-        total += covered * (x1 - x0);
+        total += covered * i128::from(x1 - x0);
     }
     total
 }
@@ -96,7 +96,7 @@ fn clip(b: &BBox, w: i64, h: i64) -> Option<(i64, i64, i64, i64)> {
 /// clickable controls are unlabeled; otherwise `Adequate`.
 pub fn assess_ax_tree_quality(elements: &[UiElement], width: u32, height: u32) -> AxTreeQuality {
     let (w, h) = (i64::from(width), i64::from(height));
-    let screen_area = w * h;
+    let screen_area: i128 = i128::from(w) * i128::from(h);
     let element_count = elements.len();
     let clickable_count = elements.iter().filter(|e| e.clickable).count();
     let unlabeled_controls = elements
@@ -113,8 +113,8 @@ pub fn assess_ax_tree_quality(elements: &[UiElement], width: u32, height: u32) -
     {
         informative += 1;
         if let Some(r) = clip(&e.bounds, w, h) {
-            let area = (r.2 - r.0) * (r.3 - r.1);
-            if (area as f64) < CONTAINER_AREA_RATIO * screen_area as f64
+            let area: i128 = i128::from(r.2 - r.0) * i128::from(r.3 - r.1);
+            if (area as f64) < CONTAINER_AREA_RATIO * (screen_area as f64)
                 && rects.len() < MAX_COVERAGE_ELEMENTS
             {
                 rects.push(r);
@@ -125,7 +125,7 @@ pub fn assess_ax_tree_quality(elements: &[UiElement], width: u32, height: u32) -
         1.0
     } else {
         let covered = union_area(&rects) as f64;
-        (1.0 - covered / screen_area as f64).clamp(0.0, 1.0)
+        (1.0 - covered / (screen_area as f64)).clamp(0.0, 1.0)
     };
     let blind_area_ratio = (blind_area_ratio * 10_000.0).round() / 10_000.0;
 
@@ -300,5 +300,21 @@ mod tests {
         let q = assess_ax_tree_quality(&[], 10, 10);
         let v = serde_json::to_value(&q).unwrap();
         assert_eq!(v["quality"], "unusable");
+    }
+
+    #[test]
+    fn quality_handles_zero_huge_and_negative_bounds() {
+        let zero = assess_ax_tree_quality(&[el("a", true, 0, 0, 10, 10)], 0, 0);
+        assert_eq!(zero.quality, AxQuality::Unusable);
+        assert_eq!(zero.blind_area_ratio, 1.0);
+        let huge = assess_ax_tree_quality(&[el("A", true, 0, 0, 100, 100)], u32::MAX, u32::MAX);
+        assert!((0.0..=1.0).contains(&huge.blind_area_ratio));
+        let neg = assess_ax_tree_quality(&[el("N", true, i32::MIN, i32::MIN, i32::MAX, i32::MAX), el("M", true, -5, -5, 10, 10)], 100, 100);
+        assert!((0.0..=1.0).contains(&neg.blind_area_ratio));
+        let many: Vec<UiElement> = (0..5000).map(|i| el("x", true, i % 50, (i / 50) % 50, 1, 1)).collect();
+        let q = assess_ax_tree_quality(&many, 100, 100);
+        assert!((0.0..=1.0).contains(&q.blind_area_ratio));
+        let uni = assess_ax_tree_quality(&[el("카카오 😀", false, 0, 0, 50, 50)], 100, 100);
+        assert!(!uni.no_text);
     }
 }

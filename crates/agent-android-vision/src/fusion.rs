@@ -265,7 +265,7 @@ fn is_wrapped_continuation(a: &UiElement, b: &UiElement) -> bool {
     }
     let line_h = f64::from(ab.height.min(bb.height));
     let max_h = f64::from(ab.height.max(bb.height));
-    let gap = f64::from(bb.y - ab.y2());
+    let gap = (i64::from(bb.y) - i64::from(ab.y2())) as f64;
     if gap < -line_h * 0.35 {
         return false;
     }
@@ -274,7 +274,7 @@ fn is_wrapped_continuation(a: &UiElement, b: &UiElement) -> bool {
 
     // Compact centred button label wrapped onto two lines.
     if combined_chars <= COMPACT_LABEL_MAX_CHARS {
-        let cx_diff = f64::from((a.center.0 - b.center.0).abs());
+        let cx_diff = ((i64::from(a.center.0) - i64::from(b.center.0)) as f64).abs();
         let max_w = f64::from(ab.width.max(bb.width));
         return gap <= line_h * 0.6
             && max_h / line_h <= 1.6
@@ -286,7 +286,7 @@ fn is_wrapped_continuation(a: &UiElement, b: &UiElement) -> bool {
     gap <= line_h * 0.5
         && max_h / line_h <= 1.15
         && overlap >= 0.5
-        && f64::from((ab.x - bb.x).abs()) <= line_h * 0.6 + 2.0
+        && ((i64::from(ab.x) - i64::from(bb.x)) as f64).abs() <= line_h * 0.6 + 2.0
         && !ends_sentence(&a.label)
         && a.label.trim().chars().count() >= 12
         && f64::from(bb.width) <= f64::from(ab.width) * 1.15
@@ -1374,5 +1374,22 @@ mod delta_cache_tests {
         c2.put(key("S", "w", "f3"), vec![]);
         assert!(c2.get(&key("S", "w", "f1")).is_none());
         assert!(c2.get(&key("S", "w", "f3")).is_some());
+    }
+
+    #[test]
+    fn fusion_helpers_handle_extremes() {
+        assert!(!is_counter_badge(""));
+        assert!(!is_counter_badge("😀😀😀"));
+        assert!(is_counter_badge("99+"));
+        assert!(!is_counter_badge("1.2.3"));
+        assert!(!is_counter_badge(".5"));
+        assert!(!is_counter_badge("5."));
+        assert!(row_anchor_ys(&[], 10, 3).is_empty());
+        let mut extreme = text("x", (i32::MIN, i32::MAX, 10, 10));
+        extreme.center = (i32::MAX, i32::MIN);
+        let anchors = row_anchor_ys(&[extreme.clone(), extreme], i32::MAX, 2);
+        let _ = anchors;
+        let _ = fuse_text_and_icons(vec![text("카카오 😀", (i32::MAX, i32::MAX, i32::MAX, i32::MAX))], vec![], 100, 100);
+        let _ = enrich_vision_elements_with_ax(vec![text("v", (0, 0, 10, 10))], &[text("a", (i32::MIN, i32::MIN, i32::MAX, i32::MAX))]);
     }
 }

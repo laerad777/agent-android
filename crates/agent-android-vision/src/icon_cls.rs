@@ -198,7 +198,9 @@ impl IconPrototypeSet {
         let meta = std::fs::metadata(&canonical)?;
         let key: CacheKey = (canonical.clone(), meta.len(), meta.modified().ok());
         {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = cache
+                .lock()
+                .map_err(|e| VisionError::LockPoisoned(format!("icon_cls cache poisoned: {e}")))?;
             if let Some((existing_key, set)) = guard.get(&canonical)
                 && *existing_key == key
             {
@@ -206,7 +208,9 @@ impl IconPrototypeSet {
             }
         }
         let parsed = Arc::new(Self::load(&canonical)?);
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = cache
+            .lock()
+            .map_err(|e| VisionError::LockPoisoned(format!("icon_cls cache poisoned: {e}")))?;
         guard.insert(canonical, (key, Arc::clone(&parsed)));
         Ok(parsed)
     }
@@ -248,14 +252,21 @@ pub fn prepare_icon_cls_crop(
     target_size: u32,
 ) -> RgbImage {
     let target = target_size.max(1);
-    let (iw, ih) = (img.width() as i32, img.height() as i32);
-    let pad = pad_ratio.max(0.0);
-    let px = (bbox.width as f32 * pad).round() as i32;
-    let py = (bbox.height as f32 * pad).round() as i32;
-    let x1 = (bbox.x - px).clamp(0, iw);
-    let y1 = (bbox.y - py).clamp(0, ih);
-    let x2 = (bbox.x2() + px).clamp(0, iw);
-    let y2 = (bbox.y2() + py).clamp(0, ih);
+    let (iw, ih) = (
+        img.width().min(i32::MAX as u32) as i32,
+        img.height().min(i32::MAX as u32) as i32,
+    );
+    let pad = if pad_ratio.is_finite() {
+        pad_ratio.max(0.0)
+    } else {
+        0.0
+    };
+    let px = ((bbox.width as f32 * pad).round() as i32).clamp(0, iw.max(0));
+    let py = ((bbox.height as f32 * pad).round() as i32).clamp(0, ih.max(0));
+    let x1 = bbox.x.saturating_sub(px).clamp(0, iw);
+    let y1 = bbox.y.saturating_sub(py).clamp(0, ih);
+    let x2 = bbox.x2().saturating_add(px).clamp(0, iw);
+    let y2 = bbox.y2().saturating_add(py).clamp(0, ih);
     if x2 <= x1 || y2 <= y1 {
         return RgbImage::from_pixel(target, target, image::Rgb([127, 127, 127]));
     }
@@ -1290,5 +1301,27 @@ mod tests {
         );
         assert_eq!(third.len(), 2);
         assert_eq!(third.prototypes[0].label, "settings");
+    }
+
+    #[test]
+    fn prototype_json_rejects_garbage_and_dim_mismatch() {
+        for bad in ["", "not json", "123", "\"x\"", "null", "{\"a\":[1,0],\"b\":[1,0,0]}", "{\"prototypes\":{\"a\":[1,\"x\"]}}", "{\"a\":[NaN]}"] {
+            let _ = IconPrototypeSet::from_json_str(bad);
+        }
+        assert!(IconPrototypeSet::from_json_str("not json").is_err());
+        assert!(IconPrototypeSet::from_json_str("123").is_err());
+        assert!(IconPrototypeSet::from_json_str("{\"a\":[1.0,0.0],\"b\":[1.0]}").is_err());
+        assert!(IconPrototypeSet::from_json_str("{}").unwrap().is_empty());
+        assert!(IconPrototypeSet::from_json_str("{\"emoji 😀\":[1.0,0.0]}").is_ok());
+        assert!(IconPrototypeSet::from_json_str("{\"\":[1.0]}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn crop_handles_huge_pad_and_bounds() {
+        let img = image::RgbImage::from_pixel(32, 32, image::Rgb([200, 200, 200]));
+        for (b, pad) in [(BBox::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX), 1e30f32), (BBox::new(i32::MIN, i32::MIN, 10, 10), f32::NAN), (BBox::new(0, 0, 10, 10), f32::INFINITY), (BBox::new(-5, -5, 10, 10), -1.0)] {
+            let c = prepare_icon_cls_crop(&img, b, pad, 16);
+            assert_eq!(c.dimensions(), (16, 16));
+        }
     }
 }

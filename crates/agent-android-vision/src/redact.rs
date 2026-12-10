@@ -26,10 +26,12 @@ pub fn mask_png_regions(png_bytes: &[u8], regions: &[BBox]) -> VisionResult<Vec<
         if r.width <= 0 || r.height <= 0 {
             continue;
         }
-        let x1 = (r.x - pad).clamp(0, (w as i32) - 1) as u32;
-        let y1 = (r.y - pad).clamp(0, (h as i32) - 1) as u32;
-        let x2 = (r.x + r.width + pad).clamp(0, w as i32) as u32;
-        let y2 = (r.y + r.height + pad).clamp(0, h as i32) as u32;
+        let wi = i64::from(w.min(i32::MAX as u32));
+        let hi = i64::from(h.min(i32::MAX as u32));
+        let x1 = (i64::from(r.x) - i64::from(pad)).clamp(0, (wi - 1).max(0)) as u32;
+        let y1 = (i64::from(r.y) - i64::from(pad)).clamp(0, (hi - 1).max(0)) as u32;
+        let x2 = (i64::from(r.x) + i64::from(r.width) + i64::from(pad)).clamp(0, wi) as u32;
+        let y2 = (i64::from(r.y) + i64::from(r.height) + i64::from(pad)).clamp(0, hi) as u32;
         if x2 <= x1 || y2 <= y1 {
             continue;
         }
@@ -80,5 +82,34 @@ mod tests {
         let decoded = image::load_from_memory(&masked).unwrap().to_rgb8();
         assert_eq!(*decoded.get_pixel(30, 30), PRIVACY_FILL);
         assert_eq!(*decoded.get_pixel(5, 5), Rgb([240, 240, 240]));
+    }
+
+    #[test]
+    fn empty_and_garbage_never_panic_and_roundtrip() {
+        assert_eq!(mask_png_regions(&[], &[BBox::new(0, 0, 10, 10)]).unwrap(), Vec::<u8>::new());
+        let mut src = RgbImage::from_pixel(20, 20, Rgb([200, 200, 200]));
+        let mut png = Vec::new();
+        { let enc = PngEncoder::new(Cursor::new(&mut png)); enc.write_image(src.as_raw(), 20, 20, ColorType::Rgb8.into()).unwrap(); }
+        assert_eq!(mask_png_regions(&png, &[]).unwrap(), png);
+        assert!(mask_png_regions(b"garbage", &[BBox::new(0, 0, 5, 5)]).is_err());
+        src.put_pixel(10, 10, Rgb([255, 0, 0]));
+        let orig = mask_png_regions(&png, &[BBox::new(0, 0, 0, 0)]).unwrap();
+        assert_eq!(image::load_from_memory(&orig).unwrap().to_rgb8().get_pixel(10, 10), &Rgb([200, 200, 200]));
+    }
+
+    #[test]
+    fn extreme_regions_saturate_without_panic() {
+        let mut src = RgbImage::from_pixel(50, 50, Rgb([240, 240, 240]));
+        src.put_pixel(25, 25, Rgb([255, 0, 0]));
+        let mut png = Vec::new();
+        { let enc = PngEncoder::new(Cursor::new(&mut png)); enc.write_image(src.as_raw(), 50, 50, ColorType::Rgb8.into()).unwrap(); }
+        for r in [BBox::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX), BBox::new(i32::MIN, i32::MIN, 10, 10), BBox::new(-1000, -1000, 2000, 2000), BBox::new(0, 0, i32::MAX, i32::MAX)] {
+            let out = mask_png_regions(&png, &[r]).unwrap();
+            let decoded = image::load_from_memory(&out).unwrap().to_rgb8();
+            assert_eq!(decoded.dimensions(), (50, 50));
+        }
+        let whole = mask_png_regions(&png, &[BBox::new(-1000, -1000, 2000, 2000)]).unwrap();
+        let decoded = image::load_from_memory(&whole).unwrap().to_rgb8();
+        assert_eq!(*decoded.get_pixel(25, 25), PRIVACY_FILL);
     }
 }

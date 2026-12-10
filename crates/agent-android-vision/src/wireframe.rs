@@ -833,4 +833,31 @@ mod tests {
         assert_eq!(*img.get_pixel(20, 50), WARN_OUTLINE);
         assert_eq!(*img.get_pixel(190, 80), WARN_FILL);
     }
+
+    #[test]
+    fn wireframe_rejects_absurd_canvas_and_handles_extreme_labels() {
+        assert!(render_ax_wireframe_png(&[], 0, 10, "").is_err());
+        assert!(render_ax_wireframe_png(&[], 10, 0, "").is_err());
+        assert!(render_ax_wireframe_png(&[], u32::MAX, u32::MAX, "").is_err());
+        assert!(render_ax_wireframe_png(&[], 100_000, 100_000, "").is_err());
+        let tiny = render_ax_wireframe_png(&[], 1, 1, "").unwrap();
+        assert!(tiny.starts_with(b"\x89PNG"));
+        let long_label = "😀".repeat(500) + "\u{202e}";
+        let ext = UiElement {
+            element_ref: "@e1".into(),
+            label: long_label,
+            role: "text".into(),
+            source: "ax".into(),
+            bounds: BBox::new(i32::MAX, i32::MIN, i32::MAX, 10),
+            center: (0, 0),
+            clickable: true,
+            enabled: true,
+            ..UiElement::default()
+        };
+        let out = render_ax_wireframe_png(&[ext], 64, 64, &"😀".repeat(200)).unwrap();
+        assert!(out.starts_with(b"\x89PNG"));
+        for c in ['\u{0}', '\u{1f600}', '가', '\u{fffd}'] {
+            let _ = glyph(c);
+        }
+    }
 }
