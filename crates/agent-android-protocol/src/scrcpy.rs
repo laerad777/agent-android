@@ -565,7 +565,9 @@ pub fn encode_pinch_packets(
             0,
         ));
     }
-    let last = *waypoints.last().unwrap();
+    let Some(&last) = waypoints.last() else {
+        return packets;
+    };
     packets.push(encode_inject_touch(
         ACTION_UP,
         2,

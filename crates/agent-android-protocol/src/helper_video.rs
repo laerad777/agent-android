@@ -312,7 +312,17 @@ impl HelperVideoClient {
                 {
                     let resize_buf: [u8; HELPER_VIDEO_HEADER_LEN] = match payload.try_into() {
                         Ok(arr) => arr,
-                        Err(_) => unreachable!("checked pkt.size == HELPER_VIDEO_HEADER_LEN"),
+                        Err(_) => {
+                            *task_counters
+                                .stream_error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                                "helper video resize payload size {} != header len {}",
+                                pkt.size,
+                                HELPER_VIDEO_HEADER_LEN
+                            ));
+                            continue;
+                        }
                     };
                     match parse_helper_video_header(&resize_buf) {
                         Ok(new_hdr) => {

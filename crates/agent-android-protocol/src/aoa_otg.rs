@@ -258,25 +258,25 @@ impl MockAoaTransport {
     }
 
     pub fn set_protocol_version(&self, version: u16) {
-        *self.protocol_version.lock().unwrap() = version;
+        *self.protocol_version.lock().unwrap_or_else(|e| e.into_inner()) = version;
     }
 
     pub fn set_fail_on_request(&self, request: Option<u8>) {
-        *self.fail_on_request.lock().unwrap() = request;
+        *self.fail_on_request.lock().unwrap_or_else(|e| e.into_inner()) = request;
     }
 
     pub fn recorded(&self) -> Vec<RecordedControlTransfer> {
-        self.transfers.lock().unwrap().clone()
+        self.transfers.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn clear_recorded(&self) {
-        self.transfers.lock().unwrap().clear();
+        self.transfers.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
 impl AoaControlTransport for MockAoaTransport {
     fn control_out(&self, request: u8, value: u16, index: u16, data: &[u8]) -> ProtocolResult<()> {
-        if *self.fail_on_request.lock().unwrap() == Some(request) {
+        if *self.fail_on_request.lock().unwrap_or_else(|e| e.into_inner()) == Some(request) {
             return Err(ProtocolError::coded(
                 "AOA_USB_TRANSFER_ERROR",
                 format!("Injected mock failure on OUT request {request}."),
@@ -284,7 +284,7 @@ impl AoaControlTransport for MockAoaTransport {
         }
         self.transfers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push(RecordedControlTransfer {
                 direction: ControlDirection::Out,
                 request,
@@ -303,21 +303,21 @@ impl AoaControlTransport for MockAoaTransport {
         index: u16,
         length: u16,
     ) -> ProtocolResult<Vec<u8>> {
-        if *self.fail_on_request.lock().unwrap() == Some(request) {
+        if *self.fail_on_request.lock().unwrap_or_else(|e| e.into_inner()) == Some(request) {
             return Err(ProtocolError::coded(
                 "AOA_USB_TRANSFER_ERROR",
                 format!("Injected mock failure on IN request {request}."),
             ));
         }
         let response = if request == ACCESSORY_GET_PROTOCOL {
-            let ver = *self.protocol_version.lock().unwrap();
+            let ver = *self.protocol_version.lock().unwrap_or_else(|e| e.into_inner());
             ver.to_le_bytes().to_vec()
         } else {
             vec![0u8; length as usize]
         };
         self.transfers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push(RecordedControlTransfer {
                 direction: ControlDirection::In,
                 request,

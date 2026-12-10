@@ -73,13 +73,14 @@ fn level_rank(level: &str) -> u8 {
 
 /// Parse one `adb logcat -v threadtime` line into a structured `LogcatEntry`.
 pub fn parse_logcat_line(line: &str, seq: u64) -> Option<LogcatEntry> {
-    static RE: OnceLock<Regex> = OnceLock::new();
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
             r"^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+([^:]+?)\s*:\s?(.*)$",
         )
-        .unwrap()
-    });
+        .ok()
+    })
+    .as_ref()?;
     let caps = re.captures(line.trim_end())?;
     Some(LogcatEntry {
         seq,
@@ -284,7 +285,7 @@ impl LogcatCapture {
         self.stop().await;
 
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.running = true;
             st.serial = Some(serial.to_string());
             st.max_entries = max_entries.clamp(100, 50_000);
@@ -396,7 +397,7 @@ impl LogcatCapture {
             filter.limit.min(5000)
         };
 
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let matches = |e: &LogcatEntry| {
             if e.seq <= filter.after {
                 return false;
@@ -465,7 +466,7 @@ impl LogcatCapture {
                 let _ = child.kill().await;
             }
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         serde_json::json!({
             "ok": true,
@@ -476,7 +477,7 @@ impl LogcatCapture {
     }
 
     pub fn status(&self) -> serde_json::Value {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         serde_json::json!({
             "ok": true,
             "outcome": "done",

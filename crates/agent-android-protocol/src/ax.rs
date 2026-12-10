@@ -12,16 +12,20 @@ use serde_json::Value;
 use crate::error::{ProtocolError, ProtocolResult};
 use crate::types::{AxBounds, AxNode, HelperAxDump, normalize_role_with_hints};
 
-fn bounds_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn bounds_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]$").unwrap()
+        Regex::new(r"^\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]$")
+            .ok()
     })
+    .as_ref()
 }
 
 /// Parse UIAutomator bounds `"[x1,y1][x2,y2]"` into `AxBounds`.
 pub fn parse_bounds(raw: &str) -> ProtocolResult<AxBounds> {
-    let caps = bounds_re().captures(raw.trim()).ok_or_else(|| {
+    let caps = bounds_re()
+        .and_then(|re| re.captures(raw.trim()))
+        .ok_or_else(|| {
         ProtocolError::coded(
             "AX_ERROR",
             format!("Invalid UIAutomator bounds string: {raw:?}"),
@@ -74,7 +78,7 @@ fn unescape_xml(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else { break };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -889,10 +893,17 @@ pub fn fold_compose_fake_nodes(nodes: Vec<AxNode>) -> Vec<AxNode> {
     while let Some((idx, node)) = iter.next() {
         if let Some(&(parent_idx, _)) = pair_iter.peek() {
             if idx == parent_idx {
-                let (_, child) = iter.next().expect("child follows parent");
                 pair_iter.next();
-                out.push(merge_compose_pair(node, child));
-                continue;
+                match iter.next() {
+                    Some((_, child)) => {
+                        out.push(merge_compose_pair(node, child));
+                        continue;
+                    }
+                    None => {
+                        out.push(node);
+                        break;
+                    }
+                }
             }
         }
         out.push(node);
