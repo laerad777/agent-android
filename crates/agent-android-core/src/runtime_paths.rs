@@ -1,0 +1,379 @@
+//! Private `0700`/`0600` runtime directory resolution and MCP path confinement.
+
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::{CoreError, CoreResult};
+
+pub const RUNTIME_DIR_ENV: &str = "AGENT_ANDROID_RUNTIME_DIR";
+
+/// Resolve the private `0700` runtime directory (`AGENT_ANDROID_RUNTIME_DIR`,
+/// `$XDG_RUNTIME_DIR/agent-android`, or `~/.cache/agent-android`).
+pub fn resolve_runtime_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Ok(custom) = std::env::var(RUNTIME_DIR_ENV) {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom.trim());
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+            return PathBuf::from(trimmed).join("agent-android");
+        }
+    }
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("agent-android")
+}
+
+/// Ensure `dir` exists as a non-symlink `0700` directory.
+pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::coded(
+                "UNSAFE_RUNTIME_DIR",
+                format!("Refusing symlink runtime directory: {}", dir.display()),
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Atomically write bytes to a `0600` file (rejecting symlinks, fsyncing before rename).
+pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::coded(
+                "UNSAFE_OUTPUT_PATH",
+                format!("Refusing to overwrite symlink: {}", path.display()),
+            ));
+        }
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("private");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let write_res: CoreResult<()> = (|| {
+        let mut f = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp)?
+        };
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir_file) = std::fs::File::open(parent) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Read bytes from a private file, refusing symlinks.
+pub fn read_private_bytes(path: &Path) -> CoreResult<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::coded(
+                    "UNSAFE_OUTPUT_PATH",
+                    format!("Refusing to read symlink: {}", path.display()),
+                ));
+            }
+            Ok(Some(std::fs::read(path)?))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Reserved control-plane state filenames inside the private runtime directory that MCP tools
+/// (`pull`, `diagnose`, `observe`, `push`, etc.) must NEVER read or overwrite.
+const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
+    "pause.json",
+    "estop.json",
+    "quarantine.json",
+    "approvals.json",
+    "approvals.json.lock",
+    ".approvals.gate",
+    "active_agent_pids.json",
+    "control_lock.json",
+    "lease.json",
+    "control_epoch.seq",
+    "session_epochs.json",
+    "mcp_http.token",
+    "mcp_oauth_consent.token",
+    "audit.jsonl",
+    "audit.jsonl.1",
+    "taint.json",
+    "state_journal.json",
+    "request_ids.json",
+    "steering.jsonl",
+    "steering.lock",
+    "takeover.seq",
+    "takeover.lock",
+    "daemon.sock",
+    "wifi_devices.json",
+];
+
+fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
+    let Some(name) = canonical_path.file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || CONTROL_PLANE_DENYLIST_NAMES.contains(&lower.as_str())
+        || lower.starts_with('.')
+        || lower.ends_with(".tmp")
+        || lower.contains(".tmp.")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".gate")
+        || lower.ends_with(".sock")
+        || lower.ends_with(".token")
+        || lower.ends_with(".seq")
+        || lower.ends_with(".quarantine.json")
+    {
+        return true;
+    }
+    if let Ok(rel) = canonical_path.strip_prefix(canon_base) {
+        for comp in rel.components() {
+            if let Component::Normal(seg) = comp {
+                let seg_l = seg.to_string_lossy().to_ascii_lowercase();
+                if matches!(seg_l.as_str(), "quarantine" | "control_lock") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Confine an MCP-supplied output path strictly inside `allowed_dir` with required suffix,
+/// rejecting `..` traversal, absolute escapes, symlinks, and control-plane state filenames.
+pub fn validate_mcp_output_path(
+    raw: &str,
+    allowed_dir: &Path,
+    required_suffix: &str,
+) -> CoreResult<PathBuf> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned.contains('\0') {
+        return Err(CoreError::policy(
+            "UNSAFE_OUTPUT_PATH",
+            "Output path cannot be empty.",
+        ));
+    }
+    let base = ensure_private_dir(allowed_dir)?;
+    let canon_base = std::fs::canonicalize(&base).unwrap_or(base);
+    let candidate_rel = Path::new(cleaned);
+    for comp in candidate_rel.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CoreError::policy(
+                "UNSAFE_OUTPUT_PATH",
+                format!("Path traversal '..' is not permitted in MCP output_path: {raw:?}"),
+            ));
+        }
+    }
+    let joined = if candidate_rel.is_absolute() {
+        candidate_rel.to_path_buf()
+    } else {
+        canon_base.join(candidate_rel)
+    };
+    let name = joined.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.is_empty() {
+        return Err(CoreError::policy(
+            "UNSAFE_OUTPUT_PATH",
+            format!("Invalid MCP output filename: {raw:?}"),
+        ));
+    }
+    if !name
+        .to_ascii_lowercase()
+        .ends_with(&required_suffix.to_ascii_lowercase())
+    {
+        return Err(CoreError::policy(
+            "UNSAFE_OUTPUT_PATH",
+            format!("MCP output path must end with '{required_suffix}': {raw:?}"),
+        ));
+    }
+    let parent = joined.parent().ok_or_else(|| {
+        CoreError::policy(
+            "UNSAFE_OUTPUT_PATH",
+            format!("Invalid output path: {raw:?}"),
+        )
+    })?;
+    let canonical_joined = if parent.exists() {
+        let canon_parent = std::fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(&canon_base) {
+            return Err(CoreError::policy(
+                "UNSAFE_OUTPUT_PATH",
+                format!(
+                    "MCP output path escapes private runtime dir {}: {raw:?}",
+                    canon_base.display()
+                ),
+            ));
+        }
+        canon_parent.join(name)
+    } else {
+        // Walk up to the deepest existing ancestor, canonicalize it, and rejoin remaining segments.
+        let mut existing = parent;
+        let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            if let Some(part) = existing.file_name() {
+                tail_parts.push(part.to_os_string());
+            }
+            let Some(next) = existing.parent() else {
+                break;
+            };
+            existing = next;
+        }
+        let canon_ancestor = std::fs::canonicalize(existing).map_err(|_| {
+            CoreError::policy(
+                "UNSAFE_OUTPUT_PATH",
+                format!(
+                    "MCP output path escapes private runtime dir {}: {raw:?}",
+                    canon_base.display()
+                ),
+            )
+        })?;
+        if !canon_ancestor.starts_with(&canon_base) {
+            return Err(CoreError::policy(
+                "UNSAFE_OUTPUT_PATH",
+                format!(
+                    "MCP output path escapes private runtime dir {}: {raw:?}",
+                    canon_base.display()
+                ),
+            ));
+        }
+        let mut rebuilt = canon_ancestor;
+        for part in tail_parts.into_iter().rev() {
+            rebuilt.push(part);
+        }
+        rebuilt.push(name);
+        rebuilt
+    };
+    if canonical_joined == canon_base {
+        return Err(CoreError::policy(
+            "UNSAFE_OUTPUT_PATH",
+            format!("MCP output path cannot target runtime directory root: {raw:?}"),
+        ));
+    }
+    if is_control_plane_path(&canonical_joined, &canon_base) {
+        return Err(CoreError::policy(
+            "UNSAFE_OUTPUT_PATH",
+            format!("Refusing MCP access to reserved control-plane path: {raw:?}"),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&canonical_joined) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::policy(
+                "UNSAFE_OUTPUT_PATH",
+                format!("Refusing symlink output path: {raw:?}"),
+            ));
+        }
+    }
+    Ok(canonical_joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::EXIT_POLICY;
+
+    #[test]
+    fn mcp_output_path_confines_to_runtime_dir_and_blocks_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok = validate_mcp_output_path("shot.png", tmp.path(), ".png").unwrap();
+        assert!(ok.ends_with("shot.png"));
+        assert!(validate_mcp_output_path("../escape.png", tmp.path(), ".png").is_err());
+        assert!(validate_mcp_output_path("/etc/passwd.png", tmp.path(), ".png").is_err());
+        assert!(validate_mcp_output_path("shot.jpg", tmp.path(), ".png").is_err());
+    }
+
+    #[test]
+    fn mcp_output_path_denylists_all_control_plane_files_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let forbidden = [
+            "pause.json",
+            "PAUSE.JSON",
+            "estop.json",
+            "quarantine.json",
+            "approvals.json",
+            "approvals.json.lock",
+            ".approvals.gate",
+            "active_agent_pids.json",
+            "control_lock.json",
+            "lease.json",
+            "control_epoch.seq",
+            "session_epochs.json",
+            "mcp_http.token",
+            "mcp_oauth_consent.token",
+            "audit.jsonl",
+            "audit.jsonl.1",
+            "taint.json",
+            "state_journal.json",
+            "request_ids.json",
+            "steering.jsonl",
+            "steering.lock",
+            "takeover.seq",
+            "takeover.lock",
+            "daemon.sock",
+            "foo.tmp",
+            "foo.TMP",
+            ".hidden.json",
+            "quarantine/abc123.quarantine.json",
+            "sub/Pause.Json",
+            "sub/anything.quarantine.json",
+        ];
+        for name in forbidden {
+            let err = validate_mcp_output_path(name, tmp.path(), "").unwrap_err();
+            assert_eq!(err.code(), "UNSAFE_OUTPUT_PATH", "expected deny for {name}");
+            assert_eq!(
+                err.exit_code(),
+                EXIT_POLICY,
+                "expected EXIT_POLICY for {name}"
+            );
+        }
+
+        // Regular non-control-plane outputs remain allowed.
+        let pulled = validate_mcp_output_path("pulled/report.json", tmp.path(), "").unwrap();
+        assert!(pulled.ends_with("report.json"));
+        let diag = validate_mcp_output_path("exports/diag_123.json", tmp.path(), ".json").unwrap();
+        assert!(diag.ends_with("diag_123.json"));
+    }
+}

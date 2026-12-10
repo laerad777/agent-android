@@ -1,0 +1,47 @@
+[package]
+name = "agent-android-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Embeddable async SoT crate for physical Android automation: AndroidClient, fail-closed safety policy, cooperative FIFO control locks, AX selectors, IME-safe Korean typing, QuickJS scripting, and cross-platform daemon IPC."
+
+[features]
+default = ["scripting", "onnx"]
+scripting = ["dep:rquickjs"]
+onnx = ["agent-android-vision/onnx"]
+
+[dependencies]
+agent-android-protocol.workspace = true
+agent-android-vision.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+base64.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
+dirs.workspace = true
+fs2.workspace = true
+tempfile.workspace = true
+image.workspace = true
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+rquickjs = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

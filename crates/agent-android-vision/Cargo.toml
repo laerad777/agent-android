@@ -1,0 +1,42 @@
+[package]
+name = "agent-android-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Android OCR & hybrid AX+Vision fusion (Tesseract CLI TSV, optional ONNX YOLO icon detection), pure-Rust template/color matching, Cobalt #3A5CFF Set-of-Mark overlays, coordinate transforms, visual diff, and banner/call guards."
+
+[features]
+default = ["onnx"]
+onnx = ["dep:ort", "dep:ndarray"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+ab_glyph.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+base64.workspace = true
+tempfile.workspace = true
+dirs.workspace = true
+
+# `cuda` / `directml` / `coreml` / `webgpu` / `onednn` only expose the execution-provider registration types;
+# with the workspace `load-dynamic` setting nothing is linked or downloaded at build time.
+ort = { workspace = true, optional = true, features = ["cuda", "directml", "coreml", "webgpu", "onednn"] }
+ndarray = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-vision.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

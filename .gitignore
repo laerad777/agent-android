@@ -1,0 +1,13 @@
+/target
+**/target
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
+!.env.example
+fleet.toml
+**/fleet.toml
+*.log
+.idea/
+.vscode/

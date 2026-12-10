@@ -1,0 +1,956 @@
+//! Pure helper functions shared by `AndroidClient` submodules.
+
+use std::path::Path;
+
+use agent_android_protocol::{
+    AxBounds, AxNode, ScreenGeometry, resolve_button_keycode, resolve_key_spec,
+};
+use agent_android_vision::{
+    BBox, CoordinateSpace, ScreenDimensions, UiElement, logical_to_physical_point,
+    physical_to_logical_point,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::error::{CoreError, CoreResult};
+
+pub(super) fn ax_node_to_ui_element(idx: usize, n: AxNode, source: &str) -> UiElement {
+    UiElement {
+        element_ref: n.element_ref.unwrap_or_else(|| format!("@e{}", idx + 1)),
+        label: n.label,
+        role: n.role,
+        source: source.to_string(),
+        center: n.bounds.center(),
+        bounds: BBox::new(n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height),
+        resource_id: if n.resource_id.is_empty() {
+            None
+        } else {
+            Some(n.resource_id)
+        },
+        package: if n.package.is_empty() {
+            None
+        } else {
+            Some(n.package)
+        },
+        clickable: n.clickable,
+        enabled: n.enabled,
+        focused: n.focused,
+        selected: n.selected,
+        checked: n.checked,
+        confidence: None,
+    }
+}
+
+/// Hardware keycodes requiring explicit `confirm_risky = true` (`P0-CO-06`):
+/// CALL(5), ENDCALL(6), POWER(26), CAMERA(27), HEADSETHOOK(79), SEARCH(84),
+/// ASSIST(219), VOICE_ASSIST(231), SLEEP/CUT(276).
+pub(super) const DANGEROUS_HARDWARE_KEYCODES: &[i32] = &[5, 6, 26, 27, 79, 84, 219, 231, 276];
+
+pub(super) const MESSENGER_PACKAGE_PREFIXES: &[&str] = &[
+    "com.kakao.talk",
+    "com.whatsapp",
+    "org.telegram.messenger",
+    "com.facebook.orca",
+    "com.instagram.android",
+    "jp.naver.line.android",
+    "com.discord",
+    "com.slack",
+    "com.google.android.apps.messaging",
+    "com.samsung.android.messaging",
+    "org.thoughtcrime.securesms",
+    "com.viber.voip",
+    "com.tencent.mm",
+    "com.nhn.android.band",
+];
+
+pub(super) fn is_messenger_package(pkg: &str) -> bool {
+    let lower = pkg.trim().to_ascii_lowercase();
+    MESSENGER_PACKAGE_PREFIXES
+        .iter()
+        .any(|p| lower == *p || lower.starts_with(&format!("{p}.")))
+}
+
+pub(super) fn check_dangerous_key_or_messenger_submit(
+    act_name: &str,
+    req: &AndroidAction,
+    effective_fg_pkgs: &[String],
+) -> Option<CoreError> {
+    let in_messenger = effective_fg_pkgs
+        .iter()
+        .find(|p| is_messenger_package(p))
+        .cloned();
+    match act_name {
+        "press_key" | "uhid_key" => {
+            if let Some(key_spec) = req.key.as_deref() {
+                if let Ok(stroke) = resolve_key_spec(key_spec) {
+                    if DANGEROUS_HARDWARE_KEYCODES.contains(&stroke.keycode) {
+                        return Some(CoreError::policy_with_details(
+                            "APPROVAL_REQUIRED",
+                            format!(
+                                "Dangerous hardware key '{}' (keycode {}) requires --confirm-risky.",
+                                stroke.canonical, stroke.keycode
+                            ),
+                            json!({
+                                "risk_kind": "dangerous_hardware_key",
+                                "key": stroke.canonical,
+                                "keycode": stroke.keycode,
+                            }),
+                        ));
+                    }
+                    // ENTER(66) / NUMPAD_ENTER(160) / DPAD_CENTER(23) inside a messenger app
+                    if matches!(stroke.keycode, 66 | 160 | 23) {
+                        if let Some(pkg) = in_messenger {
+                            return Some(CoreError::policy_with_details(
+                                "APPROVAL_REQUIRED",
+                                format!(
+                                    "Key '{}' (keycode {}) inside messenger package '{pkg}' may send a message; pass --confirm-risky to proceed.",
+                                    stroke.canonical, stroke.keycode
+                                ),
+                                json!({
+                                    "risk_kind": "messenger_send_key",
+                                    "key": stroke.canonical,
+                                    "keycode": stroke.keycode,
+                                    "package": pkg,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        "press_button" => {
+            if let Some(btn) = req.button.as_deref() {
+                if let Ok(kc) = resolve_button_keycode(btn) {
+                    if DANGEROUS_HARDWARE_KEYCODES.contains(&kc) {
+                        return Some(CoreError::policy_with_details(
+                            "APPROVAL_REQUIRED",
+                            format!(
+                                "Dangerous hardware button '{btn}' (keycode {kc}) requires --confirm-risky."
+                            ),
+                            json!({
+                                "risk_kind": "dangerous_hardware_key",
+                                "button": btn,
+                                "keycode": kc,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        "type_text" | "fill" if req.submit => {
+            if let Some(pkg) = in_messenger {
+                return Some(CoreError::policy_with_details(
+                    "APPROVAL_REQUIRED",
+                    format!(
+                        "Action '{act_name}' with submit=true inside messenger package '{pkg}' may send a message; pass --confirm-risky to proceed."
+                    ),
+                    json!({
+                        "risk_kind": "messenger_submit",
+                        "package": pkg,
+                    }),
+                ));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+pub(super) fn hash_action_args(req: &AndroidAction) -> String {
+    let mut val = serde_json::to_value(req).unwrap_or(Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("request_id");
+    }
+    let bytes = serde_json::to_vec(&val).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    format!("{:x}", h.finalize())
+}
+
+pub(super) fn point_in_ax_bounds(x: i32, y: i32, b: AxBounds) -> bool {
+    b.width > 0 && b.height > 0 && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+}
+
+/// P2-CO-08: Detect an empty 0-child WebView shell (web page still loading -> not yet settled).
+pub(super) fn has_empty_webview_shell(nodes: &[AxNode]) -> bool {
+    nodes.iter().any(|n| {
+        n.class_name.contains("WebView")
+            && n.child_count == 0
+            && n.text.trim().is_empty()
+            && n.content_desc.trim().is_empty()
+            && n.bounds.area() >= 100_000
+            && !nodes.iter().any(|other| {
+                !std::ptr::eq(other, n)
+                    && n.bounds.contains(&other.bounds, 2)
+                    && (!other.text.trim().is_empty() || !other.label.trim().is_empty())
+            })
+    })
+}
+
+pub(super) fn find_matching_live_node(el: &UiElement, nodes: &[AxNode]) -> Option<usize> {
+    nodes.iter().position(|n| {
+        let rid_ok = match el.resource_id.as_deref() {
+            Some(r) if !r.is_empty() => n.resource_id == r,
+            _ => true,
+        };
+        let pkg_ok = match el.package.as_deref() {
+            Some(p) if !p.is_empty() => n.package == p,
+            _ => true,
+        };
+        rid_ok && pkg_ok && n.role == el.role && n.label == el.label
+    })
+}
+
+/// P1-CO-03: Occlusion-aware tap point calculation. If `(cx, cy)` of `nodes[target_idx]` is
+/// covered by an overlapping higher-z-order clickable sibling in the same window, sample interior
+/// grid points inside `target.bounds` to pick an unoccluded tap coordinate.
+pub fn pick_unoccluded_tap_point(nodes: &[AxNode], target_idx: usize) -> (i32, i32) {
+    let target = &nodes[target_idx];
+    let center = target.center();
+    let b = target.bounds;
+    if b.width <= 4 || b.height <= 4 {
+        return center;
+    }
+    let occluders: Vec<AxBounds> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, n)| {
+            if i == target_idx || !n.clickable || n.bounds.area() <= 0 {
+                return false;
+            }
+            // Ignore ancestors that fully contain the target (parent clickable container)
+            if n.bounds.contains(&b, 2) {
+                return false;
+            }
+            let same_win = target.window_id.is_none()
+                || n.window_id.is_none()
+                || n.window_id == target.window_id;
+            if !same_win {
+                return n.window_layer.unwrap_or(0) > target.window_layer.unwrap_or(0);
+            }
+            let higher_z = match (n.drawing_order, target.drawing_order) {
+                (Some(nd), Some(td)) => nd > td,
+                _ => i > target_idx,
+            };
+            higher_z
+                && n.bounds.x < b.x + b.width
+                && n.bounds.x + n.bounds.width > b.x
+                && n.bounds.y < b.y + b.height
+                && n.bounds.y + n.bounds.height > b.y
+        })
+        .map(|(_, n)| n.bounds)
+        .collect();
+
+    if occluders.is_empty()
+        || !occluders
+            .iter()
+            .any(|o| point_in_ax_bounds(center.0, center.1, *o))
+    {
+        return center;
+    }
+
+    // Sample a 5x5 interior grid sorted closest to the center
+    let mut candidates: Vec<(i32, i32, i64)> = Vec::with_capacity(25);
+    for gy in [0.20, 0.35, 0.50, 0.65, 0.80] {
+        for gx in [0.20, 0.35, 0.50, 0.65, 0.80] {
+            let px = b.x + ((b.width as f64) * gx).round() as i32;
+            let py = b.y + ((b.height as f64) * gy).round() as i32;
+            if !occluders.iter().any(|o| point_in_ax_bounds(px, py, *o)) {
+                let dx = i64::from(px - center.0);
+                let dy = i64::from(py - center.1);
+                candidates.push((px, py, dx * dx + dy * dy));
+            }
+        }
+    }
+    candidates.sort_by_key(|c| c.2);
+    candidates
+        .first()
+        .map(|&(px, py, _)| (px, py))
+        .unwrap_or(center)
+}
+
+/// P1-CO-11: Compute swipe/scroll endpoints strictly inside `bounds`, clamped to `[6%..94%]`.
+pub(super) fn scoped_container_swipe_coords(
+    direction: &str,
+    bounds: AxBounds,
+    invert_for_scroll: bool,
+) -> CoreResult<(i32, i32, i32, i32)> {
+    let dir = direction.trim().to_ascii_lowercase();
+    let eff_dir = if invert_for_scroll {
+        match dir.as_str() {
+            "down" => "up",
+            "up" => "down",
+            "left" => "right",
+            "right" => "left",
+            other => other,
+        }
+    } else {
+        dir.as_str()
+    };
+    let x_min = bounds.x + ((bounds.width as f64) * 0.06).round() as i32;
+    let x_max = bounds.x + ((bounds.width as f64) * 0.94).round() as i32;
+    let y_min = bounds.y + ((bounds.height as f64) * 0.06).round() as i32;
+    let y_max = bounds.y + ((bounds.height as f64) * 0.94).round() as i32;
+    let cx = bounds.x + bounds.width / 2;
+    let cy = bounds.y + bounds.height / 2;
+    let y_top = (bounds.y + ((bounds.height as f64) * 0.22).round() as i32).clamp(y_min, y_max);
+    let y_bot = (bounds.y + ((bounds.height as f64) * 0.78).round() as i32).clamp(y_min, y_max);
+    let x_left = (bounds.x + ((bounds.width as f64) * 0.20).round() as i32).clamp(x_min, x_max);
+    let x_right = (bounds.x + ((bounds.width as f64) * 0.80).round() as i32).clamp(x_min, x_max);
+    match eff_dir {
+        "up" => Ok((cx, y_bot, cx, y_top)),
+        "down" => Ok((cx, y_top, cx, y_bot)),
+        "left" => Ok((x_right, cy, x_left, cy)),
+        "right" => Ok((x_left, cy, x_right, cy)),
+        other => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Unsupported scroll/swipe direction '{other}'."),
+        )),
+    }
+}
+
+/// P2-CO-10: Distance-adaptive default swipe duration (`0.20s..0.65s`).
+pub fn adaptive_swipe_duration(x1: i32, y1: i32, x2: i32, y2: i32, geom: ScreenGeometry) -> f64 {
+    let dist = (((x2 - x1) as f64).powi(2) + ((y2 - y1) as f64).powi(2)).sqrt();
+    let diag = (((geom.width as f64).powi(2) + (geom.height as f64).powi(2)).sqrt()).max(1.0);
+    let frac = (dist / diag).clamp(0.0, 1.0);
+    ((0.20 + frac * 0.45) * 1000.0).round() / 1000.0
+}
+
+pub(super) fn ax_tree_scroll_fingerprint(nodes: &[AxNode]) -> String {
+    let mut h = Sha256::new();
+    for n in nodes {
+        h.update(n.role.as_bytes());
+        h.update(b"|");
+        h.update(n.label.as_bytes());
+        h.update(b"|");
+        h.update(n.resource_id.as_bytes());
+        h.update(b"|");
+        h.update(n.bounds.x.to_le_bytes());
+        h.update(n.bounds.y.to_le_bytes());
+        h.update(n.bounds.width.to_le_bytes());
+        h.update(n.bounds.height.to_le_bytes());
+        h.update(b"\n");
+    }
+    format!("{:x}", h.finalize())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiDeviceRecord {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_count: Option<u64>,
+    #[serde(default)]
+    pub last_connected: String,
+}
+
+/// Parse `getprop service.adb.tls.port` output into a valid TCP port (`1024..=65535`).
+pub fn parse_adb_tls_port(prop_out: &str) -> Option<u16> {
+    let port: u16 = prop_out.trim().parse().ok()?;
+    (port >= 1024).then_some(port)
+}
+
+/// Evict stale ephemeral Wireless Debugging records (`port != 5555`) whose stored `boot_count`
+/// differs from `live_boot_count` for the matching `physical_serial` or `host`.
+pub fn evict_stale_wifi_records_by_boot_count(
+    records: &mut Vec<WifiDeviceRecord>,
+    physical_serial: Option<&str>,
+    host: Option<&str>,
+    live_boot_count: u64,
+) -> usize {
+    let before = records.len();
+    records.retain(|rec| {
+        let port = rec
+            .address
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok());
+        // Keep persistent tcpip:5555 records
+        if port == Some(5555) {
+            return true;
+        }
+        let matches_serial =
+            physical_serial.is_some() && rec.physical_serial.as_deref() == physical_serial;
+        let matches_host = host.is_some_and(|h| rec.address.starts_with(&format!("{h}:")));
+        if !matches_serial && !matches_host {
+            return true;
+        }
+        match rec.boot_count {
+            Some(bc) => bc == live_boot_count,
+            // Legacy record without boot_count for an ephemeral port -> keep only if address matches?
+            // If boot_count is missing on an ephemeral port when we have a live boot_count, evict stale entry.
+            None => false,
+        }
+    });
+    before.saturating_sub(records.len())
+}
+
+pub(super) fn load_wifi_device_records(path: &Path) -> Vec<WifiDeviceRecord> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if let Ok(recs) = serde_json::from_str::<Vec<WifiDeviceRecord>>(&raw) {
+        return recs;
+    }
+    if let Ok(legacy) = serde_json::from_str::<Vec<String>>(&raw) {
+        return legacy
+            .into_iter()
+            .map(|addr| WifiDeviceRecord {
+                address: addr,
+                physical_serial: None,
+                boot_count: None,
+                last_connected: String::new(),
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+pub(super) fn parse_wlan_ip(output: &str) -> Option<String> {
+    let re = Regex::new(r"\b(?:src|inet)\s+(\d{1,3}(?:\.\d{1,3}){3})\b").ok()?;
+    for cap in re.captures_iter(output) {
+        if let Some(m) = cap.get(1) {
+            let ip = m.as_str();
+            if !ip.starts_with("127.") {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an input coordinate `(rx, ry)` in `space` into logical display pixels AND
+/// physical portrait coordinates via `logical_to_physical_point` / `physical_to_logical_point`.
+pub(super) fn resolve_rotated_point(
+    rx: f64,
+    ry: f64,
+    space: CoordinateSpace,
+    geom: ScreenGeometry,
+) -> CoreResult<((i32, i32), (i32, i32))> {
+    let rot = (geom.rotation % 360) as u16;
+    let (phys_w, phys_h) = if matches!(rot, 1 | 3 | 90 | 270) {
+        (geom.width.min(geom.height), geom.width.max(geom.height))
+    } else {
+        (geom.width, geom.height)
+    };
+    if space == CoordinateSpace::Hid && rot != 0 {
+        let phys_dims = ScreenDimensions::new(phys_w, phys_h, geom.density_dpi);
+        let (px, py) = phys_dims.to_pixel(rx, ry, space)?;
+        let logical = physical_to_logical_point(px, py, phys_w, phys_h, rot);
+        let verified_phys = logical_to_physical_point(logical.0, logical.1, phys_w, phys_h, rot);
+        return Ok((logical, verified_phys));
+    }
+    let dims = ScreenDimensions::new(geom.width, geom.height, geom.density_dpi);
+    let logical = dims.to_pixel(rx, ry, space)?;
+    let physical = logical_to_physical_point(logical.0, logical.1, phys_w, phys_h, rot);
+    Ok((logical, physical))
+}
+
+pub(super) fn parse_generation_pinned_ref(raw: &str) -> (&str, Option<u64>) {
+    if let Some((base, gen_str)) = raw.rsplit_once("-s") {
+        if base.starts_with("@e") && !gen_str.is_empty() {
+            if let Ok(gen_num) = gen_str.parse::<u64>() {
+                return (base, Some(gen_num));
+            }
+        }
+    }
+    (raw, None)
+}
+
+pub(super) fn normalize_action_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "type" => "type_text".into(),
+        "key" => "press_key".into(),
+        "button" => "press_button".into(),
+        "launch" | "open" => "launch_app".into(),
+        "terminate" | "stop" | "close" | "force_stop" => "terminate_app".into(),
+        "push" => "push_file".into(),
+        "slider" => "set_slider".into(),
+        "multitouch" => "multi_touch".into(),
+        "uhid_keyboard" => "uhid_key".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Build a redacted summary string of action arguments (keys/lengths only; NEVER raw `text` or secrets).
+pub(super) fn summarize_action_args(req: &AndroidAction) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ref r) = req.element_ref {
+        parts.push(format!("ref={r}"));
+    }
+    if req.selector.is_some() {
+        parts.push("selector=1".into());
+    }
+    if let (Some(x), Some(y)) = (req.x, req.y) {
+        parts.push(format!("xy=({x},{y})"));
+    }
+    if let (Some(x2), Some(y2)) = (req.x2, req.y2) {
+        parts.push(format!("xy2=({x2},{y2})"));
+    }
+    if let Some(ref dir) = req.direction {
+        parts.push(format!("dir={dir}"));
+    }
+    if let Some(ref text) = req.text {
+        parts.push(format!("text_len={}", text.chars().count()));
+    }
+    if let Some(ref key) = req.key {
+        parts.push(format!("key={key}"));
+    }
+    if let Some(ref btn) = req.button {
+        parts.push(format!("button={btn}"));
+    }
+    if let Some(ref pkg) = req.package {
+        parts.push(format!("package={pkg}"));
+    }
+    if let Some(pct) = req.percent {
+        parts.push(format!("percent={pct:.1}"));
+    } else if let Some(val) = req.value {
+        parts.push(format!("value={val:.2}"));
+    }
+    if let Some(ref plan) = req.touch_plan {
+        parts.push(format!("touch_steps={}", plan.steps.len()));
+    }
+    if let Some(did) = req.display_id {
+        parts.push(format!("display_id={did}"));
+    }
+    if req.submit {
+        parts.push("submit=true".into());
+    }
+    parts.join(", ")
+}
+
+pub(super) fn expand_templates(val: &Value, args: Option<&Map<String, Value>>) -> Value {
+    let Some(map) = args else {
+        return val.clone();
+    };
+    match val {
+        Value::String(s) => {
+            let mut out = s.clone();
+            for (k, v) in map {
+                let placeholder = format!("{{{{{k}}}}}");
+                if out == placeholder {
+                    return v.clone();
+                }
+                if out.contains(&placeholder) {
+                    let rep = v
+                        .as_str()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| v.to_string());
+                    out = out.replace(&placeholder, &rep);
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| expand_templates(v, args)).collect()),
+        Value::Object(obj) => {
+            let mut out = Map::new();
+            for (k, v) in obj {
+                out.insert(k.clone(), expand_templates(v, args));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub(super) fn redact_diagnose_text(raw: &str, serial: Option<&str>) -> String {
+    let mut s = raw.to_string();
+    if let Some(ser) = serial {
+        if ser.len() >= 4 && !ser.starts_with("MOCK-") {
+            s = s.replace(ser, "<REDACTED_SERIAL>");
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let h = home.display().to_string();
+        if !h.is_empty() && h != "/" {
+            s = s.replace(&h, "~");
+        }
+    }
+    let ip_re =
+        Regex::new(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")
+            .unwrap();
+    s = ip_re.replace_all(&s, "<REDACTED_IP>").into_owned();
+    crate::privacy::redact_text(&s, false, crate::privacy::RedactionMode::Irreversible, None).0
+}
+
+/// Recursively redact every JSON string leaf via [`redact_diagnose_text`] without
+/// altering JSON structure, schema keys, or numeric timestamps.
+pub(super) fn redact_diagnose_value(val: &mut Value, serial: Option<&str>) {
+    match val {
+        Value::String(s) => {
+            *s = redact_diagnose_text(s, serial);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_diagnose_value(item, serial);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_diagnose_value(v, serial);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Concise human-readable output formatter (`--human --lang ko|en`).
+pub fn format_human(command: &str, payload: &Value, lang: &str) -> String {
+    let ko = lang.eq_ignore_ascii_case("ko");
+    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let tag = if ok {
+        if ko { "[성공]" } else { "[OK]" }
+    } else if ko {
+        "[실패]"
+    } else {
+        "[ERR]"
+    };
+    if !ok {
+        let err = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("ERROR");
+        let msg = payload.get("message").and_then(Value::as_str).unwrap_or("");
+        let hint = payload
+            .get("hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+        return match hint {
+            Some(h) if ko => format!("{tag} {err}: {msg} (힌트: {h})"),
+            Some(h) => format!("{tag} {err}: {msg} (hint: {h})"),
+            None => format!("{tag} {err}: {msg}"),
+        };
+    }
+    let cmd = command.trim().to_ascii_lowercase();
+    match cmd.as_str() {
+        "status" => {
+            let ser = payload.get("serial").and_then(Value::as_str).unwrap_or("-");
+            let model = payload.get("model").and_then(Value::as_str).unwrap_or("-");
+            let ver = payload
+                .get("android_version")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let api = payload
+                .get("api_level")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let fg = payload
+                .get("foreground_package")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            if ko {
+                format!(
+                    "{tag} {ser} | 모델: {model} | 안드로이드: {ver} (API {api}) | 포그라운드: {fg}"
+                )
+            } else {
+                format!(
+                    "{tag} {ser} | Model: {model} | Android: {ver} (API {api}) | Foreground: {fg}"
+                )
+            }
+        }
+        "observe" => {
+            let fg = payload
+                .get("foreground_package")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let w = payload.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let h = payload.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let elems = payload
+                .get("elements")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| {
+                    payload
+                        .get("element_count")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(0);
+            let secure = payload
+                .get("flag_secure")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let img = payload
+                .get("image_path")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            if ko {
+                format!(
+                    "{tag} observe | 포그라운드: {fg} | 해상도: {w}x{h} | 요소: {elems} | 보안화면: {secure} | 이미지: {img}"
+                )
+            } else {
+                format!(
+                    "{tag} observe | Foreground: {fg} | Size: {w}x{h} | Elements: {elems} | FLAG_SECURE: {secure} | Image: {img}"
+                )
+            }
+        }
+        "doctor" => {
+            let checks = payload.get("checks").and_then(Value::as_object);
+            let (passed, total) = checks.map_or((0usize, 0usize), |m| {
+                let mut p = 0usize;
+                let mut t = 0usize;
+                for v in m.values() {
+                    if let Some(b) = v.as_bool() {
+                        t += 1;
+                        if b {
+                            p += 1;
+                        }
+                    }
+                }
+                (p, t)
+            });
+            let ser = checks
+                .and_then(|c| c.get("serial"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("serial").and_then(Value::as_str))
+                .unwrap_or("-");
+            let hints = payload
+                .get("hints")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if ko {
+                format!("{tag} doctor | 기기: {ser} | 점검: {passed}/{total} 통과 | 힌트: {hints}")
+            } else {
+                format!(
+                    "{tag} doctor | Device: {ser} | Checks: {passed}/{total} passed | Hints: {hints}"
+                )
+            }
+        }
+        "devices" => {
+            let devs = payload.get("devices").and_then(Value::as_array);
+            let count = devs.map_or(0, Vec::len);
+            let list = devs
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|d| {
+                            let s = d.get("serial").and_then(Value::as_str)?;
+                            let st = d.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                            Some(format!("{s}({st})"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            if ko {
+                format!("{tag} devices | {count}대: {list}")
+            } else {
+                format!("{tag} devices | {count}: {list}")
+            }
+        }
+        "act" => {
+            let act = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("act");
+            let outcome = payload
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("done");
+            let transport = payload
+                .get("transport")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("method").and_then(Value::as_str))
+                .unwrap_or("-");
+            if ko {
+                format!("{tag} act | 동작: {act} | 결과: {outcome} | 경로: {transport}")
+            } else {
+                format!("{tag} act | Action: {act} | Outcome: {outcome} | Transport: {transport}")
+            }
+        }
+        "wait" | "wait_ready" | "wait-ready" | "wait_auth" | "wait-auth" => {
+            let matched = payload
+                .get("matched")
+                .or_else(|| payload.get("ready"))
+                .or_else(|| payload.get("authenticated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let elapsed = payload
+                .get("elapsed_ms")
+                .and_then(Value::as_u64)
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "-".to_string());
+            if ko {
+                format!("{tag} {command} | 충족: {matched} | 소요: {elapsed}")
+            } else {
+                format!("{tag} {command} | Matched: {matched} | Elapsed: {elapsed}")
+            }
+        }
+        "flow" => {
+            let total = payload
+                .get("total_steps")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    payload
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
+                .unwrap_or(0);
+            let passed = payload
+                .get("passed_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(total);
+            let failed = payload
+                .get("failed_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if ko {
+                format!("{tag} flow | 단계: {passed}/{total} 성공, {failed} 실패")
+            } else {
+                format!("{tag} flow | Steps: {passed}/{total} passed, {failed} failed")
+            }
+        }
+        "diagnose" => {
+            let path = payload
+                .get("output_path")
+                .or_else(|| payload.get("bundle_path"))
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            if ko {
+                format!("{tag} diagnose | 번들: {path}")
+            } else {
+                format!("{tag} diagnose | Bundle: {path}")
+            }
+        }
+        _ => format!(
+            "{tag} {command}: {}",
+            serde_json::to_string(payload).unwrap_or_default()
+        ),
+    }
+}
+
+/// Strip any occurrence of the raw secret (or any >=4-char chunk thereof) from an error
+/// before it can reach logs or responses.
+pub(super) fn scrub_secret_from_error(err: CoreError, secret: &str) -> CoreError {
+    if secret.is_empty() {
+        return err;
+    }
+    let debug_str = format!("{err:?}");
+    let mut leaked = debug_str.contains(secret);
+    if !leaked {
+        let chars: Vec<char> = secret.chars().collect();
+        if chars.len() >= 4 {
+            leaked = chars.windows(4).any(|w| {
+                let chunk: String = w.iter().collect();
+                debug_str.contains(&chunk)
+            });
+        }
+    }
+    if !leaked {
+        return err;
+    }
+    let code = err.code().to_string();
+    let msg = "Secret injection failed (error details withheld to protect secret material).";
+    if err.outcome() == Outcome::Unknown {
+        CoreError::unknown(code, msg)
+    } else if err.exit_code() == crate::error::EXIT_POLICY {
+        CoreError::policy(code, msg)
+    } else {
+        CoreError::coded(code, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_action_name_aliases_force_stop() {
+        assert_eq!(normalize_action_name("force_stop"), "terminate_app");
+        assert_eq!(normalize_action_name("FORCE_STOP"), "terminate_app");
+    }
+
+    #[test]
+    fn format_human_formats_core_commands_and_error_hint() {
+        let err_payload = json!({
+            "ok": false,
+            "error": "CONTROL_DISABLED",
+            "message": "Read-only mode",
+            "hint": "Pass --allow-control"
+        });
+        assert!(format_human("act", &err_payload, "en").contains("(hint: Pass --allow-control)"));
+        assert!(format_human("act", &err_payload, "ko").contains("(힌트: Pass --allow-control)"));
+
+        let obs = json!({
+            "ok": true,
+            "foreground_package": "com.android.settings",
+            "width": 1080,
+            "height": 2400,
+            "elements": [{}, {}],
+            "flag_secure": false,
+            "image_path": "/tmp/screen.png"
+        });
+        let obs_en = format_human("observe", &obs, "en");
+        assert!(obs_en.contains("com.android.settings"));
+        assert!(obs_en.contains("1080x2400"));
+        assert!(obs_en.contains("Elements: 2"));
+        assert!(!obs_en.contains("{\""));
+
+        let doc = json!({
+            "ok": true,
+            "checks": { "serial": "DEV1", "adb_found": true, "binder_ready": false },
+            "hints": ["check adb"]
+        });
+        assert!(format_human("doctor", &doc, "en").contains("1/2 passed"));
+
+        let devs = json!({
+            "ok": true,
+            "devices": [{ "serial": "DEV1", "state": "device" }]
+        });
+        assert!(format_human("devices", &devs, "en").contains("DEV1(device)"));
+
+        let act = json!({
+            "ok": true,
+            "action": "tap",
+            "outcome": "done",
+            "transport": "helper_dex_input"
+        });
+        assert!(format_human("act", &act, "en").contains("helper_dex_input"));
+
+        let wait = json!({ "ok": true, "matched": true, "elapsed_ms": 250 });
+        assert!(format_human("wait", &wait, "en").contains("250ms"));
+
+        let flow = json!({ "ok": true, "total_steps": 5, "passed_steps": 4, "failed_steps": 1 });
+        assert!(format_human("flow", &flow, "en").contains("4/5 passed, 1 failed"));
+
+        let diag = json!({ "ok": true, "output_path": "/rt/diag.zip" });
+        assert!(format_human("diagnose", &diag, "en").contains("/rt/diag.zip"));
+    }
+
+    #[test]
+    fn redact_diagnose_text_redacts_pii_tokens_serial_and_ips() {
+        let raw = "device=ABC123456 ip=192.168.1.42 email=alice@example.com phone=010-1234-5678 auth=Bearer sk-secret-token-value-12345";
+        let out = redact_diagnose_text(raw, Some("ABC123456"));
+        assert!(!out.contains("ABC123456"));
+        assert!(!out.contains("192.168.1.42"));
+        assert!(!out.contains("alice@example.com"));
+        assert!(!out.contains("010-1234-5678"));
+    }
+
+    #[test]
+    fn redact_diagnose_value_preserves_luhn_timestamps_while_redacting_leaves() {
+        // 1765270800127 is a 13-digit epoch ms timestamp that passes Luhn;
+        // redacting raw JSON strings would corrupt it into invalid JSON `[REDACTED:CARD]`.
+        let mut val = json!([{
+            "seq": 1,
+            "timestamp_ms": 1765270800127u64,
+            "action": "act",
+            "args_summary": "email=alice@example.com phone=010-1234-5678 ip=192.168.1.42 ser=DEV998877"
+        }]);
+        redact_diagnose_value(&mut val, Some("DEV998877"));
+        assert_eq!(val[0]["timestamp_ms"], 1765270800127u64);
+        let summary = val[0]["args_summary"].as_str().unwrap();
+        assert!(!summary.contains("alice@example.com"));
+        assert!(!summary.contains("010-1234-5678"));
+        assert!(!summary.contains("192.168.1.42"));
+        assert!(!summary.contains("DEV998877"));
+    }
+}
