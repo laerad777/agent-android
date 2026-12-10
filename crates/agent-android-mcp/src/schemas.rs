@@ -1060,6 +1060,7 @@ impl TaskStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskError {
+    Poisoned,
     NotFound,
     LimitReached,
     AlreadyTerminal(TaskStatus),
@@ -1070,6 +1071,7 @@ pub enum TaskError {
 impl TaskError {
     pub fn message(&self) -> String {
         match self {
+            Self::Poisoned => "Task registry is unavailable".into(),
             Self::NotFound => {
                 "Task not found (unknown, expired, or owned by another session)".into()
             }
@@ -1215,7 +1217,7 @@ impl TaskRegistry {
         let expired: Vec<u64> = st
             .tasks
             .iter()
-            .filter(|(_, t)| now.duration_since(t.created) >= t.ttl)
+            .filter(|(_, t)| now.checked_duration_since(t.created).unwrap_or_default() >= t.ttl)
             .map(|(k, _)| *k)
             .collect();
         let mut aborts = Vec::new();
@@ -1232,7 +1234,10 @@ impl TaskRegistry {
     /// Evict tasks whose TTL (from creation) elapsed, aborting any still-running work.
     pub fn sweep_at(&self, now: Instant) -> usize {
         let (n, aborts) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             Self::sweep(&mut st, now)
         };
         for a in &aborts {
@@ -1247,7 +1252,10 @@ impl TaskRegistry {
     /// Drop every task of a closed session, aborting any still-running work.
     pub fn remove_owner(&self, owner: &str) -> usize {
         let aborts: Vec<Option<tokio::task::AbortHandle>> = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let keys: Vec<u64> = st
                 .tasks
                 .iter()
@@ -1267,7 +1275,11 @@ impl TaskRegistry {
     }
 
     pub fn len(&self) -> usize {
-        self.state.lock().unwrap().tasks.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tasks
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1284,7 +1296,10 @@ impl TaskRegistry {
     ) -> Result<TaskSnapshot, TaskError> {
         let mut aborts = Vec::new();
         let res = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return Err(TaskError::Poisoned),
+            };
             aborts.extend(Self::sweep(&mut st, Instant::now()).1);
             while st.tasks.len() >= self.max_tasks {
                 let oldest_terminal = st
@@ -1341,7 +1356,13 @@ impl TaskRegistry {
     }
 
     pub fn attach_abort(&self, id: &str, handle: tokio::task::AbortHandle) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                handle.abort();
+                return;
+            }
+        };
         match Self::find_mut(&mut st, None, id) {
             Some(t) if !t.status.is_terminal() => t.abort = Some(handle),
             _ => handle.abort(),
@@ -1349,7 +1370,7 @@ impl TaskRegistry {
     }
 
     pub fn get(&self, owner: &str, id: &str) -> Result<TaskSnapshot, TaskError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().map_err(|_| TaskError::Poisoned)?;
         let _ = Self::sweep(&mut st, Instant::now());
         Self::find_mut(&mut st, Some(owner), id)
             .map(|t| t.snapshot())
@@ -1371,7 +1392,7 @@ impl TaskRegistry {
                 .ok_or(TaskError::NotFound)?,
         };
         let page = page_size.clamp(1, TASK_LIST_PAGE_SIZE);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().map_err(|_| TaskError::Poisoned)?;
         let _ = Self::sweep(&mut st, Instant::now());
         let mut matching = st
             .tasks
@@ -1390,7 +1411,7 @@ impl TaskRegistry {
     /// Cancel a non-terminal task (aborting its work). Terminal tasks cannot be cancelled.
     pub fn cancel(&self, owner: &str, id: &str) -> Result<TaskSnapshot, TaskError> {
         let (snap, abort) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().map_err(|_| TaskError::Poisoned)?;
             let t = Self::find_mut(&mut st, Some(owner), id).ok_or(TaskError::NotFound)?;
             if t.status.is_terminal() {
                 return Err(TaskError::AlreadyTerminal(t.status));
@@ -1413,7 +1434,10 @@ impl TaskRegistry {
     pub fn complete(&self, id: &str, result: Value) -> Option<TaskSnapshot> {
         let is_err = result.get("isError").and_then(Value::as_bool) == Some(true);
         let snap = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
             let t = Self::find_mut(&mut st, None, id)?;
             if t.status.is_terminal() {
                 return None;
@@ -1444,7 +1468,10 @@ impl TaskRegistry {
 
     pub fn fail(&self, id: &str, error: Value) -> Option<TaskSnapshot> {
         let snap = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
             let t = Self::find_mut(&mut st, None, id)?;
             if t.status.is_terminal() {
                 return None;
@@ -1471,7 +1498,10 @@ impl TaskRegistry {
         total: Option<f64>,
         message: Option<String>,
     ) -> Option<TaskSnapshot> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
         let t = Self::find_mut(&mut st, None, id)?;
         if t.status.is_terminal() {
             return None;
@@ -1493,7 +1523,10 @@ impl TaskRegistry {
 
     fn transition_live(&self, id: &str, to: TaskStatus, message: &str) -> Option<TaskSnapshot> {
         let snap = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
             let t = Self::find_mut(&mut st, None, id)?;
             if t.status.is_terminal() {
                 return None;
@@ -1514,7 +1547,7 @@ impl TaskRegistry {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().map_err(|_| TaskError::Poisoned)?;
                 let _ = Self::sweep(&mut st, Instant::now());
                 let t = Self::find_mut(&mut st, Some(owner), id).ok_or(TaskError::NotFound)?;
                 match (t.status, t.outcome.clone()) {
@@ -1535,10 +1568,10 @@ impl TaskRegistry {
 
 /// RFC 3339 UTC timestamp (`2025-11-25T12:00:00Z`) without a date/time dependency.
 pub fn iso8601_utc(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let secs = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Howard Hinnant's civil-from-days algorithm.
@@ -1726,6 +1759,44 @@ impl ElicitationSchema {
                         f.name
                     )));
                 }
+            }
+            match &f.kind {
+                ElicitationFieldKind::String {
+                    min_length,
+                    max_length,
+                } => {
+                    if min_length.is_some_and(|min| max_length.is_some_and(|max| min > max)) {
+                        return Err(ElicitationError::InvalidSchema(format!(
+                            "field '{}' minLength exceeds maxLength",
+                            f.name
+                        )));
+                    }
+                }
+                ElicitationFieldKind::Number { minimum, maximum } => {
+                    if minimum.is_some_and(|v| !v.is_finite())
+                        || maximum.is_some_and(|v| !v.is_finite())
+                        || minimum
+                            .zip(*maximum)
+                            .is_some_and(|(min, max)| min > max)
+                    {
+                        return Err(ElicitationError::InvalidSchema(format!(
+                            "field '{}' has invalid numeric bounds",
+                            f.name
+                        )));
+                    }
+                }
+                ElicitationFieldKind::Integer { minimum, maximum } => {
+                    if minimum
+                        .zip(*maximum)
+                        .is_some_and(|(min, max)| min > max)
+                    {
+                        return Err(ElicitationError::InvalidSchema(format!(
+                            "field '{}' minimum exceeds maximum",
+                            f.name
+                        )));
+                    }
+                }
+                ElicitationFieldKind::Boolean { .. } | ElicitationFieldKind::Enum { .. } => {}
             }
         }
         Ok(())
@@ -2213,4 +2284,278 @@ mod task_elicitation_tests {
             Err(ElicitationError::Unsupported("url"))
         );
     }
+    // ----- hardening: edge / boundary / poison -----
+
+    fn poison_task_state(reg: &TaskRegistry) {
+        std::thread::scope(|scope| {
+            let state = &reg.state;
+            let h = scope.spawn(move || {
+                let _g = state.lock().unwrap();
+                panic!("intentional poison");
+            });
+            let _ = h.join();
+        });
+    }
+
+    #[test]
+    fn iso8601_pre_epoch_leap_and_far_future() {
+        assert_eq!(iso8601_utc(UNIX_EPOCH - Duration::from_secs(1)), "1969-12-31T23:59:59Z");
+        assert_eq!(iso8601_utc(UNIX_EPOCH - Duration::from_secs(86_400)), "1969-12-31T00:00:00Z");
+        // 2024-02-29T12:34:56Z = 1709210096
+        let leap = UNIX_EPOCH + Duration::from_secs(1_709_210_096);
+        assert_eq!(iso8601_utc(leap), "2024-02-29T12:34:56Z");
+        // 2100-01-01T00:00:00Z = 4102444800 (2100 is not a leap year)
+        assert_eq!(
+            iso8601_utc(UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
+            "2100-01-01T00:00:00Z"
+        );
+        // 2000-02-29 exists (divisible by 400): 951782400 = 2000-02-29T00:00:00Z
+        assert_eq!(
+            iso8601_utc(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "2000-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn task_list_cursor_and_page_size_edges() {
+        let reg = TaskRegistry::new(8);
+        let a = reg.create("s", "android_wait", None).unwrap();
+        let _b = reg.create("s", "android_flow", None).unwrap();
+        let _c = reg.create("s", "android_qa", None).unwrap();
+        // page_size 0 clamps to 1; huge clamps to TASK_LIST_PAGE_SIZE.
+        let (one, next) = reg.list("s", None, 0).unwrap();
+        assert_eq!(one.len(), 1);
+        assert!(next.is_some());
+        let (all, none) = reg.list("s", None, usize::MAX).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(none, None);
+        // Cursor at t:0 lists from the beginning; cursor beyond end is empty.
+        let (from_zero, _) = reg.list("s", Some("t:0"), 10).unwrap();
+        assert_eq!(from_zero.len(), 3);
+        assert_eq!(from_zero[0].task_id, a.task_id);
+        let (beyond, beyond_next) = reg.list("s", Some("t:999999"), 10).unwrap();
+        assert!(beyond.is_empty());
+        assert_eq!(beyond_next, None);
+        // Malformed cursors are NotFound, never panic.
+        for bad in ["", "x", "t:", "t:-1", "t:abc", "t:99999999999999999999999999", "T:1"] {
+            assert_eq!(
+                reg.list("s", Some(bad), 1),
+                Err(TaskError::NotFound),
+                "cursor {bad:?}"
+            );
+        }
+        // Owner isolation on list.
+        let (other, _) = reg.list("other", None, 10).unwrap();
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn task_registry_zero_capacity_and_terminal_guards() {
+        let reg = TaskRegistry::new(0); // clamps to 1
+        assert!(reg.is_empty());
+        let t = reg.create("s", "android_wait", Some(0)).unwrap();
+        assert_eq!(t.ttl_ms, TASK_MIN_TTL_MS);
+        assert_eq!(reg.create("s", "x", None), Err(TaskError::LimitReached));
+        // Unknown ids: get/cancel NotFound; complete/fail/set_progress None.
+        assert_eq!(reg.get("s", "nope"), Err(TaskError::NotFound));
+        assert_eq!(reg.cancel("s", "nope"), Err(TaskError::NotFound));
+        assert!(reg.complete("nope", json!({})).is_none());
+        assert!(reg.fail("nope", json!({"message": "m"})).is_none());
+        assert!(reg.set_progress("nope", 0.5, None, None).is_none());
+        assert!(reg.set_input_required("nope", "m").is_none());
+        // Wrong owner cannot complete transitions via scoped APIs.
+        assert_eq!(reg.get("other", &t.task_id), Err(TaskError::NotFound));
+        // Cancel then complete must not resurrect; fail must not overwrite.
+        let cancelled = reg.cancel("s", &t.task_id).unwrap();
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert!(reg.complete(&t.task_id, json!({})).is_none());
+        assert!(reg.fail(&t.task_id, json!({"message": "late"})).is_none());
+        assert_eq!(reg.get("s", &t.task_id).unwrap().status, TaskStatus::Cancelled);
+        assert_eq!(
+            reg.cancel("s", &t.task_id),
+            Err(TaskError::AlreadyTerminal(TaskStatus::Cancelled))
+        );
+    }
+
+    #[tokio::test]
+    async fn task_sweep_with_past_instant_does_not_panic_or_evict() {
+        let reg = TaskRegistry::new(4);
+        let t = reg.create("s", "android_wait", None).unwrap();
+        // Sweeping at an instant BEFORE creation must evict nothing (and not panic
+        // on duration_since(now < created)).
+        let before = Instant::now() - Duration::from_secs(3600);
+        assert_eq!(reg.sweep_at(before), 0);
+        assert_eq!(reg.get("s", &t.task_id).unwrap().status, TaskStatus::Working);
+    }
+
+    #[test]
+    fn poisoned_task_registry_fails_closed_and_cleanup_recovers() {
+        let reg = TaskRegistry::new(4);
+        let t = reg.create("s", "android_wait", None).unwrap();
+        poison_task_state(&reg);
+        assert_eq!(reg.create("s", "x", None), Err(TaskError::Poisoned));
+        assert_eq!(reg.get("s", &t.task_id), Err(TaskError::Poisoned));
+        assert_eq!(reg.list("s", None, 1), Err(TaskError::Poisoned));
+        assert_eq!(reg.cancel("s", &t.task_id), Err(TaskError::Poisoned));
+        assert!(reg.complete(&t.task_id, json!({})).is_none());
+        assert!(reg.fail(&t.task_id, json!({"message": "m"})).is_none());
+        assert!(reg.set_progress(&t.task_id, 1.0, None, None).is_none());
+        assert!(reg.set_input_required(&t.task_id, "m").is_none());
+        assert!(reg.resume_working(&t.task_id, "m").is_none());
+        // Cleanup helpers recover the (consistent) poisoned state.
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.sweep_at(Instant::now()), 0);
+        assert_eq!(reg.remove_owner("s"), 1);
+        assert_eq!(reg.len(), 0);
+        assert_eq!(TaskError::Poisoned.message(), "Task registry is unavailable");
+    }
+
+    #[tokio::test]
+    async fn poisoned_wait_result_errors_without_hanging() {
+        let reg = std::sync::Arc::new(TaskRegistry::new(2));
+        let t = reg.create("s", "android_wait", None).unwrap();
+        poison_task_state(&reg);
+        assert_eq!(reg.wait_result("s", &t.task_id).await, Err(TaskError::Poisoned));
+    }
+
+    #[test]
+    fn elicitation_validate_rejects_inverted_and_nonfinite_bounds() {
+        let mk = |kind: ElicitationFieldKind| ElicitationSchema {
+            fields: vec![ElicitationField {
+                name: "choice".into(),
+                title: None,
+                description: None,
+                required: true,
+                kind,
+            }],
+        };
+        // Inverted string bounds.
+        assert!(matches!(
+            mk(ElicitationFieldKind::String { min_length: Some(10), max_length: Some(5) }).validate(),
+            Err(ElicitationError::InvalidSchema(_))
+        ));
+        // Equal bounds are fine.
+        assert!(mk(ElicitationFieldKind::String { min_length: Some(5), max_length: Some(5) }).validate().is_ok());
+        // Inverted integer bounds.
+        assert!(matches!(
+            mk(ElicitationFieldKind::Integer { minimum: Some(10), maximum: Some(3) }).validate(),
+            Err(ElicitationError::InvalidSchema(_))
+        ));
+        // Non-finite / inverted number bounds (these serialize as JSON null otherwise).
+        for (min, max) in [
+            (Some(f64::NAN), None),
+            (None, Some(f64::INFINITY)),
+            (Some(5.0), Some(1.0)),
+        ] {
+            assert!(
+                matches!(mk(ElicitationFieldKind::Number { minimum: min, maximum: max }).validate(),
+                    Err(ElicitationError::InvalidSchema(_))),
+                "bounds {min:?}..{max:?}"
+            );
+        }
+        // Finite ordered bounds pass; i64 extremes pass.
+        assert!(mk(ElicitationFieldKind::Number { minimum: Some(-1.5), maximum: Some(1.5) }).validate().is_ok());
+        assert!(mk(ElicitationFieldKind::Integer { minimum: Some(i64::MIN), maximum: Some(i64::MAX) }).validate().is_ok());
+        // Empty schema and 17 fields rejected; 16 accepted.
+        assert!(matches!(
+            ElicitationSchema { fields: vec![] }.validate(),
+            Err(ElicitationError::InvalidSchema(_))
+        ));
+        let field = |n: String| ElicitationField {
+            name: n,
+            title: None,
+            description: None,
+            required: false,
+            kind: ElicitationFieldKind::Boolean { default: None },
+        };
+        let sixteen: Vec<_> = (0..16).map(|i| field(format!("f{i}"))).collect();
+        assert!(ElicitationSchema { fields: sixteen }.validate().is_ok());
+    }
+
+    #[test]
+    fn elicitation_parse_boundary_values_and_unicode_lengths() {
+        let schema = ElicitationSchema {
+            fields: vec![
+                ElicitationField {
+                    name: "note".into(),
+                    title: None,
+                    description: None,
+                    required: true,
+                    kind: ElicitationFieldKind::String { min_length: Some(2), max_length: Some(3) },
+                },
+                ElicitationField {
+                    name: "count".into(),
+                    title: None,
+                    description: None,
+                    required: true,
+                    kind: ElicitationFieldKind::Integer { minimum: Some(-5), maximum: Some(5) },
+                },
+                ElicitationField {
+                    name: "score".into(),
+                    title: None,
+                    description: None,
+                    required: false,
+                    kind: ElicitationFieldKind::Number { minimum: Some(0.5), maximum: Some(2.5) },
+                },
+            ],
+        };
+        let parse = |content: Value| {
+            parse_elicitation_result(
+                Some(&schema),
+                &json!({"action": "accept", "content": content}),
+            )
+        };
+        // Inclusive boundaries pass (emoji string: 2 chars, 8 UTF-8 bytes; also 3-char bound).
+        assert!(parse(json!({"note": "\u{1f600}\u{1f600}", "count": -5, "score": 0.5})).is_ok());
+        assert!(parse(json!({"note": "abc", "count": 5, "score": 2.5})).is_ok());
+        // Char-count (not byte) length: single emoji = 1 char < min 2 fails.
+        assert!(parse(json!({"note": "\u{1f600}", "count": 0})).is_err());
+        // Out-of-range / wrong types fail.
+        assert!(parse(json!({"note": "ab", "count": 6})).is_err());
+        assert!(parse(json!({"note": "ab", "count": 1.5})).is_err());
+        assert!(parse(json!({"note": "ab", "count": true})).is_err());
+        assert!(parse(json!({"note": "ab", "count": 0, "score": true})).is_err());
+        assert!(parse(json!({"note": 42, "count": 0})).is_err());
+        // NaN programmatic value serializes to null -> must error, never pass.
+        let nan_result = json!({"action": "accept", "content": {"note": "ab", "count": 0, "score": Value::from(f64::NAN)}});
+        assert!(parse_elicitation_result(Some(&schema), &nan_result).is_err());
+        // Missing required / unexpected field / unknown action / missing action.
+        assert!(parse(json!({"count": 0})).is_err());
+        assert!(parse(json!({"note": "ab", "count": 0, "extra": 1})).is_err());
+        assert!(parse_elicitation_result(Some(&schema), &json!({"action": "bogus"})).is_err());
+        assert!(parse_elicitation_result(Some(&schema), &json!({})).is_err());
+        assert!(parse_elicitation_result(Some(&schema), &json!({"action": "accept"})).is_err());
+        // Decline/cancel carry no content validation.
+        assert_eq!(
+            parse_elicitation_result(Some(&schema), &json!({"action": "decline"})),
+            Ok(ElicitationOutcome::Declined)
+        );
+        assert_eq!(
+            parse_elicitation_result(Some(&schema), &json!({"action": "cancel"})),
+            Ok(ElicitationOutcome::Cancelled)
+        );
+        // URL mode (None schema): accept yields empty content.
+        assert_eq!(
+            parse_elicitation_result(None, &json!({"action": "accept"})),
+            Ok(ElicitationOutcome::Accepted(serde_json::Map::new()))
+        );
+    }
+
+    #[test]
+    fn task_snapshot_json_roundtrip_preserves_terminal_fields() {
+        let reg = TaskRegistry::new(2);
+        let t = reg.create("s", "android_wait", None).unwrap();
+        reg.complete(&t.task_id, json!({"isError": false})).unwrap();
+        let snap = reg.get("s", &t.task_id).unwrap();
+        let v = snap.to_json();
+        assert_eq!(v["taskId"], snap.task_id);
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["ttl"], TASK_DEFAULT_TTL_MS);
+        assert!(v["createdAt"].as_str().unwrap().ends_with('Z'));
+        // Serialize -> parse roundtrip keeps the object intact.
+        let text = serde_json::to_string(&v).unwrap();
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, v);
+    }
+
 }

@@ -134,6 +134,26 @@ impl WorkflowGroup {
     }
 }
 
+/// Error returned by [`WorkflowRegistry`] when its internal lock is poisoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowError {
+    Poisoned,
+}
+
+impl WorkflowError {
+    pub fn message(self) -> &'static str {
+        "Workflow registry is unavailable"
+    }
+}
+
+impl std::fmt::Display for WorkflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for WorkflowError {}
+
 /// Thread-safe registry controlling which [`WorkflowGroup`]s are currently exposed
 /// in `tools/list` and callable via `tools/call`.
 #[derive(Debug)]
@@ -172,7 +192,10 @@ impl WorkflowRegistry {
     }
 
     pub fn is_enabled(&self, group: WorkflowGroup) -> bool {
-        self.enabled.lock().unwrap().contains(&group)
+        match self.enabled.lock() {
+            Ok(g) => g.contains(&group),
+            Err(_) => false,
+        }
     }
 
     /// `true` when the tool `suffix` is currently active.
@@ -188,11 +211,17 @@ impl WorkflowRegistry {
     }
 
     pub fn enabled_groups(&self) -> Vec<WorkflowGroup> {
-        self.enabled.lock().unwrap().iter().copied().collect()
+        match self.enabled.lock() {
+            Ok(g) => g.iter().copied().collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub fn disabled_groups(&self) -> Vec<WorkflowGroup> {
-        let guard = self.enabled.lock().unwrap();
+        let guard = match self.enabled.lock() {
+            Ok(g) => g,
+            Err(_) => return WorkflowGroup::ALL.to_vec(),
+        };
         WorkflowGroup::ALL
             .into_iter()
             .filter(|g| !guard.contains(g))
@@ -200,30 +229,30 @@ impl WorkflowRegistry {
     }
 
     /// Enable `group`. Returns `true` if the enabled set changed.
-    pub fn enable(&self, group: WorkflowGroup) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+    pub fn enable(&self, group: WorkflowGroup) -> Result<bool, WorkflowError> {
+        let mut guard = self.enabled.lock().map_err(|_| WorkflowError::Poisoned)?;
         if guard.insert(group) {
             self.revision.fetch_add(1, Ordering::AcqRel);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
     /// Disable `group`. Returns `true` if the enabled set changed.
-    pub fn disable(&self, group: WorkflowGroup) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+    pub fn disable(&self, group: WorkflowGroup) -> Result<bool, WorkflowError> {
+        let mut guard = self.enabled.lock().map_err(|_| WorkflowError::Poisoned)?;
         if guard.remove(&group) {
             self.revision.fetch_add(1, Ordering::AcqRel);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
     /// Enable multiple groups. Returns `true` if any change occurred.
-    pub fn enable_many(&self, groups: &[WorkflowGroup]) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+    pub fn enable_many(&self, groups: &[WorkflowGroup]) -> Result<bool, WorkflowError> {
+        let mut guard = self.enabled.lock().map_err(|_| WorkflowError::Poisoned)?;
         let mut changed = false;
         for &g in groups {
             if guard.insert(g) {
@@ -233,12 +262,12 @@ impl WorkflowRegistry {
         if changed {
             self.revision.fetch_add(1, Ordering::AcqRel);
         }
-        changed
+        Ok(changed)
     }
 
     /// Disable multiple groups. Returns `true` if any change occurred.
-    pub fn disable_many(&self, groups: &[WorkflowGroup]) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+    pub fn disable_many(&self, groups: &[WorkflowGroup]) -> Result<bool, WorkflowError> {
+        let mut guard = self.enabled.lock().map_err(|_| WorkflowError::Poisoned)?;
         let mut changed = false;
         for &g in groups {
             if guard.remove(&g) {
@@ -248,25 +277,25 @@ impl WorkflowRegistry {
         if changed {
             self.revision.fetch_add(1, Ordering::AcqRel);
         }
-        changed
+        Ok(changed)
     }
 
     /// Reset to all 6 workflow groups enabled. Returns `true` if the enabled set changed.
-    pub fn reset(&self) -> bool {
-        let mut guard = self.enabled.lock().unwrap();
+    pub fn reset(&self) -> Result<bool, WorkflowError> {
+        let mut guard = self.enabled.lock().map_err(|_| WorkflowError::Poisoned)?;
         let full: BTreeSet<WorkflowGroup> = WorkflowGroup::ALL.into_iter().collect();
         if *guard != full {
             *guard = full;
             self.revision.fetch_add(1, Ordering::AcqRel);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
     /// Snapshot current workflow group state as a structured JSON payload.
-    pub fn status_json(&self, prefix: &str, changed: bool) -> Value {
-        let guard = self.enabled.lock().unwrap();
+    pub fn status_json(&self, prefix: &str, changed: bool) -> Result<Value, WorkflowError> {
+        let guard = self.enabled.lock().map_err(|_| WorkflowError::Poisoned)?;
         let groups: Vec<Value> = WorkflowGroup::ALL
             .into_iter()
             .map(|g| {
@@ -283,7 +312,7 @@ impl WorkflowRegistry {
                 })
             })
             .collect();
-        json!({
+        Ok(json!({
             "ok": true,
             "outcome": "done",
             "changed": changed,
@@ -291,7 +320,7 @@ impl WorkflowRegistry {
             "revision": self.revision(),
             "enabled_groups": guard.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
             "groups": groups,
-        })
+        }))
     }
 }
 
@@ -325,23 +354,23 @@ mod tests {
         assert_eq!(reg.enabled_groups().len(), 6);
         assert!(reg.disabled_groups().is_empty());
 
-        assert!(reg.disable(WorkflowGroup::Vision));
-        assert!(!reg.disable(WorkflowGroup::Vision));
+        assert!(reg.disable(WorkflowGroup::Vision).unwrap());
+        assert!(!reg.disable(WorkflowGroup::Vision).unwrap());
         assert_eq!(reg.revision(), 2);
         assert!(!reg.is_tool_enabled("visual_assert"));
         assert!(!reg.is_tool_enabled("find"));
         assert!(reg.is_tool_enabled("manage_workflows"));
 
-        assert!(reg.disable(WorkflowGroup::Core));
+        assert!(reg.disable(WorkflowGroup::Core).unwrap());
         // Even with Core disabled, manage_workflows remains callable.
         assert!(reg.is_tool_enabled("manage_workflows"));
         assert!(!reg.is_tool_enabled("status"));
 
-        assert!(reg.enable(WorkflowGroup::Vision));
+        assert!(reg.enable(WorkflowGroup::Vision).unwrap());
         assert!(reg.is_tool_enabled("visual_assert"));
 
-        assert!(reg.reset());
-        assert!(!reg.reset());
+        assert!(reg.reset().unwrap());
+        assert!(!reg.reset().unwrap());
         assert_eq!(reg.enabled_groups().len(), 6);
         assert!(reg.is_tool_enabled("status"));
     }
@@ -366,4 +395,100 @@ mod tests {
         );
         assert_eq!(WorkflowGroup::parse("unknown"), None);
     }
+    // ----- hardening: edge / boundary / poison -----
+
+    fn poison_workflows(reg: &WorkflowRegistry) {
+        std::thread::scope(|scope| {
+            let enabled = &reg.enabled;
+            let h = scope.spawn(move || {
+                let _g = enabled.lock().unwrap();
+                panic!("intentional poison");
+            });
+            let _ = h.join();
+        });
+    }
+
+    #[test]
+    fn workflow_group_parse_edge_table() {
+        assert_eq!(WorkflowGroup::parse(""), None);
+        assert_eq!(WorkflowGroup::parse("   "), None);
+        assert_eq!(WorkflowGroup::parse(" flow_eval "), Some(WorkflowGroup::FlowEval));
+        assert_eq!(WorkflowGroup::parse("FLOW-EVAL"), Some(WorkflowGroup::FlowEval));
+        assert_eq!(WorkflowGroup::parse("floweval"), Some(WorkflowGroup::FlowEval));
+        assert_eq!(WorkflowGroup::parse("flow"), Some(WorkflowGroup::FlowEval));
+        assert_eq!(WorkflowGroup::parse("eval"), Some(WorkflowGroup::FlowEval));
+        assert_eq!(WorkflowGroup::parse("diag"), Some(WorkflowGroup::Diagnostics));
+        assert_eq!(WorkflowGroup::parse("--core--"), None);
+        assert_eq!(WorkflowGroup::parse("core_"), None);
+        assert_eq!(WorkflowGroup::parse("\u{1f600}"), None);
+        assert_eq!(WorkflowGroup::parse("cor\u{00e9}"), None);
+        // Unknown suffix defaults to Core (documented).
+        assert_eq!(WorkflowGroup::for_tool_suffix(""), WorkflowGroup::Core);
+        assert_eq!(WorkflowGroup::for_tool_suffix("no_such_tool"), WorkflowGroup::Core);
+        assert_eq!(WorkflowGroup::for_tool_suffix("manage_workflows"), WorkflowGroup::Core);
+        assert_eq!(WorkflowGroup::for_tool_suffix("visual_assert"), WorkflowGroup::Vision);
+    }
+
+    #[test]
+    fn workflow_registry_empty_and_duplicate_mutations_do_not_bump_revision() {
+        let reg = WorkflowRegistry::new();
+        let rev = reg.revision();
+        assert!(!reg.enable_many(&[]).unwrap());
+        assert!(!reg.disable_many(&[]).unwrap());
+        assert!(!reg.enable(WorkflowGroup::Core).unwrap()); // already enabled
+        assert_eq!(reg.revision(), rev);
+        // Duplicates in one call count once.
+        assert!(reg.disable(WorkflowGroup::Vision).unwrap());
+        let rev2 = reg.revision();
+        assert!(reg.enable_many(&[WorkflowGroup::Vision, WorkflowGroup::Vision]).unwrap());
+        assert_eq!(reg.revision(), rev2 + 1);
+        // with_enabled dedups and starts at revision 1.
+        let reg2 = WorkflowRegistry::with_enabled([
+            WorkflowGroup::Core,
+            WorkflowGroup::Core,
+            WorkflowGroup::Vision,
+        ]);
+        assert_eq!(reg2.revision(), 1);
+        assert_eq!(reg2.enabled_groups().len(), 2);
+        assert_eq!(reg2.disabled_groups().len(), 4);
+        assert!(reg2.is_tool_enabled("manage_workflows"));
+        assert!(!reg2.is_tool_enabled("doctor"));
+        assert!(reg2.is_tool_enabled("status"));
+    }
+
+    #[test]
+    fn poisoned_workflows_fail_closed_without_panicking() {
+        let reg = WorkflowRegistry::new();
+        poison_workflows(&reg);
+        assert_eq!(reg.enable(WorkflowGroup::Vision), Err(WorkflowError::Poisoned));
+        assert_eq!(reg.disable(WorkflowGroup::Vision), Err(WorkflowError::Poisoned));
+        assert_eq!(reg.enable_many(&[WorkflowGroup::Vision]), Err(WorkflowError::Poisoned));
+        assert_eq!(reg.disable_many(&[WorkflowGroup::Vision]), Err(WorkflowError::Poisoned));
+        assert_eq!(reg.reset(), Err(WorkflowError::Poisoned));
+        assert_eq!(reg.status_json("android_", false), Err(WorkflowError::Poisoned));
+        // Read paths fail closed: nothing enabled except the always-on tool.
+        assert!(!reg.is_enabled(WorkflowGroup::Core));
+        assert!(reg.enabled_groups().is_empty());
+        assert_eq!(reg.disabled_groups().len(), 6);
+        assert!(reg.is_tool_enabled("manage_workflows"));
+        assert!(!reg.is_tool_enabled("status"));
+        assert_eq!(WorkflowError::Poisoned.message(), "Workflow registry is unavailable");
+        assert_eq!(WorkflowError::Poisoned.to_string(), "Workflow registry is unavailable");
+    }
+
+    #[test]
+    fn workflow_status_json_shape_and_prefix_edges() {
+        let reg = WorkflowRegistry::new();
+        let v = reg.status_json("android_", true).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["changed"], true);
+        assert_eq!(v["groups"].as_array().unwrap().len(), 6);
+        assert_eq!(v["enabled_groups"].as_array().unwrap().len(), 6);
+        // Empty / unicode prefixes are echoed verbatim into tool names, never panic.
+        let empty = reg.status_json("", false).unwrap();
+        assert_eq!(empty["groups"][0]["tools"][0], reg.status_json("", false).unwrap()["groups"][0]["tools"][0]);
+        let uni = reg.status_json("\u{1f600}_", false).unwrap();
+        assert!(uni["groups"][0]["tools"][0].as_str().unwrap().starts_with('\u{1f600}'));
+    }
+
 }

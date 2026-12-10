@@ -240,7 +240,7 @@ pub fn validate_schema_for_profile(
     profile: SchemaProfile,
 ) -> Vec<SchemaViolation> {
     let mut violations = Vec::new();
-    validate_node(tool_name, "$", schema, profile, &mut violations);
+    validate_node(tool_name, "$", schema, profile, 0, &mut violations);
     violations
 }
 
@@ -249,8 +249,18 @@ fn validate_node(
     path: &str,
     node: &Value,
     profile: SchemaProfile,
+    depth: usize,
     out: &mut Vec<SchemaViolation>,
 ) {
+    if depth > 32 {
+        out.push(SchemaViolation {
+            tool_name: tool_name.to_owned(),
+            json_path: path.to_owned(),
+            code: "max_depth_exceeded".to_owned(),
+            detail: "schema nesting exceeds the maximum supported depth of 32".to_owned(),
+        });
+        return;
+    }
     match node {
         Value::Bool(b) => {
             out.push(SchemaViolation {
@@ -333,6 +343,7 @@ fn validate_node(
                             &format!("{path}.items"),
                             &Value::Object(item_obj.clone()),
                             profile,
+                            depth + 1,
                             out,
                         );
                     }
@@ -362,6 +373,7 @@ fn validate_node(
                         &format!("{path}.properties.{prop_name}"),
                         prop_val,
                         profile,
+                        depth + 1,
                         out,
                     );
                 }
@@ -420,4 +432,113 @@ mod tests {
             );
         }
     }
+    // ----- hardening: edge / boundary -----
+
+    fn deeply_nested_schema(depth: usize) -> Value {
+        let mut v = json!({"type": "string"});
+        for _ in 0..depth {
+            v = json!({"type": "object", "properties": {"a": v}});
+        }
+        v
+    }
+
+    #[test]
+    fn validate_deeply_nested_schema_reports_depth_instead_of_overflowing() {
+        for profile in [SchemaProfile::Gemini, SchemaProfile::StrictMcp] {
+            let violations = validate_schema_for_profile("t", &deeply_nested_schema(100), profile);
+            assert!(
+                violations.iter().any(|v| v.code == "max_depth_exceeded"),
+                "profile {profile:?} must cap depth, got {violations:?}"
+            );
+        }
+        // Shallow nesting still validates cleanly.
+        assert!(validate_schema_for_profile("t", &deeply_nested_schema(5), SchemaProfile::Gemini).is_empty());
+    }
+
+    #[test]
+    fn normalize_deeply_nested_schema_terminates() {
+        let normalized = normalize_schema_for_profile(&deeply_nested_schema(100), SchemaProfile::Gemini);
+        assert!(normalized.is_object());
+        let strict = normalize_schema_for_profile(&deeply_nested_schema(100), SchemaProfile::StrictMcp);
+        assert!(strict.is_object());
+    }
+
+    #[test]
+    fn validate_rejects_boolean_type_arrays_and_bad_combiners() {
+        assert_eq!(
+            validate_schema_for_profile("t", &json!(true), SchemaProfile::Gemini)[0].code,
+            "boolean_schema"
+        );
+        let types = validate_schema_for_profile("t", &json!({"type": ["string", "null"]}), SchemaProfile::Gemini);
+        assert!(types.iter().any(|v| v.code == "type_array"));
+        // StrictMcp tolerates $ref/combiners (only provider profiles reject them).
+        assert!(validate_schema_for_profile(
+            "t",
+            &json!({"$ref": "#/$defs/X"}),
+            SchemaProfile::StrictMcp
+        )
+        .is_empty());
+        let refs = validate_schema_for_profile("t", &json!({"$ref": "#/$defs/X"}), SchemaProfile::OpenAi);
+        assert!(refs.iter().any(|v| v.code == "unresolved_ref"));
+        let combiner = validate_schema_for_profile(
+            "t",
+            &json!({"oneOf": [{"type": "string"}]}),
+            SchemaProfile::OpenApi,
+        );
+        assert!(combiner.iter().any(|v| v.code == "unsupported_combiner"));
+        let fmt = validate_schema_for_profile(
+            "t",
+            &json!({"type": "string", "format": "date-time"}),
+            SchemaProfile::Gemini,
+        );
+        assert!(fmt.iter().any(|v| v.code == "unsupported_format"));
+        // OpenAI (not Gemini) allows format.
+        assert!(!validate_schema_for_profile(
+            "t",
+            &json!({"type": "string", "format": "date-time"}),
+            SchemaProfile::OpenAi
+        )
+        .iter()
+        .any(|v| v.code == "unsupported_format"));
+        // Untyped / missing array items.
+        let missing = validate_schema_for_profile("t", &json!({"type": "array"}), SchemaProfile::Gemini);
+        assert!(missing.iter().any(|v| v.code == "missing_array_items"));
+        let bool_items = validate_schema_for_profile(
+            "t",
+            &json!({"type": "array", "items": true}),
+            SchemaProfile::Gemini,
+        );
+        assert!(bool_items.iter().any(|v| v.code == "boolean_array_items"));
+    }
+
+    #[test]
+    fn profile_parse_edge_table() {
+        assert_eq!(SchemaProfile::parse("gemini"), Ok(SchemaProfile::Gemini));
+        assert_eq!(SchemaProfile::parse(" GEMINI "), Ok(SchemaProfile::Gemini));
+        assert_eq!(SchemaProfile::parse("strict"), Ok(SchemaProfile::StrictMcp));
+        assert_eq!(SchemaProfile::parse("mcp"), Ok(SchemaProfile::StrictMcp));
+        assert_eq!(SchemaProfile::parse("openai"), Ok(SchemaProfile::OpenAi));
+        assert_eq!(SchemaProfile::parse("openapi"), Ok(SchemaProfile::OpenApi));
+        assert!(SchemaProfile::parse("").is_err());
+        assert!(SchemaProfile::parse("bogus").is_err());
+        assert!(SchemaProfile::parse("gemini\u{00e9}").is_err());
+    }
+
+    #[test]
+    fn normalize_strips_provider_forbidden_keys_only_for_non_strict() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "T",
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {"A": {"type": "string"}}
+        });
+        let gemini = normalize_schema_for_profile(&schema, SchemaProfile::Gemini);
+        assert!(gemini.get("$schema").is_none());
+        assert!(gemini.get("$defs").is_none());
+        assert_eq!(gemini["properties"]["a"]["type"], "string");
+        let strict = normalize_schema_for_profile(&schema, SchemaProfile::StrictMcp);
+        assert_eq!(strict["$schema"], "http://json-schema.org/draft-07/schema#");
+    }
+
 }
