@@ -559,6 +559,44 @@ impl McpServer {
         }
     }
 
+    /// Drain in-flight requests on stdin EOF: wait for already-read requests to
+    /// finish and flush their responses instead of aborting (which dropped e.g.
+    /// `echo '{...initialize...}' | agent-android-mcp` responses). Bounded so a
+    /// wedged ADB call cannot hang shutdown forever; stragglers are then aborted.
+    async fn drain_in_flight_on_eof(&self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let handles: Vec<_> = {
+                let map = self.in_flight.lock().unwrap();
+                map.values().map(|e| e.handle.abort_handle()).collect()
+            };
+            if handles.is_empty() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.abort_all_in_flight();
+                break;
+            }
+            // Poll handles: tasks remove themselves from in_flight when done.
+            let mut any_unfinished = false;
+            for h in &handles {
+                if !h.is_finished() {
+                    any_unfinished = true;
+                    break;
+                }
+            }
+            if !any_unfinished {
+                // Re-check the map; finished tasks may still need a tick to deregister.
+                tokio::task::yield_now().await;
+                if self.in_flight.lock().unwrap().is_empty() {
+                    break;
+                }
+                continue;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Run the concurrent JSON-RPC 2.0 MCP loop over stdin/stdout until EOF.
     ///
     /// Every request is dispatched in its own Tokio task so a slow ADB RPC or long-lived
@@ -679,9 +717,13 @@ impl McpServer {
             }
         }
 
-        self.abort_all_in_flight();
+        self.drain_in_flight_on_eof().await;
         tokio::task::yield_now().await;
         notif_task.abort();
+        {
+            let mut guard = writer.lock().await;
+            let _ = guard.flush().await;
+        }
         Ok(())
     }
 
@@ -5860,6 +5902,61 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         drop(client_in);
         run_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_immediate_eof_flushes_initialize_response() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = Arc::new(McpServer::new(
+            client,
+            "android_",
+            None,
+            SchemaProfile::Gemini,
+        ));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let run_handle = tokio::spawn(Arc::clone(&srv).run_io(server_in, server_out));
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "eof-test", "version": "0.1.0" }
+            }
+        });
+        client_in
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(client_in);
+        tokio::time::timeout(std::time::Duration::from_secs(5), run_handle)
+            .await
+            .expect("run_io must finish after EOF drain")
+            .unwrap()
+            .unwrap();
+        let mut reader = BufReader::new(client_out);
+        let mut line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("response must arrive before EOF timeout")
+        .unwrap();
+        assert!(n > 0, "initialize response must not be dropped on EOF");
+        let resp: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 1);
+        assert!(resp.get("result").is_some(), "expected result: {resp}");
     }
 
     #[cfg(unix)]

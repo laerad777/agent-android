@@ -4,11 +4,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use agent_android_core::fleet_config::{
+    FleetConfigFile, LiveTarget, load_fleet_config, resolve_fleet_targets,
+};
+use agent_android_core::health::live_targets;
 use agent_android_core::{
     AndroidClient, AndroidDriver, CoreError, CoreResult, DeviceDriver, DriverRegistry,
     FleetConfig, FlowParseOptions, FlowRunOptions, fleet_report_to_junit_xml, parse_flow_file,
     run_fleet_with_registry, write_private_bytes,
 };
+use agent_android_protocol::AdbClient;
 use serde_json::Value;
 
 #[allow(clippy::too_many_arguments)]
@@ -48,6 +53,20 @@ pub async fn run_fleet_command(
             "INVALID_PARAMS",
             "fleet requires --serials <s1,s2> or --all-devices with at least one connected device.",
         ));
+    }
+
+    // Resolve every --serials entry through fleet.toml + live ro.serialno,
+    // failing closed (never ok:true with null/missing data for a bad target).
+    // Mock/offline mode bypasses ADB enumeration: literal serials pass through,
+    // but a configured alias must still match a live ro.serialno target.
+    let fleet_cfg = load_fleet_config(None).unwrap_or_default();
+    let explicit_serials: Vec<String> = serials
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !explicit_serials.is_empty() {
+        targets = resolve_explicit_fleet_targets(client, &fleet_cfg, &explicit_serials).await?;
     }
 
     let act = action.trim().to_ascii_lowercase();
@@ -159,5 +178,58 @@ pub async fn run_fleet_command(
         }
     }
     Ok(val)
+}
+
+/// Resolve explicit `--serials` entries (aliases or literal serials) to live
+/// transport serials. Real ADB mode enumerates live targets via `ro.serialno`
+/// and fails closed on any miss. Mock mode keeps literal serials (existing
+/// offline tests use synthetic serials) but still resolves configured aliases
+/// against the mock device list and fails closed when an alias has no target.
+async fn resolve_explicit_fleet_targets(
+    client: &Arc<AndroidClient>,
+    config: &FleetConfigFile,
+    candidates: &[String],
+) -> CoreResult<Vec<String>> {
+    if client.is_mock() {
+        let devs = client.devices(false).await?;
+        let mut live: Vec<LiveTarget> = Vec::new();
+        if let Some(arr) = devs.get("devices").and_then(Value::as_array) {
+            for d in arr {
+                if let Some(s) = d.get("serial").and_then(Value::as_str) {
+                    live.push(LiveTarget {
+                        serial: s.trim().to_string(),
+                        transport: d
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mock")
+                            .to_string(),
+                        physical_serial: Some(s.trim().to_string()),
+                    });
+                }
+            }
+        }
+        // A known alias must resolve via ro.serialno; an unknown alias/serial
+        // in mock mode is a literal synthetic target (existing offline tests).
+        let mut out: Vec<String> = Vec::new();
+        for cand in candidates {
+            let c = cand.trim();
+            if c.is_empty() {
+                continue;
+            }
+            if config.is_alias(c) {
+                let resolved = resolve_fleet_targets(config, &[c.to_string()], &live)?;
+                out.extend(resolved);
+            } else if !out.iter().any(|s| s == c) {
+                out.push(c.to_string());
+            }
+        }
+        if out.is_empty() {
+            return Err(CoreError::coded("INVALID_PARAMS", "fleet requires at least one --serials target."));
+        }
+        return Ok(out);
+    }
+    let adb = AdbClient::default();
+    let live = live_targets(&adb).await?;
+    resolve_fleet_targets(config, candidates, &live)
 }
 

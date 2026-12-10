@@ -112,6 +112,43 @@ async fn wait_ready_zero_screenshots_and_sensitive_app_departure() {
 }
 
 #[tokio::test]
+async fn observe_delta_cache_hit_false_then_true_across_clients() {
+    // Two separate AndroidClient instances sharing one runtime_dir simulate
+    // separate CLI processes: first observe must miss, second (unchanged
+    // frame) must hit via the disk-backed ObservationDeltaCache.
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = ObserveOptions {
+        elements_mode: Some("vision".into()),
+        ..Default::default()
+    };
+    let c1 = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    let (obs1, _) = c1.observe(&opts).await.unwrap();
+    assert_eq!(obs1["ok"], true, "{obs1}");
+    assert!(obs1["element_count"].as_u64().unwrap_or(0) > 0, "{obs1}");
+    assert_eq!(obs1["cache_hit"], false, "first observe: {obs1}");
+
+    let c2 = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    let (obs2, _) = c2.observe(&opts).await.unwrap();
+    assert_eq!(obs2["ok"], true, "{obs2}");
+    assert_eq!(obs2["cache_hit"], true, "unchanged second observe must hit: {obs2}");
+    assert_eq!(obs2["element_count"], obs1["element_count"]);
+}
+
+#[tokio::test]
+async fn observe_delta_cache_same_client_second_call_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    let opts = ObserveOptions {
+        elements_mode: Some("vision".into()),
+        ..Default::default()
+    };
+    let (o1, _) = client.observe(&opts).await.unwrap();
+    assert_eq!(o1["cache_hit"], false, "{o1}");
+    let (o2, _) = client.observe(&opts).await.unwrap();
+    assert_eq!(o2["cache_hit"], true, "{o2}");
+}
+
+#[tokio::test]
 async fn mock_observe_read_find_batch_and_korean_typing() {
     let tmp = tempfile::tempdir().unwrap();
     let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));

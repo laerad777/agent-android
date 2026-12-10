@@ -351,6 +351,68 @@ pub fn resolve_alias_candidate(
     }
 }
 
+/// Reverse map one live target to its configured alias, when any profile's
+/// configured serial matches the target's `ro.serialno` (physical serial) or
+/// its live transport serial. Used by `health --all` so a live endpoint
+/// (USB or wireless/mDNS) is reported under its fleet alias, not a bare serial.
+pub fn reverse_alias_for_live(
+    config: &FleetConfigFile,
+    live: &LiveTarget,
+) -> Option<ResolvedAlias> {
+    // BTreeMap iteration is alias-sorted, so duplicate-serial profiles resolve
+    // deterministically to the first alias.
+    config
+        .devices
+        .values()
+        .find_map(|profile| resolve_alias_from_live(profile, std::slice::from_ref(live)))
+}
+
+/// Resolve a `fleet --serials` candidate list to live transport serials,
+/// failing closed: every entry must resolve through a configured alias
+/// (matched by `ro.serialno`) or as a literal live serial / physical serial.
+/// Returns deduplicated live serials in request order. Any unresolvable or
+/// missing target is an error — never a silent `null`/empty success.
+pub fn resolve_fleet_targets(
+    config: &FleetConfigFile,
+    candidates: &[String],
+    live: &[LiveTarget],
+) -> CoreResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in candidates {
+        let cand = raw.trim();
+        if cand.is_empty() {
+            continue;
+        }
+        let resolved = if config.profile(cand).is_some() {
+            resolve_alias_candidate(config, cand, live)?
+                .expect("configured alias resolved above or errored")
+                .live_serial
+        } else if let Some(t) = live
+            .iter()
+            .find(|t| t.serial.trim() == cand || t.physical_serial.as_deref().map(str::trim) == Some(cand))
+        {
+            t.serial.clone()
+        } else {
+            return Err(CoreError::coded(
+                "DEVICE_NOT_FOUND",
+                format!(
+                    "fleet target '{cand}' could not be resolved: not a configured alias and no live device matches that serial/ro.serialno."
+                ),
+            ));
+        };
+        if !out.iter().any(|s| s == &resolved) {
+            out.push(resolved);
+        }
+    }
+    if out.is_empty() {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            "fleet requires at least one --serials target.",
+        ));
+    }
+    Ok(out)
+}
+
 /// External lock path for a profile: explicit `lock_file` > `AGENT_ANDROID_EXTERNAL_LOCK_DIR` dir.
 pub fn external_lock_path_for(profile: &FleetDeviceProfile) -> Option<PathBuf> {
     if let Some(p) = &profile.lock_file {
@@ -473,6 +535,47 @@ preferred_transport = "wireless"
         assert!(resolve_alias_candidate(&cfg, "SYNTH_SERIAL_001", &[]).unwrap().is_none());
         let err = resolve_alias_candidate(&cfg, "work", &[]).unwrap_err();
         assert_eq!(err.code(), "DEVICE_NOT_FOUND");
+    }
+
+    #[test]
+    fn reverse_alias_maps_live_endpoint_to_profile() {
+        let cfg = parse_fleet_toml(SAMPLE).unwrap();
+        let mdns = live("adb-SYNTH_SERIAL_001._adb-tls-connect._tcp", "mdns_wifi", Some("SYNTH_SERIAL_001"));
+        let r = reverse_alias_for_live(&cfg, &mdns).unwrap();
+        assert_eq!(r.alias, "work");
+        assert_eq!(r.configured_serial, "SYNTH_SERIAL_001");
+        assert_eq!(r.live_serial, "adb-SYNTH_SERIAL_001._adb-tls-connect._tcp");
+        let emu = live("SYNTH_SERIAL_002", "usb", None);
+        assert_eq!(reverse_alias_for_live(&cfg, &emu).unwrap().alias, "lab");
+        let unknown = live("SYNTH_OTHER", "usb", Some("SYNTH_OTHER"));
+        assert!(reverse_alias_for_live(&cfg, &unknown).is_none());
+    }
+
+    #[test]
+    fn fleet_targets_resolve_alias_serial_and_physical() {
+        let cfg = parse_fleet_toml(SAMPLE).unwrap();
+        let targets = vec![
+            live("192.0.2.10:5555", "wireless", Some("SYNTH_SERIAL_001")),
+            live("SYNTH_SERIAL_002", "usb", Some("SYNTH_SERIAL_002")),
+        ];
+        let out = resolve_fleet_targets(&cfg, &["work".into(), "SYNTH_SERIAL_002".into()], &targets).unwrap();
+        assert_eq!(out, vec!["192.0.2.10:5555".to_string(), "SYNTH_SERIAL_002".to_string()]);
+        let by_phys = resolve_fleet_targets(&cfg, &["SYNTH_SERIAL_001".into()], &targets).unwrap();
+        assert_eq!(by_phys, vec!["192.0.2.10:5555".to_string()]);
+        let dedup = resolve_fleet_targets(&cfg, &["work".into(), "work".into(), "192.0.2.10:5555".into()], &targets).unwrap();
+        assert_eq!(dedup.len(), 1);
+    }
+
+    #[test]
+    fn fleet_targets_fail_closed_on_missing_target() {
+        let cfg = parse_fleet_toml(SAMPLE).unwrap();
+        let targets = vec![live("SYNTH_SERIAL_002", "usb", Some("SYNTH_SERIAL_002"))];
+        let err = resolve_fleet_targets(&cfg, &["work".into()], &targets).unwrap_err();
+        assert_eq!(err.code(), "DEVICE_NOT_FOUND");
+        let err = resolve_fleet_targets(&cfg, &["lab".into(), "SYNTH_MISSING".into()], &targets).unwrap_err();
+        assert_eq!(err.code(), "DEVICE_NOT_FOUND");
+        assert!(err.to_string().contains("SYNTH_MISSING"));
+        assert_eq!(resolve_fleet_targets(&cfg, &[], &targets).unwrap_err().code(), "INVALID_PARAMS");
     }
 
     #[test]

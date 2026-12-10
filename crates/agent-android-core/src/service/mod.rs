@@ -710,6 +710,10 @@ impl AndroidClient {
                 .with_disk_path(runtime_dir.join(APPROVALS_FILENAME)),
         );
         let taint = Arc::new(TaintTracker::with_path(runtime_dir.join("taint.json")));
+        // Disk-backed delta cache: separate CLI processes share the runtime-dir
+        // file so back-to-back unchanged `observe` calls report cache_hit.
+        let delta_cache = agent_android_vision::ObservationDeltaCache::with_defaults()
+            .with_disk_path(runtime_dir.join("observe-delta-cache.json"));
         Self {
             backend,
             policy,
@@ -727,7 +731,7 @@ impl AndroidClient {
             tree_busy_until: Mutex::new(None),
             pseudonyms: Mutex::new(PseudonymStore::default()),
             ocr_cache: Mutex::new(FrameOcrCache::default()),
-            delta_cache: agent_android_vision::ObservationDeltaCache::with_defaults(),
+            delta_cache,
             journal: Arc::new(ExecutionJournal::new()),
             taint,
             secret_provider: Arc::new(CompositeSecretProvider::standard()),

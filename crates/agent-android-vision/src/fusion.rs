@@ -1075,6 +1075,8 @@ pub struct ObservationDeltaCache {
     order: std::sync::Mutex<std::collections::VecDeque<CacheKey>>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
+    disk_path: Option<std::path::PathBuf>,
+    disk_lock: std::sync::Mutex<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1106,11 +1108,96 @@ impl ObservationDeltaCache {
             order: std::sync::Mutex::new(std::collections::VecDeque::new()),
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
+            disk_path: None,
+            disk_lock: std::sync::Mutex::new(()),
         }
     }
 
     pub fn with_defaults() -> Self {
         Self::new(std::time::Duration::from_secs(30), 128)
+    }
+
+    /// Attach a shared on-disk backing file (`<runtime_dir>/observe-delta-cache.json`).
+    /// CLI invocations are separate processes, so the in-memory cache alone can
+    /// never report `cache_hit` across two `observe` calls; the disk file (TTL'd)
+    /// is consulted on miss and written on `put`.
+    pub fn with_disk_path(mut self, path: std::path::PathBuf) -> Self {
+        self.disk_path = Some(path);
+        self
+    }
+
+    fn disk_load_entry(&self, key: &CacheKey) -> Option<Vec<UiElement>> {
+        let path = self.disk_path.as_ref()?;
+        let _guard = self.disk_lock.lock().ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let entries = v.get("entries")?.as_array()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for e in entries {
+            if e.get("serial").and_then(serde_json::Value::as_str) == Some(&key.serial)
+                && e.get("window_generation_hash").and_then(serde_json::Value::as_str) == Some(&key.window_generation_hash)
+                && e.get("frame_hash").and_then(serde_json::Value::as_str) == Some(&key.frame_hash)
+            {
+                let exp = e.get("expires_unix_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                if exp > now_ms {
+                    if let Some(elems) = e.get("elements") {
+                        return serde_json::from_value(elems.clone()).ok();
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn disk_store(&self, key: &CacheKey, elements: &[UiElement]) {
+        let path = match self.disk_path.as_ref() {
+            Some(p) => p.clone(),
+            None => return,
+        };
+        let _guard = match self.disk_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let expires_ms = std::time::SystemTime::now()
+            .checked_add(self.ttl)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = v.get("entries").and_then(serde_json::Value::as_array) {
+                    entries = arr.clone();
+                }
+            }
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        entries.retain(|e| e.get("expires_unix_ms").and_then(serde_json::Value::as_u64).unwrap_or(0) > now_ms);
+        entries.retain(|e| !(e.get("serial").and_then(serde_json::Value::as_str) == Some(&key.serial)
+            && e.get("frame_hash").and_then(serde_json::Value::as_str) == Some(&key.frame_hash)));
+        let elems = serde_json::to_value(elements).unwrap_or(serde_json::json!([]));
+        entries.push(serde_json::json!({
+            "serial": key.serial,
+            "window_generation_hash": key.window_generation_hash,
+            "frame_hash": key.frame_hash,
+            "expires_unix_ms": expires_ms,
+            "elements": elems,
+        }));
+        if entries.len() > self.cap {
+            entries.drain(0..entries.len() - self.cap);
+        }
+        let doc = serde_json::json!({ "entries": entries });
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = atomic_write_best_effort(&path, serde_json::to_string(&doc).unwrap_or_default().as_bytes());
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -1123,26 +1210,42 @@ impl ObservationDeltaCache {
 
     pub fn get(&self, key: &CacheKey) -> Option<Vec<UiElement>> {
         let now = std::time::Instant::now();
-        let mut map = self.inner.lock().ok()?;
-        match map.get(key) {
-            Some(e) if e.expires > now => {
-                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(e.elements.clone())
-            }
-            Some(_) => {
-                map.remove(key);
-                self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                None
-            }
-            None => {
-                self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                None
+        {
+            let mut map = self.inner.lock().ok()?;
+            match map.get(key) {
+                Some(e) if e.expires > now => {
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Some(e.elements.clone());
+                }
+                Some(_) => {
+                    map.remove(key);
+                }
+                None => {}
             }
         }
+        // Cross-process fallback: a previous CLI invocation may have stored
+        // this frame in the shared runtime-dir cache file.
+        if let Some(elems) = self.disk_load_entry(key) {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Promote to memory so subsequent in-process lookups stay fast.
+            if let Ok(mut map) = self.inner.lock() {
+                map.insert(
+                    key.clone(),
+                    CacheEntry {
+                        elements: elems.clone(),
+                        expires: std::time::Instant::now() + self.ttl,
+                    },
+                );
+            }
+            return Some(elems);
+        }
+        self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
     }
 
     pub fn put(&self, key: CacheKey, elements: Vec<UiElement>) {
         let expires = std::time::Instant::now() + self.ttl;
+        let disk_elems = elements.clone();
         let mut map = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -1150,10 +1253,7 @@ impl ObservationDeltaCache {
         let is_new = !map.contains_key(&key);
         map.insert(
             key.clone(),
-            CacheEntry {
-                elements,
-                expires,
-            },
+            CacheEntry { elements, expires },
         );
         drop(map);
         if is_new {
@@ -1168,6 +1268,7 @@ impl ObservationDeltaCache {
                 }
             }
         }
+        self.disk_store(&key, &disk_elems);
     }
 
     /// Fast path: return cached fused elements on hit; otherwise run `compute`, store, return.
@@ -1205,6 +1306,24 @@ impl Default for ObservationDeltaCache {
     fn default() -> Self {
         Self::with_defaults()
     }
+}
+
+fn atomic_write_best_effort(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
