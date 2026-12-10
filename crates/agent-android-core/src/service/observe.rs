@@ -1994,6 +1994,18 @@ impl AndroidClient {
             format!("{:x}", rh.finalize())
         };
 
+        let mut delta_cache_hit = false;
+        let delta_key_outer = agent_android_vision::CacheKey {
+            serial: target_serial.unwrap_or("default").to_string(),
+            window_generation_hash: format!(
+                "{}|{}|pv={:?}",
+                capture.foreground_package.clone().unwrap_or_default(),
+                mode,
+                opts.privacy_redact
+            ),
+            frame_hash: raw_cap_sha256.clone(),
+        };
+
         if !capture.capture_blocked && mode != "none" {
             let need_ax =
                 matches!(mode.as_str(), "ax" | "vision") || (mode == "auto" && !ax_cooling_down);
@@ -2149,7 +2161,22 @@ impl AndroidClient {
                 }
             };
 
-            match mode.as_str() {
+            // Delta observation cache: unchanged (serial, window gen, frame) skips
+            // redundant OCR/vision fusion. AX-only mode bypasses (AX is already cheap/live).
+            let delta_cached: Option<Vec<UiElement>> = if mode != "ax" && mode != "none" {
+                self.delta_cache.get(&delta_key_outer)
+            } else {
+                None
+            };
+            if let Some(cached) = delta_cached {
+                delta_cache_hit = true;
+                elements = cached;
+                elements_source = "cache".into();
+            }
+
+            if delta_cache_hit {
+                // skipped: cached fused elements reused
+            } else { match mode.as_str() {
                 "ax" => {
                     elements = ax_elems;
                     elements_source = if ax_src.is_empty() {
@@ -2320,6 +2347,12 @@ impl AndroidClient {
                 }
             }
         }
+
+            }
+        if mode != "ax" && mode != "none" && !delta_cache_hit && !elements.is_empty() {
+            self.delta_cache.put(delta_key_outer.clone(), elements.clone());
+        }
+        let _ = delta_cache_hit;
 
         // Prune empty structural containers and non-clickable SystemUI status/nav chrome
         // before ref stabilization & SoM rendering so observe payloads stay compact and SoM
@@ -2661,6 +2694,7 @@ impl AndroidClient {
             "point_coords": opts.point_coords,
             "privacy_redacted": privacy_active,
             "privacy_masked_regions": privacy_masked_regions,
+            "cache_hit": delta_cache_hit,
         });
         if let Some(ref thumb) = thumbnail_b64 {
             payload["thumbnail_b64"] = Value::String(thumb.clone());

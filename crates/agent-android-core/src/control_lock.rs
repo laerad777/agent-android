@@ -241,6 +241,8 @@ pub struct ControlLock {
     gate_path: PathBuf,
     epoch_path: PathBuf,
     session_epochs_path: PathBuf,
+    external_lock_path: Option<PathBuf>,
+    external_lock: Arc<std::sync::Mutex<Option<ExternalDeviceLock>>>,
 }
 
 impl ControlLock {
@@ -264,6 +266,43 @@ impl ControlLock {
             gate_path,
             epoch_path,
             session_epochs_path,
+            external_lock_path: None,
+            external_lock: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Configure an optional coexisting external `O_EXCL` lock file
+    /// (e.g. `/tmp/adb-<serial>.lock` shared with shell scripts/LaunchAgents).
+    #[must_use]
+    pub fn with_external_lock_path(mut self, path: Option<PathBuf>) -> Self {
+        self.external_lock_path = path;
+        self
+    }
+
+    pub fn external_lock_path(&self) -> Option<&Path> {
+        self.external_lock_path.as_deref()
+    }
+
+    fn acquire_external(&self) -> CoreResult<()> {
+        let Some(path) = self.external_lock_path.clone() else {
+            return Ok(());
+        };
+        if let Ok(guard) = self.external_lock.lock() {
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let (lock, reclaimed) = ExternalDeviceLock::acquire(&path)?;
+        let _ = reclaimed;
+        if let Ok(mut guard) = self.external_lock.lock() {
+            *guard = Some(lock);
+        }
+        Ok(())
+    }
+
+    fn release_external(&self) {
+        if let Ok(mut guard) = self.external_lock.lock() {
+            let _ = guard.take();
         }
     }
 
@@ -566,6 +605,11 @@ impl ControlLock {
                 });
             }
             let (owner_str, reason_str, ttl_val) = acquire_meta.unwrap();
+            if op == "acquire" {
+                // Coexist with external consumers: fail closed if a live external
+                // holder owns the per-device lock file. Orphan cleanup is atomic.
+                self.acquire_external()?;
+            }
             let epoch = match lease {
                 Some(ref existing) if existing.owner_key == caller_hash && existing.epoch >= 1 => {
                     existing.epoch
@@ -592,6 +636,9 @@ impl ControlLock {
         let _ = FileExt::unlock(&gate);
         if released && op == "release" && result.is_ok() {
             LockCoordinator::global().notify_next(&self.directory);
+        }
+        if op == "release" && result.is_ok() {
+            self.release_external();
         }
         result
     }
@@ -1035,6 +1082,9 @@ impl ControlLock {
         if result.is_ok() {
             LockCoordinator::global().notify_next(&self.directory);
         }
+        if result.is_ok() {
+            self.release_external();
+        }
         result
     }
 
@@ -1127,6 +1177,240 @@ impl KeepAwakeManager {
         let mut map = self.snapshots.lock().unwrap();
         map.drain().map(|(s, (a, b))| (s, a, b)).collect()
     }
+}
+
+/// PID liveness without `unsafe` (crates forbid it): `kill(pid, 0)` via the
+/// `kill` utility on Unix, `/proc/<pid>` on Linux. `Err` = provably dead/not permitted
+/// must be distinguished: ESRCH => dead; EPERM/other => ambiguous (treat as alive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidLiveness {
+    Alive,
+    Dead,
+    Ambiguous,
+}
+
+pub fn pid_liveness(pid: u32) -> PidLiveness {
+    if pid == 0 {
+        return PidLiveness::Ambiguous;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return PidLiveness::Alive;
+        }
+        return PidLiveness::Dead;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(s) if s.success() => PidLiveness::Alive,
+            Ok(_) => {
+                // kill -0 failed: ESRCH (dead) vs EPERM (alive, other uid) are
+                // indistinguishable via exit code alone -> ambiguous, never steal.
+                PidLiveness::Ambiguous
+            }
+            Err(_) => PidLiveness::Ambiguous,
+        }
+    }
+}
+
+/// Ownership/status snapshot of an external lock file (read-only; never mutates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalLockStatus {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub holder_pid: Option<u32>,
+    pub liveness: Option<PidLiveness>,
+    pub mine: bool,
+    pub mode: Option<u32>,
+}
+
+pub fn read_lock_pid(path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for tok in text.split_whitespace() {
+        if let Ok(pid) = tok.parse::<u32>() {
+            if pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+pub fn external_lock_status(path: &Path) -> ExternalLockStatus {
+    let mypid = std::process::id();
+    let holder = read_lock_pid(path);
+    #[cfg(unix)]
+    let mode = std::fs::metadata(path)
+        .ok()
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o777
+        });
+    #[cfg(not(unix))]
+    let mode: Option<u32> = None;
+    ExternalLockStatus {
+        path: path.to_path_buf(),
+        exists: path.exists(),
+        liveness: holder.map(pid_liveness),
+        mine: holder == Some(mypid),
+        holder_pid: holder,
+        mode,
+    }
+}
+
+/// External POSIX `O_EXCL` per-device lock coexisting with shell/LaunchAgent consumers.
+/// Claims atomically with `create_new` (0600), writes `"{pid}\n"`, fsyncs.
+/// Refuses live/ambiguous holders; reclaims only provably-dead orphans atomically.
+/// Releases only its own PID match on `Drop`.
+#[derive(Debug)]
+pub struct ExternalDeviceLock {
+    path: PathBuf,
+    pid: u32,
+    released: bool,
+}
+
+impl ExternalDeviceLock {
+    /// Returns `(guard, reclaimed_orphan)`.
+    pub fn acquire(path: &Path) -> CoreResult<(Self, bool)> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match Self::try_create_new(path) {
+            Ok(g) => return Ok((g, false)),
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(_) => {}
+        }
+        // Exists: inspect holder. Never steal alive/ambiguous.
+        let pid = read_lock_pid(path);
+        let Some(holder) = pid else {
+            return Err(CoreError::coded(
+                "EXTERNAL_LOCK_HELD",
+                format!(
+                    "External lock {} exists with unreadable ownership; refusing to steal an ambiguous lock.",
+                    path.display()
+                ),
+            ));
+        };
+        if holder == std::process::id() {
+            return Err(CoreError::coded(
+                "EXTERNAL_LOCK_HELD",
+                format!("External lock {} is already held by this process.", path.display()),
+            ));
+        }
+        match pid_liveness(holder) {
+            PidLiveness::Alive | PidLiveness::Ambiguous => Err(CoreError::coded(
+                "EXTERNAL_LOCK_HELD",
+                format!(
+                    "External lock {} is held by live/ambiguous pid {holder}; refusing to steal.",
+                    path.display()
+                ),
+            )),
+            PidLiveness::Dead => {
+                // Atomic reclaim: rename orphan aside, verify unchanged, then O_EXCL retry.
+                let aside = unique_aside_path(path);
+                match std::fs::rename(path, &aside) {
+                    Ok(()) => {
+                        if read_lock_pid(&aside) != Some(holder) {
+                            let _ = std::fs::rename(&aside, path);
+                            return Err(CoreError::coded(
+                                "EXTERNAL_LOCK_HELD",
+                                format!("External lock {} changed during reclaim; refusing.", path.display()),
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        return Err(CoreError::coded(
+                            "EXTERNAL_LOCK_HELD",
+                            format!("Could not atomically reclaim dead external lock {}.", path.display()),
+                        ));
+                    }
+                }
+                match Self::try_create_new(path) {
+                    Ok(g) => {
+                        let _ = std::fs::remove_file(&aside);
+                        Ok((g, true))
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&aside, path);
+                        Err(e.into())
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_create_new(path: &Path) -> std::io::Result<Self> {
+        use std::io::Write;
+        let pid = std::process::id();
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path)?;
+        writeln!(f, "{pid}")?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            pid,
+            released: false,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn holder_pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn release(mut self) {
+        self.released = true;
+        if read_lock_pid(&self.path) == Some(self.pid) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Drop for ExternalDeviceLock {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if read_lock_pid(&self.path) == Some(self.pid) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unique_aside_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".{}.reclaim.{}.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("lock"),
+        std::process::id(),
+        n
+    ))
 }
 
 #[cfg(test)]
@@ -1301,5 +1585,108 @@ mod tests {
         assert_eq!(bumped, 3);
         assert!(!lock.has_active_lease().unwrap());
         assert_eq!(lock.current_epoch_if_active_or_bumped().unwrap(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_lock_live_holder_refused_and_ambiguous_never_stolen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("adb-SYNTH.lock");
+        let (g, reclaimed) = ExternalDeviceLock::acquire(&p).unwrap();
+        assert!(!reclaimed);
+        assert_eq!(read_lock_pid(&p), Some(std::process::id()));
+        // Second acquire by same process: refused (already held by this pid).
+        let err = ExternalDeviceLock::acquire(&p).unwrap_err();
+        assert_eq!(err.code(), "EXTERNAL_LOCK_HELD");
+        // Live other pid (parent = this test process's parent is alive): use pid 1.
+        let p2 = tmp.path().join("adb-live.lock");
+        std::fs::write(&p2, "1\n").unwrap();
+        let err2 = ExternalDeviceLock::acquire(&p2).unwrap_err();
+        assert_eq!(err2.code(), "EXTERNAL_LOCK_HELD");
+        assert_eq!(read_lock_pid(&p2), Some(1));
+        // Ambiguous (unreadable): refused.
+        let p3 = tmp.path().join("adb-amb.lock");
+        std::fs::write(&p3, "not-a-pid\n").unwrap();
+        assert_eq!(
+            ExternalDeviceLock::acquire(&p3).unwrap_err().code(),
+            "EXTERNAL_LOCK_HELD"
+        );
+        drop(g);
+        assert!(!p.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_lock_dead_orphan_reclaimed_atomically_and_mode_0600() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("adb-dead.lock");
+        // Spawn a child that exits immediately, reuse its (now dead) pid.
+        let dead_pid = {
+            let mut c = std::process::Command::new("true")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|_| std::process::Command::new("/bin/true").spawn().unwrap());
+            let pid = c.id();
+            let _ = c.wait();
+            // On Linux /proc may lag briefly; settle.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            pid
+        };
+        std::fs::write(&p, format!("{dead_pid}\n")).unwrap();
+        // If the pid got reused/alive, skip reclaim assertion (environment dependent).
+        if pid_liveness(dead_pid) == PidLiveness::Dead {
+            let (g, reclaimed) = ExternalDeviceLock::acquire(&p).unwrap();
+            assert!(reclaimed);
+            assert_eq!(g.holder_pid(), std::process::id());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            let st = external_lock_status(&p);
+            assert!(st.mine);
+            g.release();
+            assert!(!p.exists());
+        }
+    }
+
+    #[test]
+    fn external_lock_concurrent_contention_single_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("adb-race.lock");
+        let wins = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let pp = p.clone();
+            let w = wins.clone();
+            handles.push(std::thread::spawn(move || {
+                if ExternalDeviceLock::acquire(&pp).is_ok() {
+                    w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Exactly one create_new wins; losers see live/ambiguous same-pid holder.
+        assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn control_lock_external_path_acquire_release_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext = tmp.path().join("adb-SYNTH_SERIAL_001.lock");
+        let lock = ControlLock::in_dir(tmp.path().join("ctl"))
+            .with_external_lock_path(Some(ext.clone()));
+        let r = lock
+            .change("acquire", Some("sess-a"), Some("A"), Some("qa"), Some(60))
+            .unwrap();
+        assert!(r.ok);
+        assert!(ext.exists());
+        lock.change("release", Some("sess-a"), None, None, None).unwrap();
+        assert!(!ext.exists());
     }
 }

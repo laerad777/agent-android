@@ -49,7 +49,8 @@ pub use feature_match::{
     FeatureMatch, FeatureMatchOptions, match_feature_png, match_features_multi_png,
 };
 pub use fusion::{
-    enrich_vision_elements_with_ax, fuse_text_and_icons, is_counter_badge, row_anchor_ys,
+    CacheKey, CacheStats, ObservationDeltaCache, enrich_vision_elements_with_ax,
+    fuse_text_and_icons, is_counter_badge, row_anchor_ys,
 };
 pub use guards::{is_blank_rgb24, is_blank_screenshot, visual_top_banner_hint};
 pub use icon_cls::{

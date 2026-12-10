@@ -2503,6 +2503,9 @@ impl McpServer {
                             display_id: p.display_id,
                             timeout: p.timeout,
                             interval: p.interval,
+                            package: p.package,
+                            id: p.id,
+                            stable_ms: p.stable_ms,
                         })
                         .await?,
                     None,
@@ -6702,7 +6705,18 @@ mod tests {
         conn.write_all(req.as_bytes()).await.unwrap();
         conn.flush().await.unwrap();
         let mut resp = Vec::new();
-        conn.read_to_end(&mut resp).await.unwrap();
+        // Server may close without draining unread request bytes (e.g. bad
+        // Content-Length / early 4xx), which surfaces as ECONNRESET on macOS
+        // instead of a clean FIN on Linux. Treat reset-after-response as EOF.
+        loop {
+            let mut buf = [0u8; 8192];
+            match conn.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("send_raw_http read failed: {e}"),
+            }
+        }
         String::from_utf8_lossy(&resp).into_owned()
     }
 

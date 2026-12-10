@@ -8157,16 +8157,35 @@ mod tests {
                     break;
                 };
                 tokio::spawn(async move {
-                    // 1. host:transport:<serial>
-                    if read_frame(&mut sock).await.is_none() {
+                    // Features probe is a single-frame host query:
+                    // `host-serial:<serial>:features` -> hex payload `shell_v2,cmd`.
+                    // Must be handled before the two-frame transport+shell flow,
+                    // otherwise it consumes the shell slot and races/timeouts.
+                    let Some(first) = read_frame(&mut sock).await else {
+                        return;
+                    };
+                    if first.ends_with(":features") {
+                        let mut out = b"OKAY".to_vec();
+                        let payload = b"shell_v2,cmd";
+                        out.extend_from_slice(format!("{:04x}", payload.len()).as_bytes());
+                        out.extend_from_slice(payload);
+                        let _ = sock.write_all(&out).await;
+                        let _ = sock.shutdown().await;
                         return;
                     }
+                    // 1. host:transport:<serial> (already read as `first`)
                     let _ = sock.write_all(b"OKAY").await;
-                    // 2. shell:...
+                    // 2. shell:v2,raw:<cmd> (client sends CLOSE_STDIN packet first;
+                    //    drain its 5-byte frame before replying so ordering is deterministic)
                     let Some(cmd) = read_frame(&mut sock).await else {
                         return;
                     };
                     let _ = sock.write_all(b"OKAY").await;
+                    // Drain the client's CLOSE_STDIN packet (sent after service OKAY).
+                    if cmd.starts_with("shell,v2") {
+                        let mut close_pkt = [0u8; 5];
+                        let _ = sock.read_exact(&mut close_pkt).await;
+                    }
                     let body = if cmd.contains("window windows") {
                         "  Window #1 Window{abc u0 com.bank.app/Main}:\n    mHasSurface=true isOnScreen=true isVisible=true\n    mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE}\n    mSecure=true\n"
                     } else if cmd.contains("window displays") {

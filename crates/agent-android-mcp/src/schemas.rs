@@ -557,6 +557,12 @@ pub struct WaitParams {
     pub display_id: Option<u32>,
     pub timeout: Option<f64>,
     pub interval: Option<f64>,
+    /// Foreground package must match (exact or dot-boundary prefix).
+    pub package: Option<String>,
+    /// Resource-id shorthand (`id=<value>` selector).
+    pub id: Option<String>,
+    /// Require match to hold stably for this many milliseconds.
+    pub stable_ms: Option<u64>,
     pub session_key: Option<String>,
 }
 

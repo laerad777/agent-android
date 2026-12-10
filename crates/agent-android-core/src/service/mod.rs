@@ -362,6 +362,15 @@ pub struct WaitOptions {
     pub display_id: Option<u32>,
     pub timeout: Option<f64>,
     pub interval: Option<f64>,
+    /// Foreground package must match (exact or dot-boundary prefix).
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Resource-id selector shorthand (`id=<value>`).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Require the match to hold stably for this many milliseconds.
+    #[serde(default)]
+    pub stable_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -559,6 +568,7 @@ pub struct AndroidClient {
     tree_busy_until: Mutex<Option<Instant>>,
     pseudonyms: Mutex<PseudonymStore>,
     ocr_cache: Mutex<FrameOcrCache>,
+    delta_cache: agent_android_vision::ObservationDeltaCache,
     journal: Arc<ExecutionJournal>,
     taint: Arc<TaintTracker>,
     secret_provider: Arc<dyn SecretProvider>,
@@ -666,7 +676,28 @@ impl AndroidClient {
             lock_package,
             Some(&runtime_dir),
         );
-        let control_lock = ControlLock::new(&runtime_dir, is_mock);
+        let control_lock = {
+            let base = ControlLock::new(&runtime_dir, is_mock);
+            // External coexisting lock: fleet.toml lock_file (by alias or serial) or
+            // AGENT_ANDROID_EXTERNAL_LOCK_DIR. Inert when unconfigured.
+            let cfg = crate::fleet_config::load_fleet_config(None).unwrap_or_default();
+            let mut path: Option<std::path::PathBuf> = None;
+            if let Some(ref s) = serial {
+                if let Some(prof) = cfg.profile(s) {
+                    path = crate::fleet_config::external_lock_path_for(prof);
+                } else {
+                    path = cfg
+                        .devices
+                        .values()
+                        .find(|pr| pr.serial == *s)
+                        .and_then(crate::fleet_config::external_lock_path_for);
+                    if path.is_none() {
+                        path = crate::fleet_config::external_lock_path_for_serial(s);
+                    }
+                }
+            }
+            base.with_external_lock_path(path)
+        };
         let settings_journal = SettingsJournal::new(&runtime_dir);
         let logcat = LogcatCapture::new(is_mock);
         let recorder = ScreenRecorder::new(runtime_dir.clone(), is_mock);
@@ -696,6 +727,7 @@ impl AndroidClient {
             tree_busy_until: Mutex::new(None),
             pseudonyms: Mutex::new(PseudonymStore::default()),
             ocr_cache: Mutex::new(FrameOcrCache::default()),
+            delta_cache: agent_android_vision::ObservationDeltaCache::with_defaults(),
             journal: Arc::new(ExecutionJournal::new()),
             taint,
             secret_provider: Arc::new(CompositeSecretProvider::standard()),

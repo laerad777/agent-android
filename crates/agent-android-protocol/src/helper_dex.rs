@@ -2290,6 +2290,36 @@ pub fn build_ime_paste_payload(
     body.to_string()
 }
 
+/// Android API-level feature gates for host-side command selection.
+/// Pure functions (synthetic-testable): API 26-29 must never be sent API-34+-only
+/// commands (`clearCache`, `ACTION_IME_ENTER` is API 30+, `injectInputEventToTarget`
+/// API 31+, VirtualDisplay needs API 29+). The embedded DEX (rev 8) itself guards
+/// these device-side; the host mirrors the gates so old devices fail soft, not hard.
+pub fn api_supports_clear_cache(api_level: u32) -> bool {
+    api_level >= 34
+}
+pub fn api_supports_ime_enter(api_level: u32) -> bool {
+    api_level >= 30
+}
+pub fn api_supports_vdisplay(api_level: u32) -> bool {
+    api_level >= 29
+}
+pub fn api_supports_inject_to_target(api_level: u32) -> bool {
+    api_level >= 31
+}
+/// Whether `ime_paste` (helper rev >= 7) is safe to attempt on this API level.
+/// Clipboard snapshot/restore is API 26+ safe; below API 26 callers must use
+/// `ACTION_SET_TEXT` fallback instead.
+pub fn api_supports_ime_paste(api_level: u32) -> bool {
+    api_level >= 26
+}
+/// `chmod 0400` read-only DEX compliance: required on API 34+ (Android 14-16
+/// targetSdk restrictions), harmless on API 26-33 where the file is world-readable
+/// only to the shell user anyway. Host always pushes 0400 (see `adb.rs`).
+pub fn dex_requires_readonly(api_level: u32) -> bool {
+    api_level >= 34
+}
+
 /// Parse a helper `ime_paste` reply.
 ///
 /// * `ok:true` / `PASTE_FAILED` -> `Ok(ImePasteOutcome)` (inspect `pasted`, `clipboard_restored`);
@@ -5121,4 +5151,42 @@ mod tests {
         client.close().await;
         srv.await.unwrap();
     }
+    #[test]
+    fn api_level_gates_cover_android_8_9_and_14_16() {
+        // Android 8 (26), 8.1 (27), 9 (28), 10 (29): no API34 clearCache, no IME_ENTER.
+        for api in [26u32, 27, 28, 29] {
+            assert!(!api_supports_clear_cache(api), "api {api}");
+            assert!(!api_supports_ime_enter(api), "api {api}");
+            assert!(api_supports_ime_paste(api), "api {api}");
+            assert!(!dex_requires_readonly(api), "api {api}");
+        }
+        assert!(!api_supports_vdisplay(28));
+        assert!(api_supports_vdisplay(29));
+        assert!(api_supports_ime_enter(30));
+        assert!(!api_supports_inject_to_target(30));
+        assert!(api_supports_inject_to_target(31));
+        // Android 14 (34), 15 (35), 16 (36): everything on, readonly required.
+        for api in [34u32, 35, 36] {
+            assert!(api_supports_clear_cache(api), "api {api}");
+            assert!(dex_requires_readonly(api), "api {api}");
+            assert!(api_supports_ime_paste(api), "api {api}");
+        }
+        assert!(!api_supports_ime_paste(25));
+    }
+
+    #[test]
+    fn ime_paste_payload_preserves_korean_emoji_mixed() {
+        let payload = build_ime_paste_payload("안녕하세요 👋 Wi-Fi 123 설정", None, Some(0), Some(5000));
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["text"], "안녕하세요 👋 Wi-Fi 123 설정");
+        assert_eq!(v["display_id"], 0);
+        assert_eq!(v["settle_ms"], 2000); // clamped
+        // Multi-byte Hangul + emoji round-trip without loss.
+        let multi = "한글😀테스트\n둘째줄";
+        let p2 = build_ime_paste_payload(multi, Some((10, 20)), None, None);
+        let v2: serde_json::Value = serde_json::from_str(&p2).unwrap();
+        assert_eq!(v2["text"], multi);
+        assert_eq!(v2["x"], 10);
+    }
+
 }

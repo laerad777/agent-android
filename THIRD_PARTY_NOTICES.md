@@ -57,3 +57,11 @@ Notes:
 - Model weights are not bundled; ONNX runtime features use
   `load-dynamic` (no download/link at build time). Any runtime-loaded
   models are the operator's responsibility.
+
+## Track 2 delta
+
+No new crates were added in Track 2. `fleet.toml` parsing, PID liveness,
+health `dumpsys` parsing, and the delta cache use only `std` plus existing
+workspace dependencies (`serde`, `regex`, `sha2`, `fs2`). The 328-package
+license breakdown above is unchanged; `Cargo.lock` gains no new packages
+from Track 2 code (any lockfile churn is version resolution of existing deps).

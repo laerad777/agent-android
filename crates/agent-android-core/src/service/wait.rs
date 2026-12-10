@@ -363,7 +363,10 @@ impl AndroidClient {
         // Fail fast on invalid selectors BEFORE entering the polling loop.
         let parsed_selector = match opts.selector.as_ref() {
             Some(sel) => Some(SelectorQuery::parse_value(sel)?),
-            None => None,
+            None => match opts.id.as_ref() {
+                Some(id) => Some(SelectorQuery::parse_str(&format!("id={id}"))?),
+                None => None,
+            },
         };
         let mut probes = RequiredEvalProbes::default();
         if let Some(ref cond) = opts.condition {
@@ -389,8 +392,11 @@ impl AndroidClient {
         let need_elements = opts.condition.is_some()
             || opts.text.is_some()
             || opts.gone_text.is_some()
+            || opts.package.is_some()
             || parsed_selector.is_some();
 
+        let stable_dur = Duration::from_millis(opts.stable_ms.unwrap_or(0));
+        let mut stable_since: Option<Instant> = None;
         let mut polls = 0u32;
         let mut last_ax_nodes: Vec<AxNode> = Vec::new();
         let mut last_visible_labels: Vec<String> = Vec::new();
@@ -469,7 +475,10 @@ impl AndroidClient {
             }
 
             if matched
-                && (opts.text.is_some() || opts.gone_text.is_some() || parsed_selector.is_some())
+                && (opts.text.is_some()
+                    || opts.gone_text.is_some()
+                    || opts.package.is_some()
+                    || parsed_selector.is_some())
             {
                 let joined: String = elems
                     .iter()
@@ -495,6 +504,18 @@ impl AndroidClient {
                         }
                     }
                 }
+                if matched {
+                    if let Some(ref want_pkg) = opts.package {
+                        let fg = obs["foreground_package"].as_str().unwrap_or("");
+                        let ok = fg == want_pkg
+                            || fg
+                                .strip_prefix(want_pkg.as_str())
+                                .is_some_and(|r| r.starts_with('.'));
+                        if !ok {
+                            matched = false;
+                        }
+                    }
+                }
             }
 
             if matched && opts.screen_changed.unwrap_or(false) {
@@ -515,13 +536,32 @@ impl AndroidClient {
             }
 
             if matched {
-                return Ok(json!({
-                    "ok": true,
-                    "outcome": Outcome::Done.as_str(),
-                    "matched": true,
-                    "polls": polls,
-                    "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-                }));
+                if stable_dur.is_zero() {
+                    return Ok(json!({
+                        "ok": true,
+                        "outcome": Outcome::Done.as_str(),
+                        "matched": true,
+                        "polls": polls,
+                        "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+                        "stable_ms": 0,
+                    }));
+                }
+                match stable_since {
+                    None => stable_since = Some(Instant::now()),
+                    Some(t0) if t0.elapsed() >= stable_dur => {
+                        return Ok(json!({
+                            "ok": true,
+                            "outcome": Outcome::Done.as_str(),
+                            "matched": true,
+                            "polls": polls,
+                            "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+                            "stable_ms": stable_dur.as_millis() as u64,
+                        }));
+                    }
+                    _ => {}
+                }
+            } else {
+                stable_since = None;
             }
             if start.elapsed() >= timeout {
                 let mut details = serde_json::Map::new();

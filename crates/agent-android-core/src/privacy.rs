@@ -271,8 +271,22 @@ fn phone_re() -> &'static Regex {
 fn otp_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:인증번호|보안코드|otp|verification code|passcode|pin)\s*[:：\-]?\s*\[?(\d{4,8})\]?")
-            .unwrap()
+        Regex::new(
+            r"(?ix)(?:\[Web발신\]\s*[^0-9\[]*?(?:인증번호|확인코드|보안코드|otp|인증코드|verification\ code|passcode)\s*[:：\-]?\s*\[?(\d{4,8})\]?
+            |(?:인증번호|확인코드|보안코드|인증코드|otp|verification\ code|passcode|pin)[^0-9\[]*?(?:[:：\-]\s*)?\[?(\d{4,8})\]?
+            |\[Web발신\][^0-9]{0,40}?\b(\d{4,8})\b)",
+        )
+        .unwrap()
+    })
+}
+
+fn korean_bank_context_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:계좌번호|계좌|입금계좌|출금계좌|받으실[^0-9]{0,12}계좌|KB국민은행|KB국민|국민은행|국민|신한은행|신한|우리은행|우리|하나은행|하나|NH농협은행|NH농협|농협은행|농협|NH|카카오뱅크|토스뱅크|케이뱅크|IBK기업은행|IBK기업|기업은행|기업|새마을금고|우체국|신협|수협|대구은행|부산은행|경남은행|광주은행|전북은행|제주은행|씨티은행|씨티)(?:은행|금고)?(?:번호)?[^0-9]{0,16}?(\d(?:[\- ]?\d){9,15})",
+        )
+        .unwrap()
     })
 }
 
@@ -385,6 +399,18 @@ pub fn is_credential_context(hint_or_id: &str) -> bool {
     .any(|k| lower.contains(k))
 }
 
+fn has_clean_digit_boundaries_pub(s: &str, start: usize, end: usize) -> bool {
+    let prev_ok = s[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_digit() && !c.is_ascii_alphanumeric());
+    let next_ok = s[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_digit() && !c.is_ascii_alphanumeric());
+    prev_ok && next_ok
+}
+
 /// Detect all deterministic PII spans in `text` (after NFKC + zero-width stripping) and merge
 /// overlapping spans by priority & length, returning exact UTF-8 byte spans into `text`.
 pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan> {
@@ -490,12 +516,32 @@ pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan>
         }
     }
     for cap in otp_re().captures_iter(&norm) {
-        if let Some(m) = cap.get(1) {
+        if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
             if let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end()) {
                 spans.push(PiiSpan {
                     start,
                     end,
                     category: PiiCategory::AuthCode,
+                    priority: 2,
+                });
+            }
+        }
+    }
+
+    for cap in korean_bank_context_re().captures_iter(&norm) {
+        if let Some(m) = cap.get(1) {
+            let digit_count = m.as_str().chars().filter(|c| c.is_ascii_digit()).count();
+            if !(10..=16).contains(&digit_count) {
+                continue;
+            }
+            if !has_clean_digit_boundaries_pub(&norm, m.start(), m.end()) {
+                continue;
+            }
+            if let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end()) {
+                spans.push(PiiSpan {
+                    start,
+                    end,
+                    category: PiiCategory::BankAccount,
                     priority: 2,
                 });
             }
@@ -980,4 +1026,62 @@ mod tests {
             assert!(red.contains("[REDACTED:PHONE]"), "got: {red}");
         }
     }
+    #[test]
+    fn korean_otp_phone_rrn_bank_synthetic_coverage() {
+        // OTP variants (synthetic codes only)
+        for (sample, code) in [
+            ("[Web발신] 인증번호는 482910 입니다", "482910"),
+            ("[Web발신] 확인코드 123456 입력하세요", "123456"),
+            ("보안코드: 789012", "789012"),
+            ("OTP 445566", "445566"),
+            ("[KB국민] 인증번호는 [654321]입니다", "654321"),
+        ] {
+            let (red, ch) = redact_text(sample, false, RedactionMode::Irreversible, None);
+            assert!(ch, "OTP not redacted: {sample} -> {red}");
+            assert!(!red.contains(code), "OTP leaked: {red}");
+            assert!(red.contains("[REDACTED:OTP]"), "got: {red}");
+        }
+        // Korean phones: mobile + landline, dashed and bare
+        for sample in [
+            "연락처 010-1234-5678",
+            "01012345678",
+            "전화 02-123-4567",
+            "031-1234-5678",
+            "010 9876 5432",
+        ] {
+            let (red, ch) = redact_text(sample, false, RedactionMode::Irreversible, None);
+            assert!(ch, "phone not redacted: {sample}");
+            assert!(red.contains("[REDACTED:PHONE]"), "{sample} -> {red}");
+        }
+        // RRN synthetic (valid date/gender fields)
+        let (red, ch) = redact_text("주민등록번호 900101-2123456", false, RedactionMode::Irreversible, None);
+        assert!(ch && red.contains("[REDACTED:KR_RRN]") && !red.contains("900101"));
+        // Invalid RRN date (month 13) must not be flagged as RRN.
+        assert!(!korean_rrn_valid("901301-2123456"));
+        // Bank accounts in banking context (synthetic numbers)
+        for sample in [
+            "입금계좌 신한 110-123-456789",
+            "국민은행 계좌번호 123456-78-901234",
+            "카카오뱅크 3333-01-1234567",
+            "토스뱅크 계좌 1000-1234-5678",
+            "우리은행 1002-345-678901",
+        ] {
+            let (red, ch) = redact_text(sample, false, RedactionMode::Irreversible, None);
+            assert!(ch, "bank acct not redacted: {sample} -> {red}");
+            assert!(red.contains("[REDACTED:ACCT]"), "{sample} -> {red}");
+        }
+        // Low false positives: ordinary numbers stay untouched.
+        for sample in [
+            "오늘 날짜 2026-12-10 회의",
+            "가격 12,500원 할인",
+            "주문 3개 수량 12개",
+            "온도 23도 습도 45%",
+            "버스 110번 12:30 도착",
+        ] {
+            let (red, ch) = redact_text(sample, false, RedactionMode::Irreversible, None);
+            assert!(!ch, "false positive on ordinary numbers: {sample} -> {red}");
+            assert_eq!(red, sample);
+        }
+    }
+
 }

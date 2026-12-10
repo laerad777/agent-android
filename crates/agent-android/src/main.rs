@@ -5,26 +5,27 @@
 mod add_mcp;
 mod mirror;
 mod repl;
+mod commands;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, AndroidDriver, ApprovalPolicyMode, BenchCategory, CoreError,
-    CoreResult, DeviceDriver, DriverRegistry, EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN,
-    EXIT_WAIT_TIMEOUT, FillSecretRequest, FindVisualOptions, FleetConfig, FlowParseOptions,
+    AndroidAction, AndroidClient, ApprovalPolicyMode, BenchCategory, CoreError,
+    CoreResult, EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN,
+    EXIT_WAIT_TIMEOUT, FillSecretRequest, FindVisualOptions, FlowParseOptions,
     FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions,
     Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SteeringQueue, TaskEvalSpec,
     WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
     check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
-    find_script, fleet_report_to_junit_xml, flow_report_to_junit, format_bench_summary_markdown,
+    find_script, flow_report_to_junit, format_bench_summary_markdown,
     format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
     parse_flow_file, register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
+    run_safety_bench, run_script, serve_ipc,
     unregister_active_agent_pids_in_dir, write_private_bytes,
 };
 use agent_android_mcp::{
@@ -712,10 +713,55 @@ enum Commands {
         condition: Option<String>,
         #[arg(long)]
         display_id: Option<u32>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        stable_ms: u64,
         #[arg(long, default_value_t = 15.0)]
         timeout: f64,
         #[arg(long, default_value_t = 0.4)]
         interval: f64,
+    },
+    /// Alias for `wait` with composable `--text/--id/--package/--stable-ms` flags.
+    #[command(alias = "wait_for")]
+    WaitFor {
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        gone_text: Option<String>,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long)]
+        screen_changed: bool,
+        #[arg(long, default_value_t = 0)]
+        stable_ms: u64,
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+        #[arg(long, default_value_t = 0.4)]
+        interval: f64,
+        #[arg(long)]
+        display_id: Option<u32>,
+    },
+    /// Non-invasive read-only health preflight (transport, build, battery, lock, keyguard).
+    Health {
+        /// Target serial or fleet alias (`--serial work` resolves via fleet.toml).
+        #[arg(long)]
+        serial: Option<String>,
+        /// Probe every configured/live device.
+        #[arg(long)]
+        all: bool,
+        /// Structured JSON output (default is JSON; kept for explicit scripting).
+        #[arg(long)]
+        json: bool,
+        /// Also run the non-reading `1=0` SMS provider probe.
+        #[arg(long = "check-sms-provider")]
+        check_sms_provider: bool,
     },
     /// Hand off Keyguard/BiometricPrompt/FLAG_SECURE screen to human owner and wait for completion.
     WaitAuth {
@@ -1211,7 +1257,7 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
-async fn run_cli(cli: Cli) -> i32 {
+async fn run_cli(mut cli: Cli) -> i32 {
     let cmd_name = match &cli.command {
         Commands::Status => "status",
         Commands::Observe(_) | Commands::Snapshot(_) => "observe",
@@ -1263,6 +1309,45 @@ async fn run_cli(cli: Cli) -> i32 {
 
     let rt_dir = resolve_runtime_dir(cli.runtime_dir.as_deref());
     let sess_key = resolve_session_key(cli.session.as_deref());
+
+    // `health`: non-invasive read-only preflight (fleet alias aware, no daemon split).
+    if let Commands::Health {
+        ref serial,
+        all,
+        json: _json_flag,
+        check_sms_provider,
+    } = cli.command
+    {
+        let fleet_cfg = agent_android_core::load_fleet_config(None).unwrap_or_default();
+        let adb = agent_android_protocol::AdbClient::default();
+        let client = build_client(&cli, &rt_dir);
+        let res = commands::health::run_health(
+            &client,
+            &adb,
+            &fleet_cfg,
+            serial.as_deref().or(cli.serial.as_deref()),
+            all,
+            check_sms_provider,
+        )
+        .await;
+        return finish_result("health", res, &cli);
+    }
+
+    // Fleet alias pre-resolution: `--serial <alias>` resolves via live ro.serialno.
+    if !cli.mock {
+        if let Some(candidate) = cli.serial.clone() {
+            if let Ok(cfg) = agent_android_core::load_fleet_config(None) {
+                if cfg.is_alias(&candidate) {
+                    let adb = agent_android_protocol::AdbClient::default();
+                    if let Ok((live, _)) =
+                        agent_android_core::health::resolve_candidate(&adb, &cfg, &candidate).await
+                    {
+                        cli.serial = Some(live);
+                    }
+                }
+            }
+        }
+    }
 
     // `add-mcp`: pure config-file edit (no device I/O, no daemon).
     if let Commands::AddMcp {
@@ -2018,6 +2103,7 @@ fn cli_to_daemon_rpc(
 ) -> Option<CoreResult<(&'static str, Value)>> {
     let sk = session_key.map(ToString::to_string);
     match &cli.command {
+        Commands::Health { .. } => None,
         Commands::Doctor { device } => Some(Ok((
             "doctor",
             json!({ "device_checks": device, "serial": cli.serial }),
@@ -2806,6 +2892,9 @@ fn cli_to_daemon_rpc(
             display_id,
             timeout,
             interval,
+            package,
+            id,
+            stable_ms,
         } => {
             let parsed_condition = match condition {
                 Some(raw) => match serde_json::from_str::<Postcondition>(raw) {
@@ -2832,9 +2921,39 @@ fn cli_to_daemon_rpc(
                     "display_id": display_id,
                     "timeout": timeout,
                     "interval": interval,
+                    "package": package,
+                    "id": id,
+                    "stable_ms": stable_ms,
                 }),
             )))
         }
+        Commands::WaitFor {
+            text,
+            gone_text,
+            selector,
+            id,
+            package,
+            screen_changed,
+            stable_ms,
+            timeout,
+            interval,
+            display_id,
+        } => Some(Ok((
+            "wait",
+            json!({
+                "serial": cli.serial,
+                "text": text,
+                "gone_text": gone_text,
+                "selector": selector,
+                "id": id,
+                "package": package,
+                "screen_changed": screen_changed,
+                "stable_ms": stable_ms,
+                "timeout": timeout,
+                "interval": interval,
+                "display_id": display_id,
+            }),
+        ))),
         Commands::WaitAuth {
             until_unlocked,
             timeout,
@@ -4152,6 +4271,9 @@ async fn dispatch_command(
             display_id,
             timeout,
             interval,
+            package,
+            id,
+            stable_ms,
         } => {
             let parsed_condition = match condition {
                 Some(raw) => Some(serde_json::from_str::<Postcondition>(raw).map_err(|e| {
@@ -4174,8 +4296,44 @@ async fn dispatch_command(
                     display_id: *display_id,
                     timeout: Some(*timeout),
                     interval: Some(*interval),
+                    package: package.clone(),
+                    id: id.clone(),
+                    stable_ms: Some(*stable_ms),
                 })
                 .await
+        }
+        Commands::WaitFor {
+            text,
+            gone_text,
+            selector,
+            id,
+            package,
+            screen_changed,
+            stable_ms,
+            timeout,
+            interval,
+            display_id,
+        } => {
+            client
+                .wait(&WaitOptions {
+                    serial: cli.serial.clone(),
+                    text: text.clone(),
+                    gone_text: gone_text.clone(),
+                    selector: selector.clone().map(Value::String),
+                    screen_changed: Some(*screen_changed),
+                    since_observation_id: None,
+                    condition: None,
+                    display_id: *display_id,
+                    timeout: Some(*timeout),
+                    interval: Some(*interval),
+                    package: package.clone(),
+                    id: id.clone(),
+                    stable_ms: Some(*stable_ms),
+                })
+                .await
+        }
+        Commands::Health { .. } => {
+            unreachable!("health handled before dispatch")
         }
         Commands::WaitAuth {
             until_unlocked,
@@ -4688,7 +4846,7 @@ async fn dispatch_command(
             junit_out,
             control_epoch,
         } => {
-            run_fleet_command(
+            commands::fleet_cli::run_fleet_command(
                 &client,
                 session_key,
                 action,
@@ -4725,7 +4883,7 @@ fn parse_bench_category(raw: &str) -> CoreResult<BenchCategory> {
         })
 }
 
-fn parse_var_pairs(vars: &[String]) -> CoreResult<BTreeMap<String, String>> {
+pub(crate) fn parse_var_pairs(vars: &[String]) -> CoreResult<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for kv in vars {
         let (k, v) = kv.split_once('=').ok_or_else(|| {
@@ -4956,156 +5114,6 @@ async fn run_flow_command(
             "outcome".into(),
             Value::String(if report.ok { "done" } else { "not_sent" }.into()),
         );
-        if let Some(jpath) = junit_out {
-            obj.insert(
-                "junit_path".into(),
-                Value::String(jpath.display().to_string()),
-            );
-        }
-    }
-    Ok(val)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_fleet_command(
-    client: &Arc<AndroidClient>,
-    session_key: Option<&str>,
-    action: &str,
-    serials: &[String],
-    all_devices: bool,
-    max_concurrency: usize,
-    fail_fast: bool,
-    file: Option<&Path>,
-    vars: &[String],
-    junit_out: Option<&Path>,
-    control_epoch: Option<u64>,
-) -> CoreResult<Value> {
-    let mut targets: Vec<String> = serials
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if targets.is_empty() && all_devices {
-        let devs = client.devices(false).await?;
-        if let Some(arr) = devs.get("devices").and_then(Value::as_array) {
-            for d in arr {
-                if let Some(s) = d.get("serial").and_then(Value::as_str) {
-                    let st = s.trim();
-                    if !st.is_empty() && !targets.iter().any(|x| x == st) {
-                        targets.push(st.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if targets.is_empty() {
-        return Err(CoreError::coded(
-            "INVALID_PARAMS",
-            "fleet requires --serials <s1,s2> or --all-devices with at least one connected device.",
-        ));
-    }
-
-    let act = action.trim().to_ascii_lowercase();
-    let parsed_spec = if act == "flow" {
-        let flow_file = file.ok_or_else(|| {
-            CoreError::coded("INVALID_PARAMS", "fleet flow requires --file <FLOW>.")
-        })?;
-        let env_map = parse_var_pairs(vars)?;
-        Some(Arc::new(parse_flow_file(
-            flow_file,
-            &FlowParseOptions {
-                env: env_map,
-                ..Default::default()
-            },
-        )?))
-    } else if !matches!(act.as_str(), "status" | "qa") {
-        return Err(CoreError::coded(
-            "INVALID_PARAMS",
-            format!("Unsupported fleet action '{action}' (expected status|qa|flow)."),
-        ));
-    } else {
-        None
-    };
-
-    let mut registry = DriverRegistry::new();
-    let mut dev_clients: HashMap<String, Arc<AndroidClient>> = HashMap::new();
-    for target in &targets {
-        let dev_client = Arc::new(AndroidClient::with_backend(
-            Arc::clone(client.backend()),
-            Some(target.clone()),
-            client.policy().allow_control,
-            client.policy().strict_block,
-            client.policy().dry_run,
-            client.policy().lock_package.clone(),
-            client.runtime_dir().to_path_buf(),
-        ));
-        dev_clients.insert(target.clone(), Arc::clone(&dev_client));
-        registry.register(Arc::new(AndroidDriver::new(dev_client)))?;
-    }
-
-    let cfg = FleetConfig {
-        serials: targets,
-        max_concurrency: max_concurrency.max(1),
-        fail_fast,
-    };
-    let dev_clients = Arc::new(dev_clients);
-    let fallback_client = Arc::clone(client);
-    let sess_owned = session_key.map(ToString::to_string);
-    let act_c = act.clone();
-    let report = run_fleet_with_registry(&registry, cfg, move |driver: Arc<dyn DeviceDriver>| {
-        let dev_clients_ref = Arc::clone(&dev_clients);
-        let fallback_ref = Arc::clone(&fallback_client);
-        let sess = sess_owned.clone();
-        let op = act_c.clone();
-        let spec_opt = parsed_spec.clone();
-        async move {
-            let cli_ref = driver
-                .serial()
-                .and_then(|s| dev_clients_ref.get(s))
-                .cloned()
-                .unwrap_or(fallback_ref);
-            match op.as_str() {
-                "status" => driver.status().await,
-                "qa" => cli_ref.run_qa_read_only(driver.serial()).await,
-                "flow" => {
-                    let spec = spec_opt.as_ref().expect("flow spec checked above");
-                    let rep = cli_ref
-                        .run_flow(
-                            spec,
-                            FlowRunOptions {
-                                serial: driver.serial().map(ToString::to_string),
-                                session_key: sess,
-                                control_epoch,
-                                confirm_risky: false,
-                            },
-                        )
-                        .await?;
-                    if rep.ok {
-                        Ok(serde_json::to_value(rep)?)
-                    } else {
-                        let first_err = rep
-                            .steps
-                            .iter()
-                            .find_map(|s| s.error.clone())
-                            .unwrap_or_else(|| "flow step failed".into());
-                        Err(CoreError::coded("FLOW_FAILED", first_err))
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-    })
-    .await;
-
-    if let Some(jpath) = junit_out {
-        let xml = fleet_report_to_junit_xml(&report, &format!("fleet_{act}"));
-        write_private_bytes(jpath, xml.as_bytes())?;
-    }
-    let mut val = serde_json::to_value(&report)?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("outcome".into(), Value::String("done".into()));
-        obj.insert("action".into(), Value::String(act));
-        obj.insert("drivers".into(), registry.inventory_json());
         if let Some(jpath) = junit_out {
             obj.insert(
                 "junit_path".into(),

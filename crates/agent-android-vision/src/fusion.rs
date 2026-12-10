@@ -1064,3 +1064,196 @@ mod tests {
         assert_eq!(out[0].bounds, BBox::new(60, 1930, 960, 120));
     }
 }
+
+/// Thread-safe delta observation cache keyed by `(serial, window_generation_hash, frame_hash)`.
+/// Unchanged frames skip redundant OCR/fusion and report `cache_hit`.
+#[derive(Debug)]
+pub struct ObservationDeltaCache {
+    ttl: std::time::Duration,
+    cap: usize,
+    inner: std::sync::Mutex<std::collections::HashMap<CacheKey, CacheEntry>>,
+    order: std::sync::Mutex<std::collections::VecDeque<CacheKey>>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    pub serial: String,
+    pub window_generation_hash: String,
+    pub frame_hash: String,
+}
+
+#[derive(Debug)]
+struct CacheEntry {
+    elements: Vec<UiElement>,
+    expires: std::time::Instant,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub len: usize,
+}
+
+impl ObservationDeltaCache {
+    pub fn new(ttl: std::time::Duration, cap: usize) -> Self {
+        Self {
+            ttl,
+            cap: cap.max(1),
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            order: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_defaults() -> Self {
+        Self::new(std::time::Duration::from_secs(30), 128)
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            misses: self.misses.load(std::sync::atomic::Ordering::Relaxed),
+            len: self.inner.lock().map(|g| g.len()).unwrap_or(0),
+        }
+    }
+
+    pub fn get(&self, key: &CacheKey) -> Option<Vec<UiElement>> {
+        let now = std::time::Instant::now();
+        let mut map = self.inner.lock().ok()?;
+        match map.get(key) {
+            Some(e) if e.expires > now => {
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(e.elements.clone())
+            }
+            Some(_) => {
+                map.remove(key);
+                self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            None => {
+                self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    pub fn put(&self, key: CacheKey, elements: Vec<UiElement>) {
+        let expires = std::time::Instant::now() + self.ttl;
+        let mut map = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let is_new = !map.contains_key(&key);
+        map.insert(
+            key.clone(),
+            CacheEntry {
+                elements,
+                expires,
+            },
+        );
+        drop(map);
+        if is_new {
+            if let Ok(mut order) = self.order.lock() {
+                order.push_back(key.clone());
+                while order.len() > self.cap {
+                    if let Some(old) = order.pop_front() {
+                        if let Ok(mut m) = self.inner.lock() {
+                            m.remove(&old);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fast path: return cached fused elements on hit; otherwise run `compute`, store, return.
+    /// The `bool` is `cache_hit`.
+    pub fn get_or_compute<F: FnOnce() -> Vec<UiElement>>(
+        &self,
+        key: &CacheKey,
+        compute: F,
+    ) -> (Vec<UiElement>, bool) {
+        if let Some(v) = self.get(key) {
+            return (v, true);
+        }
+        let v = compute();
+        self.put(key.clone(), v.clone());
+        (v, false)
+    }
+
+    pub fn invalidate(&self, key: &CacheKey) {
+        if let Ok(mut m) = self.inner.lock() {
+            m.remove(key);
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut m) = self.inner.lock() {
+            m.clear();
+        }
+        if let Ok(mut o) = self.order.lock() {
+            o.clear();
+        }
+    }
+}
+
+impl Default for ObservationDeltaCache {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+#[cfg(test)]
+mod delta_cache_tests {
+    use super::*;
+
+    fn text(label: &str, b: (i32, i32, i32, i32)) -> UiElement {
+        let bounds = BBox::new(b.0, b.1, b.2, b.3);
+        UiElement {
+            element_ref: "@e0".into(), label: label.into(), role: "text".into(),
+            source: "onnx_ocr".into(), bounds, center: bounds.center(),
+            resource_id: None, package: None, clickable: false, enabled: true,
+            confidence: Some(92.0), focused: false, selected: false, checked: false,
+        }
+    }
+
+    fn key(serial: &str, win: &str, frame: &str) -> CacheKey {
+        CacheKey { serial: serial.into(), window_generation_hash: win.into(), frame_hash: frame.into() }
+    }
+    #[test]
+    fn cache_hit_skips_compute() {
+        let c = ObservationDeltaCache::new(std::time::Duration::from_secs(60), 4);
+        let k = key("SYNTH_SERIAL_001", "winA", "frame1");
+        let (v1, hit1) = c.get_or_compute(&k, || vec![text("Hello", (0, 0, 100, 20))]);
+        assert!(!hit1);
+        let (v2, hit2) = c.get_or_compute(&k, || panic!("compute must not run on hit"));
+        assert!(hit2);
+        assert_eq!(v1[0].label, v2[0].label);
+        assert_eq!(c.stats().hits, 1);
+    }
+    #[test]
+    fn cache_invalidates_on_frame_or_window_change() {
+        let c = ObservationDeltaCache::new(std::time::Duration::from_secs(60), 8);
+        let _ = c.get_or_compute(&key("S", "winA", "f1"), || vec![text("A", (0, 0, 10, 10))]);
+        assert!(c.get(&key("S", "winB", "f1")).is_none());
+        assert!(c.get(&key("S", "winA", "f2")).is_none());
+        assert!(c.get(&key("S2", "winA", "f1")).is_none());
+    }
+    #[test]
+    fn cache_ttl_expiry_and_lru_cap() {
+        let c = ObservationDeltaCache::new(std::time::Duration::from_millis(30), 2);
+        c.put(key("S", "w", "f1"), vec![text("A", (0, 0, 10, 10))]);
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        assert!(c.get(&key("S", "w", "f1")).is_none());
+        let c2 = ObservationDeltaCache::new(std::time::Duration::from_secs(60), 2);
+        c2.put(key("S", "w", "f1"), vec![]);
+        c2.put(key("S", "w", "f2"), vec![]);
+        c2.put(key("S", "w", "f3"), vec![]);
+        assert!(c2.get(&key("S", "w", "f1")).is_none());
+        assert!(c2.get(&key("S", "w", "f3")).is_some());
+    }
+}

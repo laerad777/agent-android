@@ -1567,17 +1567,27 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
-/// Candidate `adb` locations beyond `PATH` (SDK env vars, Homebrew, per-OS SDK defaults).
+/// Ordered `adb` discovery candidates after PATH: `/opt/homebrew/bin/adb` >
+/// `/usr/local/bin/adb` > SDK platform-tools (`ANDROID_HOME`/`ANDROID_SDK_ROOT`, per-user defaults).
+/// Bare-PATH shells (LaunchAgents/CI) miss shell-rc PATH, so absolute Homebrew paths win early.
+/// Invariant: discovery is pure path probing; host server commands are never auto-run.
 pub fn adb_discovery_candidates() -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
-    let mut out = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    push(PathBuf::from("/opt/homebrew/bin/adb"));
+    push(PathBuf::from("/usr/local/bin/adb"));
     for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(root) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            out.push(PathBuf::from(root).join("platform-tools").join(exe));
+            push(PathBuf::from(root).join("platform-tools").join(exe));
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        out.push(
+        push(
             PathBuf::from(local)
                 .join("Android")
                 .join("Sdk")
@@ -1586,18 +1596,12 @@ pub fn adb_discovery_candidates() -> Vec<PathBuf> {
         );
     }
     if let Some(home) = dirs::home_dir() {
-        out.push(home.join("Android/Sdk/platform-tools/adb"));
-        out.push(home.join("Library/Android/sdk/platform-tools/adb"));
-        out.push(home.join("AppData/Local/Android/Sdk/platform-tools/adb.exe"));
+        push(home.join("Library/Android/sdk/platform-tools/adb"));
+        push(home.join("Android/Sdk/platform-tools/adb"));
+        push(home.join("AppData/Local/Android/Sdk/platform-tools/adb.exe"));
     }
-    for p in [
-        "/opt/homebrew/bin/adb",
-        "/usr/local/bin/adb",
-        "/usr/bin/adb",
-        "/opt/android-sdk/platform-tools/adb",
-    ] {
-        out.push(PathBuf::from(p));
-    }
+    push(PathBuf::from("/usr/bin/adb"));
+    push(PathBuf::from("/opt/android-sdk/platform-tools/adb"));
     out
 }
 

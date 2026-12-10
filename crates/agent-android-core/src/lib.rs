@@ -13,6 +13,8 @@ pub mod error;
 pub mod estop;
 pub mod eval;
 pub mod fleet;
+pub mod fleet_config;
+pub mod health;
 pub mod flow;
 pub mod html_report;
 pub mod ipc;
@@ -71,8 +73,9 @@ pub use bench_corpus::{
     build_116_task_corpus, live_corpus_report_to_junit_xml, run_116_task_corpus_offline,
 };
 pub use control_lock::{
-    ControlLock, ControlLockResponse, ControlLockWaitResponse, KeepAwakeManager, PublicLease,
-    SESSION_ENV, WaitLockOptions, resolve_session_key,
+    ControlLock, ControlLockResponse, ControlLockWaitResponse, ExternalDeviceLock, ExternalLockStatus,
+    KeepAwakeManager, PidLiveness, PublicLease, SESSION_ENV, WaitLockOptions, external_lock_status,
+    pid_liveness, read_lock_pid, resolve_session_key,
 };
 pub use driver::{
     ANDROID_DRIVER_ACTIONS, AndroidDriver, DeviceDriver, DevicePlatform, DriverCapabilities,
@@ -92,6 +95,12 @@ pub use eval::{
 pub use fleet::{
     FleetConfig, FleetDeviceOutcome, FleetReport, fleet_report_to_junit, fleet_report_to_junit_xml,
     run_fleet_parallel, run_fleet_with_registry,
+};
+pub use fleet_config::{
+    FLEET_CONFIG_ENV, FORBIDDEN_AUTO_ADB_COMMANDS, FleetConfigFile, FleetDeviceProfile, LiveTarget,
+    PreferredTransport, ResolvedAlias, external_lock_path_for, external_lock_path_for_serial,
+    fleet_config_path, load_fleet_config, load_fleet_config_from, parse_fleet_toml,
+    resolve_alias_candidate, resolve_alias_from_live,
 };
 pub use flow::{
     FlowCommand, FlowParseOptions, FlowRunOptions, FlowRunReport, FlowSpec, FlowStepOutcome,
