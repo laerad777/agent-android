@@ -185,7 +185,10 @@ pub fn parse_fleet_toml(text: &str) -> CoreResult<FleetConfigFile> {
         let Some(alias) = current.clone() else {
             return Err(CoreError::coded(
                 "INVALID_PARAMS",
-                format!("fleet.toml line {}: key outside [devices.<alias>] section", lineno + 1),
+                format!(
+                    "fleet.toml line {}: key outside [devices.<alias>] section",
+                    lineno + 1
+                ),
             ));
         };
         let (key, value) = line.split_once('=').ok_or_else(|| {
@@ -198,10 +201,21 @@ pub fn parse_fleet_toml(text: &str) -> CoreResult<FleetConfigFile> {
         let value = parse_toml_string_value(value.trim()).ok_or_else(|| {
             CoreError::coded(
                 "INVALID_PARAMS",
-                format!("fleet.toml line {}: value must be a quoted string", lineno + 1),
+                format!(
+                    "fleet.toml line {}: value must be a quoted string",
+                    lineno + 1
+                ),
             )
         })?;
-        let prof = devices.get_mut(&alias).expect("section inserted");
+        let prof = devices.get_mut(&alias).ok_or_else(|| {
+            CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "fleet.toml line {}: device section '{alias}' was not registered",
+                    lineno + 1
+                ),
+            )
+        })?;
         match key {
             "serial" => prof.serial = value,
             "preferred_transport" => prof.preferred_transport = PreferredTransport::parse(&value)?,
@@ -217,7 +231,7 @@ pub fn parse_fleet_toml(text: &str) -> CoreResult<FleetConfigFile> {
                 return Err(CoreError::coded(
                     "INVALID_PARAMS",
                     format!("fleet.toml line {}: unknown key '{other}'", lineno + 1),
-                ))
+                ));
             }
         }
     }
@@ -284,7 +298,8 @@ fn transport_matches(preferred: &PreferredTransport, transport: &str) -> bool {
 
 fn transport_rank(preferred: &PreferredTransport, transport: &str) -> u8 {
     // Lower is better. Preferred transport floats to the top; USB wins ties (stable).
-    let preferred_hit = transport_matches(preferred, transport) && !matches!(preferred, PreferredTransport::Auto);
+    let preferred_hit =
+        transport_matches(preferred, transport) && !matches!(preferred, PreferredTransport::Auto);
     if preferred_hit {
         0
     } else if transport == "usb" {
@@ -385,12 +400,16 @@ pub fn resolve_fleet_targets(
         }
         let resolved = if config.profile(cand).is_some() {
             resolve_alias_candidate(config, cand, live)?
-                .expect("configured alias resolved above or errored")
+                .ok_or_else(|| {
+                    CoreError::coded(
+                        "DEVICE_NOT_FOUND",
+                        format!("fleet alias '{cand}' could not be resolved to a live device."),
+                    )
+                })?
                 .live_serial
-        } else if let Some(t) = live
-            .iter()
-            .find(|t| t.serial.trim() == cand || t.physical_serial.as_deref().map(str::trim) == Some(cand))
-        {
+        } else if let Some(t) = live.iter().find(|t| {
+            t.serial.trim() == cand || t.physical_serial.as_deref().map(str::trim) == Some(cand)
+        }) {
             t.serial.clone()
         } else {
             return Err(CoreError::coded(
@@ -430,7 +449,13 @@ pub fn external_lock_path_for_serial(serial: &str) -> Option<PathBuf> {
     let safe: String = serial
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     Some(PathBuf::from(dir).join(format!("adb-{safe}.lock")))
 }
@@ -476,7 +501,12 @@ preferred_transport = "wireless"
     fn rejects_invalid_fleet_toml() {
         assert!(parse_fleet_toml("[devices.x]\npreferred_transport = \"usb\"\n").is_err());
         assert!(parse_fleet_toml("serial = \"S\"\n").is_err());
-        assert!(parse_fleet_toml("[devices.x]\nserial = \"S\"\npreferred_transport = \"carrier-pigeon\"\n").is_err());
+        assert!(
+            parse_fleet_toml(
+                "[devices.x]\nserial = \"S\"\npreferred_transport = \"carrier-pigeon\"\n"
+            )
+            .is_err()
+        );
         assert!(parse_fleet_toml("[devices.x]\nserial = \"S\"\nunknown = \"v\"\n").is_err());
         assert!(parse_fleet_toml("[other]\nserial = \"S\"\n").is_err());
     }
@@ -498,11 +528,15 @@ preferred_transport = "wireless"
             live("SYNTH_SERIAL_002", "usb", Some("SYNTH_SERIAL_002")),
         ];
         // preferred usb -> USB target wins
-        let r = resolve_alias_candidate(&cfg, "work", &targets).unwrap().unwrap();
+        let r = resolve_alias_candidate(&cfg, "work", &targets)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.live_serial, "SYNTH_SERIAL_001");
         assert_eq!(r.transport, "usb");
         // lab prefers wireless but only usb is live -> still resolves (preference, not filter)
-        let r2 = resolve_alias_candidate(&cfg, "lab", &targets).unwrap().unwrap();
+        let r2 = resolve_alias_candidate(&cfg, "lab", &targets)
+            .unwrap()
+            .unwrap();
         assert_eq!(r2.live_serial, "SYNTH_SERIAL_002");
     }
 
@@ -513,7 +547,9 @@ preferred_transport = "wireless"
             live("SYNTH_SERIAL_002", "usb", Some("SYNTH_SERIAL_002")),
             live("192.0.2.11:5555", "wireless", Some("SYNTH_SERIAL_002")),
         ];
-        let r = resolve_alias_candidate(&cfg, "lab", &targets).unwrap().unwrap();
+        let r = resolve_alias_candidate(&cfg, "lab", &targets)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.live_serial, "192.0.2.11:5555");
     }
 
@@ -525,14 +561,20 @@ preferred_transport = "wireless"
             "mdns_wifi",
             Some("SYNTH_SERIAL_001"),
         )];
-        let r = resolve_alias_candidate(&cfg, "work", &targets).unwrap().unwrap();
+        let r = resolve_alias_candidate(&cfg, "work", &targets)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.transport, "mdns_wifi");
     }
 
     #[test]
     fn unknown_alias_is_none_and_missing_target_errors() {
         let cfg = parse_fleet_toml(SAMPLE).unwrap();
-        assert!(resolve_alias_candidate(&cfg, "SYNTH_SERIAL_001", &[]).unwrap().is_none());
+        assert!(
+            resolve_alias_candidate(&cfg, "SYNTH_SERIAL_001", &[])
+                .unwrap()
+                .is_none()
+        );
         let err = resolve_alias_candidate(&cfg, "work", &[]).unwrap_err();
         assert_eq!(err.code(), "DEVICE_NOT_FOUND");
     }
@@ -540,7 +582,11 @@ preferred_transport = "wireless"
     #[test]
     fn reverse_alias_maps_live_endpoint_to_profile() {
         let cfg = parse_fleet_toml(SAMPLE).unwrap();
-        let mdns = live("adb-SYNTH_SERIAL_001._adb-tls-connect._tcp", "mdns_wifi", Some("SYNTH_SERIAL_001"));
+        let mdns = live(
+            "adb-SYNTH_SERIAL_001._adb-tls-connect._tcp",
+            "mdns_wifi",
+            Some("SYNTH_SERIAL_001"),
+        );
         let r = reverse_alias_for_live(&cfg, &mdns).unwrap();
         assert_eq!(r.alias, "work");
         assert_eq!(r.configured_serial, "SYNTH_SERIAL_001");
@@ -558,11 +604,24 @@ preferred_transport = "wireless"
             live("192.0.2.10:5555", "wireless", Some("SYNTH_SERIAL_001")),
             live("SYNTH_SERIAL_002", "usb", Some("SYNTH_SERIAL_002")),
         ];
-        let out = resolve_fleet_targets(&cfg, &["work".into(), "SYNTH_SERIAL_002".into()], &targets).unwrap();
-        assert_eq!(out, vec!["192.0.2.10:5555".to_string(), "SYNTH_SERIAL_002".to_string()]);
+        let out =
+            resolve_fleet_targets(&cfg, &["work".into(), "SYNTH_SERIAL_002".into()], &targets)
+                .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "192.0.2.10:5555".to_string(),
+                "SYNTH_SERIAL_002".to_string()
+            ]
+        );
         let by_phys = resolve_fleet_targets(&cfg, &["SYNTH_SERIAL_001".into()], &targets).unwrap();
         assert_eq!(by_phys, vec!["192.0.2.10:5555".to_string()]);
-        let dedup = resolve_fleet_targets(&cfg, &["work".into(), "work".into(), "192.0.2.10:5555".into()], &targets).unwrap();
+        let dedup = resolve_fleet_targets(
+            &cfg,
+            &["work".into(), "work".into(), "192.0.2.10:5555".into()],
+            &targets,
+        )
+        .unwrap();
         assert_eq!(dedup.len(), 1);
     }
 
@@ -572,10 +631,16 @@ preferred_transport = "wireless"
         let targets = vec![live("SYNTH_SERIAL_002", "usb", Some("SYNTH_SERIAL_002"))];
         let err = resolve_fleet_targets(&cfg, &["work".into()], &targets).unwrap_err();
         assert_eq!(err.code(), "DEVICE_NOT_FOUND");
-        let err = resolve_fleet_targets(&cfg, &["lab".into(), "SYNTH_MISSING".into()], &targets).unwrap_err();
+        let err = resolve_fleet_targets(&cfg, &["lab".into(), "SYNTH_MISSING".into()], &targets)
+            .unwrap_err();
         assert_eq!(err.code(), "DEVICE_NOT_FOUND");
         assert!(err.to_string().contains("SYNTH_MISSING"));
-        assert_eq!(resolve_fleet_targets(&cfg, &[], &targets).unwrap_err().code(), "INVALID_PARAMS");
+        assert_eq!(
+            resolve_fleet_targets(&cfg, &[], &targets)
+                .unwrap_err()
+                .code(),
+            "INVALID_PARAMS"
+        );
     }
 
     #[test]
@@ -587,7 +652,10 @@ preferred_transport = "wireless"
         // const, its assertions, and doc comments — never as a shell invocation.
         let src = include_str!("fleet_config.rs");
         let mentions = src.matches("kill-server").count();
-        assert!(mentions <= 6, "fleet_config mentions kill-server {mentions}x; only docs/const/asserts allowed");
+        assert!(
+            mentions <= 6,
+            "fleet_config mentions kill-server {mentions}x; only docs/const/asserts allowed"
+        );
         assert!(!src.contains(".arg(\"kill-server\")"));
     }
 
@@ -596,5 +664,73 @@ preferred_transport = "wireless"
         // SAFETY of env mutation is avoided: just check the explicit override wins.
         let p = fleet_config_path(Some(Path::new("/tmp/synth-fleet.toml")));
         assert_eq!(p, PathBuf::from("/tmp/synth-fleet.toml"));
+    }
+
+    #[test]
+    fn resolve_fleet_targets_handles_empty_blank_dup_and_unresolved() {
+        let cfg = parse_fleet_toml(SAMPLE).unwrap();
+        let live = vec![
+            LiveTarget {
+                serial: "SYNTH_SERIAL_001".into(),
+                transport: "usb".into(),
+                physical_serial: None,
+            },
+            LiveTarget {
+                serial: "192.168.1.50:5555".into(),
+                transport: "wireless".into(),
+                physical_serial: Some("SYNTH_SERIAL_002".into()),
+            },
+        ];
+        // Empty candidate list -> explicit error, never silent empty success.
+        let err = resolve_fleet_targets(&cfg, &[], &live).unwrap_err();
+        assert_eq!(err.code(), "INVALID_PARAMS");
+        // All-blank candidates -> same explicit error.
+        let err = resolve_fleet_targets(&cfg, &["  ".into(), "".into()], &live).unwrap_err();
+        assert_eq!(err.code(), "INVALID_PARAMS");
+        // Alias + literal serial + duplicates + blanks dedup in request order.
+        let out = resolve_fleet_targets(
+            &cfg,
+            &[
+                "work".into(),
+                "  ".into(),
+                "SYNTH_SERIAL_001".into(),
+                "work".into(),
+                "lab".into(),
+            ],
+            &live,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "SYNTH_SERIAL_001".to_string(),
+                "192.168.1.50:5555".to_string()
+            ]
+        );
+        // Unresolved literal -> DEVICE_NOT_FOUND.
+        let err = resolve_fleet_targets(&cfg, &["NOPE-404".into()], &live).unwrap_err();
+        assert_eq!(err.code(), "DEVICE_NOT_FOUND");
+        // Configured alias with no live match -> DEVICE_NOT_FOUND (not panic).
+        let empty_live: Vec<LiveTarget> = Vec::new();
+        let err = resolve_fleet_targets(&cfg, &["work".into()], &empty_live).unwrap_err();
+        assert_eq!(err.code(), "DEVICE_NOT_FOUND");
+    }
+
+    #[test]
+    fn parse_fleet_toml_rejects_malformed_sections_without_panic() {
+        // Key outside any section.
+        assert!(parse_fleet_toml("serial = \"X\"").is_err());
+        // Unquoted value.
+        assert!(parse_fleet_toml("[devices.a]\nserial = X\n").is_err());
+        // Bad preferred_transport.
+        assert!(
+            parse_fleet_toml("[devices.a]\nserial = \"S\"\npreferred_transport = \"satellite\"")
+                .is_err()
+        );
+        // Empty alias section header.
+        assert!(parse_fleet_toml("[devices.]\nserial = \"S\"").is_err());
+        // Valid minimal doc still parses.
+        let cfg = parse_fleet_toml("[devices.a]\nserial = \"SYNTH\"").unwrap();
+        assert_eq!(cfg.profile("a").unwrap().serial, "SYNTH");
     }
 }

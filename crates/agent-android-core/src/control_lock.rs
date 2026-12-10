@@ -127,14 +127,14 @@ impl LockCoordinator {
 
     fn register(&self, dir: &Path, waiter: Arc<LockWaiter>) {
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(key).or_default().push_back(waiter);
     }
 
     fn unregister(&self, dir: &Path, waiter: &Arc<LockWaiter>) {
         waiter.active.store(false, Ordering::Release);
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(q) = map.get_mut(&key) {
             q.retain(|w| !Arc::ptr_eq(w, waiter) && w.active.load(Ordering::Acquire));
             if q.is_empty() {
@@ -145,7 +145,7 @@ impl LockCoordinator {
 
     fn is_head(&self, dir: &Path, waiter: &Arc<LockWaiter>) -> bool {
         let key = Self::norm(dir);
-        let mut map = self.waiters.lock().unwrap();
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let Some(q) = map.get_mut(&key) else {
             return true;
         };
@@ -168,7 +168,7 @@ impl LockCoordinator {
     fn notify_next(&self, dir: &Path) {
         let key = Self::norm(dir);
         let target = {
-            let mut map = self.waiters.lock().unwrap();
+            let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             let Some(q) = map.get_mut(&key) else {
                 return;
             };
@@ -604,7 +604,12 @@ impl ControlLock {
                     control_epoch: cur_epoch,
                 });
             }
-            let (owner_str, reason_str, ttl_val) = acquire_meta.unwrap();
+            let (owner_str, reason_str, ttl_val) = acquire_meta.ok_or_else(|| {
+                CoreError::coded(
+                    "INVALID_PARAMS",
+                    "acquire/refresh requires session_key, owner, reason and ttl parameters.",
+                )
+            })?;
             if op == "acquire" {
                 // Coexist with external consumers: fail closed if a live external
                 // holder owns the per-device lock file. Orphan cleanup is atomic.
@@ -1145,7 +1150,13 @@ impl ControlLock {
                 ));
             }
         }
-        Ok(Self::to_public(Some(&active), caller_hash.as_deref()).unwrap())
+        Self::to_public(Some(&active), caller_hash.as_deref()).ok_or_else(|| {
+            CoreError::epoch_mismatch(
+                expected_epoch,
+                active.epoch,
+                "Control epoch mismatch: active lease could not be projected to a public lease.",
+            )
+        })
     }
 }
 
@@ -1159,7 +1170,11 @@ pub struct KeepAwakeManager {
 
 impl KeepAwakeManager {
     pub fn is_active(&self) -> bool {
-        !self.snapshots.lock().unwrap().is_empty()
+        !self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub fn record_snapshot(
@@ -1168,13 +1183,13 @@ impl KeepAwakeManager {
         orig_stay_on: Option<String>,
         orig_timeout: Option<String>,
     ) {
-        let mut map = self.snapshots.lock().unwrap();
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(serial.to_string())
             .or_insert((orig_stay_on, orig_timeout));
     }
 
     pub fn take_all(&self) -> Vec<(String, Option<String>, Option<String>)> {
-        let mut map = self.snapshots.lock().unwrap();
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         map.drain().map(|(s, (a, b))| (s, a, b)).collect()
     }
 }
@@ -1246,12 +1261,10 @@ pub fn external_lock_status(path: &Path) -> ExternalLockStatus {
     let mypid = std::process::id();
     let holder = read_lock_pid(path);
     #[cfg(unix)]
-    let mode = std::fs::metadata(path)
-        .ok()
-        .map(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.permissions().mode() & 0o777
-        });
+    let mode = std::fs::metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    });
     #[cfg(not(unix))]
     let mode: Option<u32> = None;
     ExternalLockStatus {
@@ -1302,7 +1315,10 @@ impl ExternalDeviceLock {
         if holder == std::process::id() {
             return Err(CoreError::coded(
                 "EXTERNAL_LOCK_HELD",
-                format!("External lock {} is already held by this process.", path.display()),
+                format!(
+                    "External lock {} is already held by this process.",
+                    path.display()
+                ),
             ));
         }
         match pid_liveness(holder) {
@@ -1322,14 +1338,20 @@ impl ExternalDeviceLock {
                             let _ = std::fs::rename(&aside, path);
                             return Err(CoreError::coded(
                                 "EXTERNAL_LOCK_HELD",
-                                format!("External lock {} changed during reclaim; refusing.", path.display()),
+                                format!(
+                                    "External lock {} changed during reclaim; refusing.",
+                                    path.display()
+                                ),
                             ));
                         }
                     }
                     Err(_) => {
                         return Err(CoreError::coded(
                             "EXTERNAL_LOCK_HELD",
-                            format!("Could not atomically reclaim dead external lock {}.", path.display()),
+                            format!(
+                                "Could not atomically reclaim dead external lock {}.",
+                                path.display()
+                            ),
                         ));
                     }
                 }
@@ -1361,6 +1383,15 @@ impl ExternalDeviceLock {
         writeln!(f, "{pid}")?;
         f.sync_all()?;
         drop(f);
+        // Close the empty-file race window: a concurrent same-process
+        // contender that observes the file between create_new and the pid
+        // write previously saw "unreadable ownership" and then, after the
+        // writer finished, could reclaim it as an orphan. Re-read our own
+        // pid once; if another writer has displaced us, fail closed so
+        // exactly one `create_new` winner is ever reported.
+        if read_lock_pid(path) != Some(pid) {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1657,15 +1688,22 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("adb-race.lock");
         let wins = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        // Hold every acquired guard until all contenders have attempted, so a
+        // winner releasing early cannot legitimately admit a second winner
+        // (the previous version raced guard-drop against late attempts).
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let mut handles = Vec::new();
         for _ in 0..8 {
             let pp = p.clone();
             let w = wins.clone();
+            let b = barrier.clone();
             handles.push(std::thread::spawn(move || {
-                if ExternalDeviceLock::acquire(&pp).is_ok() {
+                let guard = ExternalDeviceLock::acquire(&pp).ok().map(|(g, _)| g);
+                if guard.is_some() {
                     w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                b.wait();
+                drop(guard);
             }));
         }
         for h in handles {
@@ -1679,14 +1717,15 @@ mod tests {
     fn control_lock_external_path_acquire_release_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         let ext = tmp.path().join("adb-SYNTH_SERIAL_001.lock");
-        let lock = ControlLock::in_dir(tmp.path().join("ctl"))
-            .with_external_lock_path(Some(ext.clone()));
+        let lock =
+            ControlLock::in_dir(tmp.path().join("ctl")).with_external_lock_path(Some(ext.clone()));
         let r = lock
             .change("acquire", Some("sess-a"), Some("A"), Some("qa"), Some(60))
             .unwrap();
         assert!(r.ok);
         assert!(ext.exists());
-        lock.change("release", Some("sess-a"), None, None, None).unwrap();
+        lock.change("release", Some("sess-a"), None, None, None)
+            .unwrap();
         assert!(!ext.exists());
     }
 }

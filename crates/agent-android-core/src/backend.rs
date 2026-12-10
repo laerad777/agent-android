@@ -144,7 +144,8 @@ pub fn normalize_uri_scheme(raw: &str) -> String {
 /// Validate a resolved Android component name (`pkg/cls` without whitespace or error text).
 pub fn is_valid_android_component(candidate: &str) -> bool {
     static COMP_RE: OnceLock<Regex> = OnceLock::new();
-    let re = COMP_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+$").unwrap());
+    let re =
+        COMP_RE.get_or_init(|| crate::error::static_regex(r"^[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+$"));
     re.is_match(candidate.trim())
 }
 
@@ -1221,14 +1222,26 @@ impl AdbBackend {
     pub fn attach_scrcpy_stream(&self, serial: impl Into<String>, client: Arc<ScrcpyStreamClient>) {
         let key = serial.into();
         let codec = video_codec_from_meta_name(&client.meta().codec);
-        self.scrcpy_failed.lock().unwrap().remove(&key);
-        self.scrcpy_frame_barriers.lock().unwrap().remove(&key);
-        self.scrcpy_attached.lock().unwrap().insert(key.clone());
+        self.scrcpy_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.scrcpy_frame_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.scrcpy_attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         self.scrcpy_stream_configs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), (codec, HardwareDecoderPreference::Auto, None));
-        self.scrcpy_streams.lock().unwrap().insert(key, client);
+        self.scrcpy_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, client);
     }
 
     /// Attach an already-connected `HelperVideoClient` (Channel B) for `serial`.
@@ -1238,8 +1251,14 @@ impl AdbBackend {
         client: Arc<HelperVideoClient>,
     ) {
         let key = serial.into();
-        self.helper_video_failed.lock().unwrap().remove(&key);
-        self.helper_video_barriers.lock().unwrap().remove(&key);
+        self.helper_video_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.helper_video_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         let displaced = { self.helper_videos.lock().await.insert(key, client) };
         if let Some(old) = displaced {
             old.close().await;
@@ -1270,7 +1289,7 @@ impl AdbBackend {
         });
         self.helper_capabilities_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(serial.to_string(), entry);
     }
 
@@ -1279,7 +1298,10 @@ impl AdbBackend {
     /// `scrcpy-server.jar` stream is active.
     pub async fn ensure_helper_video_stream(&self, serial: &str) -> Option<Arc<HelperVideoClient>> {
         let start_lock = {
-            let mut locks = self.helper_video_start_locks.lock().unwrap();
+            let mut locks = self
+                .helper_video_start_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             Arc::clone(
                 locks
                     .entry(serial.to_string())
@@ -1294,13 +1316,19 @@ impl AdbBackend {
                 return Some(existing);
             }
             let removed = { self.helper_videos.lock().await.remove(serial) };
-            self.helper_video_barriers.lock().unwrap().remove(serial);
+            self.helper_video_barriers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(serial);
             if let Some(dead) = removed {
                 dead.close().await;
             }
         }
         {
-            let mut failed = self.helper_video_failed.lock().unwrap();
+            let mut failed = self
+                .helper_video_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(&failed_at) = failed.get(serial) {
                 if failed_at.elapsed() < SCRCPY_RETRY_COOLDOWN {
                     return None;
@@ -1319,7 +1347,7 @@ impl AdbBackend {
             {
                 self.helper_video_failed
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(serial.to_string(), Instant::now());
                 return None;
             }
@@ -1337,7 +1365,7 @@ impl AdbBackend {
         else {
             self.helper_video_failed
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(serial.to_string(), Instant::now());
             return None;
         };
@@ -1351,7 +1379,7 @@ impl AdbBackend {
             let _ = helper.video_stream_stop(Duration::from_secs(2)).await;
             self.helper_video_failed
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(serial.to_string(), Instant::now());
             return None;
         };
@@ -1368,14 +1396,17 @@ impl AdbBackend {
             let _ = helper.video_stream_stop(Duration::from_secs(2)).await;
             self.helper_video_failed
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(serial.to_string(), Instant::now());
             return None;
         };
         match HelperVideoClient::from_stream(stream, &secret, Duration::from_secs(5)).await {
             Ok(client) => {
                 let arc = Arc::new(client.with_control(helper));
-                self.helper_video_barriers.lock().unwrap().remove(serial);
+                self.helper_video_barriers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(serial);
                 let displaced = {
                     self.helper_videos
                         .lock()
@@ -1391,7 +1422,7 @@ impl AdbBackend {
                 let _ = helper.video_stream_stop(Duration::from_secs(2)).await;
                 self.helper_video_failed
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(serial.to_string(), Instant::now());
                 None
             }
@@ -1433,7 +1464,10 @@ impl AdbBackend {
         });
         let slot_key = scrcpy_slot_key(serial, is_camera);
         let start_lock = {
-            let mut locks = self.scrcpy_start_locks.lock().unwrap();
+            let mut locks = self
+                .scrcpy_start_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             Arc::clone(
                 locks
                     .entry(slot_key.clone())
@@ -1445,8 +1479,14 @@ impl AdbBackend {
         let want_key =
             requested_opts.map(|o| (o.effective_codec(), o.decoder_preference, o.camera.clone()));
         let existing_candidate = {
-            let mut streams = self.scrcpy_streams.lock().unwrap();
-            let mut configs = self.scrcpy_stream_configs.lock().unwrap();
+            let mut streams = self
+                .scrcpy_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut configs = self
+                .scrcpy_stream_configs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = streams.get(&slot_key).cloned() {
                 let matches = match (&want_key, configs.get(&slot_key)) {
                     (None, Some((_, _, cam))) => cam.is_none() == !is_camera,
@@ -1458,7 +1498,10 @@ impl AdbBackend {
                     (Some(existing), None)
                 } else {
                     configs.remove(&slot_key);
-                    self.scrcpy_frame_barriers.lock().unwrap().remove(&slot_key);
+                    self.scrcpy_frame_barriers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&slot_key);
                     (None, streams.remove(&slot_key))
                 }
             } else {
@@ -1468,7 +1511,11 @@ impl AdbBackend {
         let (matched_stream, mut stale_stream) = existing_candidate;
         let mut dead_without_frames = false;
         if let Some(existing) = matched_stream {
-            let is_attached = self.scrcpy_attached.lock().unwrap().contains(&slot_key);
+            let is_attached = self
+                .scrcpy_attached
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&slot_key);
             let stream_closed = existing.nalu_metrics().closed;
             let st = if !is_attached {
                 Some(existing.stats().await)
@@ -1485,10 +1532,19 @@ impl AdbBackend {
             }
             dead_without_frames = st.as_ref().is_some_and(|s| s.frames_decoded == 0);
             let removed = {
-                let mut streams = self.scrcpy_streams.lock().unwrap();
-                let mut configs = self.scrcpy_stream_configs.lock().unwrap();
+                let mut streams = self
+                    .scrcpy_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut configs = self
+                    .scrcpy_stream_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 configs.remove(&slot_key);
-                self.scrcpy_frame_barriers.lock().unwrap().remove(&slot_key);
+                self.scrcpy_frame_barriers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&slot_key);
                 streams.remove(&slot_key)
             };
             stale_stream = removed.or(Some(existing));
@@ -1504,7 +1560,7 @@ impl AdbBackend {
             // relaunching and crashing the OEM encoder on every capture call.
             self.scrcpy_failed
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(slot_key, (Instant::now(), SCRCPY_CRASH_COOLDOWN));
             return None;
         }
@@ -1512,7 +1568,7 @@ impl AdbBackend {
             return None;
         }
         if want_key.is_none() {
-            let mut failed = self.scrcpy_failed.lock().unwrap();
+            let mut failed = self.scrcpy_failed.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&(failed_at, cooldown)) = failed.get(&slot_key) {
                 if failed_at.elapsed() < cooldown {
                     return None;
@@ -1534,9 +1590,18 @@ impl AdbBackend {
             Ok(client) => {
                 let arc = Arc::new(client);
                 let displaced = {
-                    let mut streams = self.scrcpy_streams.lock().unwrap();
-                    let mut configs = self.scrcpy_stream_configs.lock().unwrap();
-                    self.scrcpy_frame_barriers.lock().unwrap().remove(&slot_key);
+                    let mut streams = self
+                        .scrcpy_streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut configs = self
+                        .scrcpy_stream_configs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    self.scrcpy_frame_barriers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&slot_key);
                     configs.insert(slot_key.clone(), active_key);
                     streams.insert(slot_key, Arc::clone(&arc))
                 };
@@ -1550,7 +1615,7 @@ impl AdbBackend {
             Err(_) => {
                 self.scrcpy_failed
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(slot_key, (Instant::now(), SCRCPY_RETRY_COOLDOWN));
                 None
             }
@@ -1560,18 +1625,30 @@ impl AdbBackend {
     /// Evict a dead `scrcpy` stream from the active map and optionally place `slot_key` into
     /// retry cooldown so subsequent captures immediately use Helper Channel B without thrashing.
     fn evict_dead_scrcpy_stream(&self, slot_key: &str, record_cooldown: bool) {
-        let mut streams = self.scrcpy_streams.lock().unwrap();
-        let mut configs = self.scrcpy_stream_configs.lock().unwrap();
+        let mut streams = self
+            .scrcpy_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut configs = self
+            .scrcpy_stream_configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         configs.remove(slot_key);
-        self.scrcpy_frame_barriers.lock().unwrap().remove(slot_key);
+        self.scrcpy_frame_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(slot_key);
         streams.remove(slot_key);
         drop(configs);
         drop(streams);
         if record_cooldown {
-            self.scrcpy_failed.lock().unwrap().insert(
-                slot_key.to_string(),
-                (Instant::now(), SCRCPY_CRASH_COOLDOWN),
-            );
+            self.scrcpy_failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    slot_key.to_string(),
+                    (Instant::now(), SCRCPY_CRASH_COOLDOWN),
+                );
         }
     }
 
@@ -1585,7 +1662,10 @@ impl AdbBackend {
             return None;
         }
         {
-            let mut breakers = self.helper_breakers.lock().unwrap();
+            let mut breakers = self
+                .helper_breakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let cb = breakers.entry(serial.to_string()).or_default();
             if !cb.allow_attempt() {
                 return None;
@@ -1603,14 +1683,17 @@ impl AdbBackend {
 
     fn record_helper_success(&self, serial: &str, helper: &HelperDexClient) {
         {
-            let mut breakers = self.helper_breakers.lock().unwrap();
+            let mut breakers = self
+                .helper_breakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(cb) = breakers.get_mut(serial) {
                 cb.record_success();
             }
         }
         self.helper_timings_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(serial.to_string(), helper.startup_timings());
     }
 
@@ -1622,21 +1705,27 @@ impl AdbBackend {
         if let Some(ref h) = broken {
             self.helper_timings_cache
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(serial.to_string(), h.startup_timings());
         }
         let video = { self.helper_videos.lock().await.remove(serial) };
         let ifs = { self.input_fast_clients.lock().await.remove(serial) };
         let fast_slot = { self.helper_fast_clients.lock().await.remove(serial) };
-        self.helper_video_barriers.lock().unwrap().remove(serial);
-        self.helper_fast_unsupported.lock().unwrap().remove(serial);
+        self.helper_video_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(serial);
+        self.helper_fast_unsupported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(serial);
         self.helper_capabilities_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(serial);
         self.uhid_created
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|(s, _)| s != serial);
 
         if let Some(video) = video {
@@ -1658,7 +1747,10 @@ impl AdbBackend {
         let trippable = is_helper_trippable_error(err);
         if trippable {
             {
-                let mut breakers = self.helper_breakers.lock().unwrap();
+                let mut breakers = self
+                    .helper_breakers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let cb = breakers.entry(serial.to_string()).or_default();
                 cb.record_failure(err.code(), watchdog, &err.to_string());
             }
@@ -1681,7 +1773,7 @@ impl AdbBackend {
                 pid = Some(first.to_string());
             }
         }
-        let mut trackers = self.adbd_pids.lock().unwrap();
+        let mut trackers = self.adbd_pids.lock().unwrap_or_else(|e| e.into_inner());
         trackers.entry(serial.to_string()).or_default().observe(pid)
     }
 
@@ -1696,7 +1788,11 @@ impl AdbBackend {
     /// is absent, always preserving `dumpsys window windows` so `FLAG_SECURE` / `mSecure=true`
     /// window flags are never lost on Android 14–16.
     async fn windows_and_displays_dumpsys(&self, serial: &str) -> String {
-        let known_silent = self.window_windows_silent.lock().unwrap().contains(serial);
+        let known_silent = self
+            .window_windows_silent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(serial);
         if known_silent {
             let (windows_out, displays_out) = tokio::join!(
                 self.shell_optional(serial, &["dumpsys", "window", "windows"], 6),
@@ -1721,7 +1817,7 @@ impl AdbBackend {
                 if displays_out.contains("mCurrentFocus=") {
                     self.window_windows_silent
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(serial.to_string());
                 }
                 return format!("{windows_out}\n{displays_out}");
@@ -2229,7 +2325,12 @@ impl AdbBackend {
             && display_id.is_none()
             && matches!(method.as_str(), "auto" | "pasteboard")
         {
-            let active_stream = self.scrcpy_streams.lock().unwrap().get(&target).cloned();
+            let active_stream = self
+                .scrcpy_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&target)
+                .cloned();
             if let Some(stream) = active_stream {
                 if stream.control_enabled() {
                     let prev_clip = stream.latest_clipboard().await;
@@ -2768,7 +2869,10 @@ impl AdbBackend {
     /// offline loopback tests without a physical device).
     pub async fn attach_helper_client(&self, serial: impl Into<String>, client: HelperDexClient) {
         let key = serial.into();
-        self.helper_fast_unsupported.lock().unwrap().remove(&key);
+        self.helper_fast_unsupported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         self.helper_fast_clients.lock().await.remove(&key);
         self.helpers.lock().await.insert(key, client);
     }
@@ -2785,7 +2889,7 @@ impl AdbBackend {
         if self
             .helper_fast_unsupported
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(target)
         {
             return FastAttempt::Unavailable("FAST_MODE_UNSUPPORTED".into());
@@ -2823,7 +2927,7 @@ impl AdbBackend {
                     if err.code() == "FAST_MODE_UNSUPPORTED" {
                         self.helper_fast_unsupported
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .insert(target.to_string());
                     }
                     return FastAttempt::Unavailable(err.code().to_string());
@@ -3592,7 +3696,11 @@ impl AndroidBackend for AdbBackend {
                 .await
             {
                 let slot_key = scrcpy_slot_key(&target, is_camera_request);
-                let barrier = self.scrcpy_frame_barriers.lock().unwrap().remove(&slot_key);
+                let barrier = self
+                    .scrcpy_frame_barriers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&slot_key);
                 let frame = if let Some(min_seq) = barrier {
                     let first = stream
                         .latest_frame_after(min_seq, Duration::from_millis(350))
@@ -3660,7 +3768,11 @@ impl AndroidBackend for AdbBackend {
         // 2b. Helper DEX v4 Channel B live H.264 stream fallback (zero external scrcpy JAR required)
         if !secure_state.capture_blocked {
             if let Some(video) = self.ensure_helper_video_stream(&target).await {
-                let barrier = self.helper_video_barriers.lock().unwrap().remove(&target);
+                let barrier = self
+                    .helper_video_barriers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&target);
                 let frame = if let Some(min_seq) = barrier {
                     let first = video
                         .latest_frame_after(min_seq, Duration::from_millis(350))
@@ -3767,7 +3879,13 @@ impl AndroidBackend for AdbBackend {
                 Err(err) => return Err(CoreError::Protocol(err)),
             }
         }
-        Ok(last_capture.expect("loop returns or populates last_capture"))
+        match last_capture {
+            Some(cap) => Ok(cap),
+            None => Err(CoreError::coded(
+                "SCREENCAP_UNAVAILABLE",
+                "Screen capture produced no frame after retry attempts.",
+            )),
+        }
     }
 
     async fn capture_screen_fast(
@@ -3793,7 +3911,11 @@ impl AndroidBackend for AdbBackend {
         // 1. Live `scrcpy` H.264 stream zero-PNG RGB24 fast path
         if let Some(stream) = self.ensure_scrcpy_stream_with_options(&target, None).await {
             let slot_key = scrcpy_slot_key(&target, false);
-            let barrier = self.scrcpy_frame_barriers.lock().unwrap().remove(&slot_key);
+            let barrier = self
+                .scrcpy_frame_barriers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&slot_key);
             let frame = if let Some(min_seq) = barrier {
                 let first = stream
                     .latest_frame_rgb_after(min_seq, Duration::from_millis(350))
@@ -3838,7 +3960,11 @@ impl AndroidBackend for AdbBackend {
 
         // 2. Helper DEX Channel B zero-PNG RGB24 fast path
         if let Some(video) = self.ensure_helper_video_stream(&target).await {
-            let barrier = self.helper_video_barriers.lock().unwrap().remove(&target);
+            let barrier = self
+                .helper_video_barriers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&target);
             let frame = if let Some(min_seq) = barrier {
                 let first = video
                     .latest_frame_rgb_after(min_seq, Duration::from_millis(350))
@@ -4722,7 +4848,7 @@ impl AndroidBackend for AdbBackend {
         let already_created = self
             .uhid_created
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(&(target.clone(), uhid_id));
         if !already_created {
             if let Err(err) = helper
@@ -4752,7 +4878,7 @@ impl AndroidBackend for AdbBackend {
             }
             self.uhid_created
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert((target.clone(), uhid_id));
         }
 
@@ -4799,7 +4925,7 @@ impl AndroidBackend for AdbBackend {
             let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
             self.uhid_created
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&(target.clone(), uhid_id));
         }
         send_res?;
@@ -4843,7 +4969,7 @@ impl AndroidBackend for AdbBackend {
         let already_created = self
             .uhid_created
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(&(target.clone(), uhid_id));
         if !already_created {
             if let Err(err) = helper
@@ -4874,7 +5000,7 @@ impl AndroidBackend for AdbBackend {
             }
             self.uhid_created
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert((target.clone(), uhid_id));
         }
         let report = build_mouse_report(buttons, dx, dy, wheel, pan);
@@ -4904,7 +5030,7 @@ impl AndroidBackend for AdbBackend {
             let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
             self.uhid_created
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&(target.clone(), uhid_id));
         }
         send_res?;
@@ -5411,18 +5537,24 @@ impl AndroidBackend for AdbBackend {
         let Ok(target) = self.resolve_serial(serial).await else {
             return;
         };
-        if let Some(stream) = self.scrcpy_streams.lock().unwrap().get(&target).cloned() {
+        if let Some(stream) = self
+            .scrcpy_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&target)
+            .cloned()
+        {
             let seq = stream.latest_frame_seq();
             self.scrcpy_frame_barriers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(target.clone(), seq);
         }
         if let Some(video) = self.helper_videos.lock().await.get(&target).cloned() {
             let seq = video.latest_frame_seq();
             self.helper_video_barriers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(target, seq);
         }
     }
@@ -5841,7 +5973,7 @@ impl AndroidBackend for AdbBackend {
         if let Some(cached) = self
             .helper_capabilities_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&target)
             .cloned()
         {
@@ -5854,7 +5986,7 @@ impl AndroidBackend for AdbBackend {
                 self.cache_helper_ping_capabilities(&target, &val);
                 self.helper_capabilities_cache
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&target)
                     .cloned()
             }
@@ -5881,13 +6013,13 @@ impl AndroidBackend for AdbBackend {
         let timings = self
             .helper_timings_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&target)
             .cloned();
         let breaker = self
             .helper_breakers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&target)
             .map(HelperCircuitBreaker::snapshot)
             .unwrap_or_else(|| HelperCircuitBreaker::default().snapshot());
@@ -6150,14 +6282,14 @@ impl AndroidBackend for AdbBackend {
         let active_streams = self
             .scrcpy_streams
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|s| !s.nalu_metrics().closed)
             .count();
         let cached_caps = self
             .helper_capabilities_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .next()
             .cloned();
@@ -6298,7 +6430,7 @@ impl AndroidBackend for AdbBackend {
     async fn release_all_inputs(&self, serial: Option<&str>) -> CoreResult<()> {
         let target = self.resolve_serial(serial).await?;
         let cached_uhid: Vec<u32> = {
-            let mut set = self.uhid_created.lock().unwrap();
+            let mut set = self.uhid_created.lock().unwrap_or_else(|e| e.into_inner());
             let ids: Vec<u32> = set
                 .iter()
                 .filter(|(s, _)| s == &target)
@@ -6328,7 +6460,12 @@ impl AndroidBackend for AdbBackend {
     }
 
     async fn close(&self) {
-        let cached_uhid: Vec<(String, u32)> = self.uhid_created.lock().unwrap().drain().collect();
+        let cached_uhid: Vec<(String, u32)> = self
+            .uhid_created
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
         if !cached_uhid.is_empty() {
             let helper_pairs: Vec<(HelperDexClient, u32)> = {
                 let helpers = self.helpers.lock().await;
@@ -6344,12 +6481,32 @@ impl AndroidBackend for AdbBackend {
             }
         }
 
-        let streams: Vec<_> = self.scrcpy_streams.lock().unwrap().drain().collect();
-        self.scrcpy_stream_configs.lock().unwrap().clear();
-        self.scrcpy_attached.lock().unwrap().clear();
-        self.scrcpy_failed.lock().unwrap().clear();
-        self.scrcpy_frame_barriers.lock().unwrap().clear();
-        self.scrcpy_start_locks.lock().unwrap().clear();
+        let streams: Vec<_> = self
+            .scrcpy_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        self.scrcpy_stream_configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.scrcpy_attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.scrcpy_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.scrcpy_frame_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.scrcpy_start_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for (_, stream) in streams {
             if let Ok(owned) = Arc::try_unwrap(stream) {
                 owned.close().await;
@@ -6357,9 +6514,18 @@ impl AndroidBackend for AdbBackend {
         }
 
         let videos: Vec<_> = self.helper_videos.lock().await.drain().collect();
-        self.helper_video_failed.lock().unwrap().clear();
-        self.helper_video_barriers.lock().unwrap().clear();
-        self.helper_video_start_locks.lock().unwrap().clear();
+        self.helper_video_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.helper_video_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.helper_video_start_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for (_, video) in videos {
             video.close().await;
         }
@@ -6372,7 +6538,10 @@ impl AndroidBackend for AdbBackend {
         for (_, slot) in fast_slots {
             slot.client.close().await;
         }
-        self.helper_fast_unsupported.lock().unwrap().clear();
+        self.helper_fast_unsupported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         let snaps: Vec<_> = self.rotation_snapshots.lock().await.drain().collect();
         for (serial, (accel, rot)) in snaps {
@@ -6404,7 +6573,10 @@ impl AndroidBackend for AdbBackend {
             let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
             helper.close().await;
         }
-        self.helper_capabilities_cache.lock().unwrap().clear();
+        self.helper_capabilities_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     async fn video_mpa_channel(
@@ -6567,11 +6739,11 @@ impl MockAndroidBackend {
         &self,
         channel: Arc<agent_android_protocol::mpa_pipe::MpaChannel>,
     ) {
-        *self.video_channel.lock().unwrap() = Some(channel);
+        *self.video_channel.lock().unwrap_or_else(|e| e.into_inner()) = Some(channel);
     }
 
     fn render_mock_png(&self) -> Vec<u8> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref custom) = st.mock_png_override {
             return custom.clone();
         }
@@ -6628,7 +6800,7 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = display_id {
             if let Some(&g) = st.vdisplay_geometries.get(&id) {
                 return Ok(g);
@@ -6638,7 +6810,12 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn get_foreground_state(&self, _serial: Option<&str>) -> CoreResult<ForegroundState> {
-        let fg = self.state.lock().unwrap().foreground_package.clone();
+        let fg = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .foreground_package
+            .clone();
         Ok(ForegroundState {
             primary_package: Some(fg.clone()),
             primary_activity: Some(format!("{fg}/.MainActivity")),
@@ -6650,7 +6827,11 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn get_flag_secure_state(&self, _serial: Option<&str>) -> CoreResult<FlagSecureState> {
-        let sec = self.state.lock().unwrap().flag_secure;
+        let sec = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flag_secure;
         Ok(FlagSecureState {
             flag_secure: sec,
             capture_blocked: sec,
@@ -6666,7 +6847,7 @@ impl AndroidBackend for MockAndroidBackend {
 
     async fn get_status(&self, serial: Option<&str>) -> CoreResult<DeviceStatus> {
         let target = self.resolve_serial(serial).await?;
-        let st = self.state.lock().unwrap().clone();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let fg = self.get_foreground_state(Some(&target)).await?;
         let fs = self.get_flag_secure_state(Some(&target)).await?;
         Ok(DeviceStatus {
@@ -6728,7 +6909,12 @@ impl AndroidBackend for MockAndroidBackend {
         query: Option<&str>,
         include_system: bool,
     ) -> CoreResult<Vec<AppInfo>> {
-        let custom = self.state.lock().unwrap().mock_installed_packages.clone();
+        let custom = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mock_installed_packages
+            .clone();
         let all = if custom.is_empty() {
             vec![
                 AppInfo {
@@ -6783,7 +6969,7 @@ impl AndroidBackend for MockAndroidBackend {
         display_id: Option<u32>,
         _timeout: Option<Duration>,
     ) -> CoreResult<ScreenCapture> {
-        let st = self.state.lock().unwrap().clone();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if st.flag_secure {
             return Ok(ScreenCapture {
                 png_bytes: Vec::new(),
@@ -6827,7 +7013,7 @@ impl AndroidBackend for MockAndroidBackend {
         _display_id: Option<u32>,
         _timeout: Option<Duration>,
     ) -> CoreResult<(AxDumpResult, Vec<String>)> {
-        let st = self.state.lock().unwrap().clone();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if st.mock_ax_fail {
             return Err(CoreError::coded(
                 "UIAUTOMATION_CONFLICT",
@@ -6906,7 +7092,7 @@ impl AndroidBackend for MockAndroidBackend {
             std::fs::create_dir_all(p)?;
         }
         let bytes: Vec<u8> = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(custom) = st.mock_device_files.get(remote_path) {
                 custom.clone()
             } else {
@@ -6961,7 +7147,11 @@ impl AndroidBackend for MockAndroidBackend {
             "hold_s": hold_s,
             "display_id": display_id.unwrap_or(0),
         });
-        self.state.lock().unwrap().action_log.push(ev.clone());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(ev.clone());
         Ok(ev)
     }
 
@@ -6984,7 +7174,11 @@ impl AndroidBackend for MockAndroidBackend {
             "duration_s": duration_s,
             "display_id": display_id.unwrap_or(0),
         });
-        self.state.lock().unwrap().action_log.push(ev.clone());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(ev.clone());
         Ok(ev)
     }
 
@@ -7011,7 +7205,7 @@ impl AndroidBackend for MockAndroidBackend {
             "hold_before_up_ms": hold_before_up_ms,
             "display_id": display_id.unwrap_or(0),
         });
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mock_slider_pct.is_some() {
             // Simulate closed-loop slider drag moving proportionally toward `x2` within any SeekBar bounds
             let xml_src = st.custom_ax_xml.as_deref().unwrap_or(MOCK_SETTINGS_XML);
@@ -7055,7 +7249,11 @@ impl AndroidBackend for MockAndroidBackend {
             "duration_s": duration_s,
             "display_id": display_id.unwrap_or(0),
         });
-        self.state.lock().unwrap().action_log.push(ev.clone());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(ev.clone());
         Ok(ev)
     }
 
@@ -7066,7 +7264,7 @@ impl AndroidBackend for MockAndroidBackend {
         display_id: Option<u32>,
         _serial: Option<&str>,
     ) -> CoreResult<Value> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mock_set_progress_fail {
             return Err(CoreError::coded(
                 "NO_PROGRESS_NODE",
@@ -7100,7 +7298,11 @@ impl AndroidBackend for MockAndroidBackend {
             "duration_ms": plan.duration_ms(),
             "display_id": plan.display_id.unwrap_or(0),
         });
-        self.state.lock().unwrap().action_log.push(ev.clone());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(ev.clone());
         Ok(ev)
     }
 
@@ -7109,7 +7311,7 @@ impl AndroidBackend for MockAndroidBackend {
         events: &[InputFastEvent],
         _serial: Option<&str>,
     ) -> CoreResult<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.action_log.push(json!({
             "action": "send_input_fast",
             "transport": "mock_input_fast",
@@ -7135,7 +7337,11 @@ impl AndroidBackend for MockAndroidBackend {
                 ),
             )
         })?;
-        let unavailable = self.state.lock().unwrap().mock_uhid_unavailable;
+        let unavailable = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mock_uhid_unavailable;
         if unavailable {
             let mut res = self
                 .press_key(stroke, serial, count, hold_s, display_id)
@@ -7158,7 +7364,11 @@ impl AndroidBackend for MockAndroidBackend {
             "count": count.clamp(1, 50),
             "uhid_fallback": false,
         });
-        self.state.lock().unwrap().action_log.push(ev.clone());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(ev.clone());
         Ok(ev)
     }
 
@@ -7172,7 +7382,7 @@ impl AndroidBackend for MockAndroidBackend {
         _display_id: Option<u32>,
         _serial: Option<&str>,
     ) -> CoreResult<Value> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mock_uhid_unavailable {
             return Err(CoreError::coded(
                 "UHID_UNAVAILABLE",
@@ -7199,7 +7409,7 @@ impl AndroidBackend for MockAndroidBackend {
         channels: u16,
         _serial: Option<&str>,
     ) -> CoreResult<(Vec<u8>, AudioFormat, u32)> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.mock_api_level < 30 {
             return Err(CoreError::coded(
                 "AUDIO_UNSUPPORTED",
@@ -7244,7 +7454,7 @@ impl AndroidBackend for MockAndroidBackend {
             "create" => {
                 self.state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .vdisplay_geometries
                     .insert(id, ScreenGeometry::new(width, height, dpi, 0));
                 json!({ "ok": true, "mock": true, "display_id": id, "width": width, "height": height, "dpi": dpi })
@@ -7256,7 +7466,11 @@ impl AndroidBackend for MockAndroidBackend {
             "park" => json!({ "ok": true, "mock": true, "display_id": id, "hidden": true }),
             "unpark" => json!({ "ok": true, "mock": true, "display_id": id, "hidden": false }),
             "destroy" => {
-                self.state.lock().unwrap().vdisplay_geometries.remove(&id);
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .vdisplay_geometries
+                    .remove(&id);
                 json!({ "ok": true, "mock": true, "display_id": id, "removed_tasks": 1 })
             }
             "list" => {
@@ -7269,7 +7483,11 @@ impl AndroidBackend for MockAndroidBackend {
                 ));
             }
         };
-        self.state.lock().unwrap().action_log.push(ev.clone());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(ev.clone());
         Ok(ev)
     }
 
@@ -7281,7 +7499,7 @@ impl AndroidBackend for MockAndroidBackend {
         _hold_s: f64,
         display_id: Option<u32>,
     ) -> CoreResult<Value> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if stroke.keycode == KEYCODE_BACK
             || stroke.keycode == agent_android_protocol::KEYCODE_ESCAPE
         {
@@ -7308,7 +7526,7 @@ impl AndroidBackend for MockAndroidBackend {
     ) -> CoreResult<Value> {
         let kc = resolve_button_keycode(button)?;
         let norm = button.trim().to_ascii_lowercase();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if norm == "lock" || norm == "power" {
             st.locked = true;
         } else if norm == "back" {
@@ -7326,7 +7544,7 @@ impl AndroidBackend for MockAndroidBackend {
 
     async fn rotate_screen(&self, direction: &str, _serial: Option<&str>) -> CoreResult<Value> {
         let d = direction.trim().to_ascii_lowercase();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(d.as_str(), "landscape" | "left" | "right" | "90" | "270")
             && st.geometry.width < st.geometry.height
         {
@@ -7371,7 +7589,7 @@ impl AndroidBackend for MockAndroidBackend {
         submit: bool,
         verify: bool,
     ) -> CoreResult<Value> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if clear {
             st.typed_text = text.to_string();
         } else {
@@ -7406,7 +7624,7 @@ impl AndroidBackend for MockAndroidBackend {
                 ),
             ));
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.typed_text.push_str(text);
         let used_method = if no_clipboard_no_argv {
             "mock_action_set_text"
@@ -7426,11 +7644,15 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn is_keyboard_shown(&self, _serial: Option<&str>) -> CoreResult<bool> {
-        Ok(self.state.lock().unwrap().keyboard_shown)
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keyboard_shown)
     }
 
     async fn collapse_statusbar(&self, _serial: Option<&str>) -> CoreResult<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.shade_expanded = false;
         st.has_banner = false;
         st.action_log
@@ -7439,7 +7661,7 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn open_notifications(&self, _serial: Option<&str>) -> CoreResult<Value> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.shade_expanded = true;
         let ev = json!({ "action": "open_notifications", "opened": true, "mock": true });
         st.action_log.push(ev.clone());
@@ -7447,7 +7669,7 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn send_keep_awake_heartbeat(&self, _serial: Option<&str>) -> CoreResult<bool> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.locked {
             return Ok(false);
         }
@@ -7466,7 +7688,7 @@ impl AndroidBackend for MockAndroidBackend {
         display_id: Option<u32>,
         _serial: Option<&str>,
     ) -> CoreResult<Value> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pkg) = package {
             st.foreground_package = pkg.to_string();
         }
@@ -7492,7 +7714,7 @@ impl AndroidBackend for MockAndroidBackend {
         let zen = self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .settings
             .get(&("global".into(), "zen_mode".into()))
             .cloned()
@@ -7539,7 +7761,7 @@ impl AndroidBackend for MockAndroidBackend {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .settings
             .get(&(namespace.into(), key.into()))
             .cloned())
@@ -7552,7 +7774,7 @@ impl AndroidBackend for MockAndroidBackend {
         value: &str,
         _serial: Option<&str>,
     ) -> CoreResult<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let k = (namespace.to_string(), key.to_string());
         if st.mock_drop_first_put_keys.remove(&k) {
             return Ok(());
@@ -7569,7 +7791,7 @@ impl AndroidBackend for MockAndroidBackend {
     ) -> CoreResult<Value> {
         let disp = display_id.unwrap_or(0);
         let mode = if power_on { 2 } else { 0 };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.display_power_on = power_on;
         let ev = json!({
             "action": "display_power",
@@ -7583,7 +7805,7 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn helper_diagnostics(&self, _serial: Option<&str>) -> Value {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         json!({
             "helper_startup_timings": HelperStartupTimings {
                 push_ms: 12,
@@ -7615,7 +7837,7 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
     ) -> CoreResult<Vec<String>> {
         let clean_uri = validate_content_provider_uri(uri)?;
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(st
             .mock_content_rows
             .get(&clean_uri)
@@ -7630,7 +7852,7 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
     ) -> CoreResult<Option<DeviceFileProbe>> {
         let clean = validate_device_eval_path(path)?;
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(bytes) = st.mock_device_files.get(&clean) else {
             return Ok(None);
         };
@@ -7655,7 +7877,12 @@ impl AndroidBackend for MockAndroidBackend {
         &self,
         _serial: Option<&str>,
     ) -> CoreResult<Vec<NotificationEntry>> {
-        Ok(self.state.lock().unwrap().mock_notifications.clone())
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mock_notifications
+            .clone())
     }
 
     async fn delete_setting(
@@ -7666,7 +7893,7 @@ impl AndroidBackend for MockAndroidBackend {
     ) -> CoreResult<()> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .settings
             .remove(&(namespace.into(), key.into()));
         Ok(())
@@ -7694,7 +7921,7 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     fn capabilities(&self) -> Value {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         json!({
             "backend": "mock",
             "pure_rust_direct_adb": false,
@@ -7727,10 +7954,14 @@ impl AndroidBackend for MockAndroidBackend {
 
     async fn release_all_inputs(&self, serial: Option<&str>) -> CoreResult<()> {
         let target = self.resolve_serial(serial).await?;
-        self.state.lock().unwrap().action_log.push(json!({
-            "action": "release_all_inputs",
-            "serial": target,
-        }));
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .action_log
+            .push(json!({
+                "action": "release_all_inputs",
+                "serial": target,
+            }));
         Ok(())
     }
 
@@ -7739,7 +7970,10 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
         _codec: VideoCodec,
     ) -> Option<Arc<agent_android_protocol::mpa_pipe::MpaChannel>> {
-        self.video_channel.lock().unwrap().clone()
+        self.video_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     async fn close(&self) {}

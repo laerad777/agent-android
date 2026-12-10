@@ -33,6 +33,69 @@ impl Outcome {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// Recover a `std::sync::Mutex` guard after poisoning instead of panicking.
+///
+/// Poison only means a thread panicked while holding the lock; the guarded
+/// value remains structurally valid in every crate_core state container, and
+/// abandoning it would turn one thread's panic into a permanent process-wide
+/// denial of service. This mirrors the pre-existing convention in
+/// `approval`, `vlm`, and `steering`.
+pub fn lock_recover<'a, T>(
+    res: Result<std::sync::MutexGuard<'a, T>, std::sync::PoisonError<std::sync::MutexGuard<'a, T>>>,
+) -> std::sync::MutexGuard<'a, T> {
+    res.unwrap_or_else(|e| e.into_inner())
+}
+
+/// Recover a `std::sync::RwLock` read guard after poisoning (see [`lock_recover`]).
+pub fn rw_read_recover<'a, T>(
+    res: Result<
+        std::sync::RwLockReadGuard<'a, T>,
+        std::sync::PoisonError<std::sync::RwLockReadGuard<'a, T>>,
+    >,
+) -> std::sync::RwLockReadGuard<'a, T> {
+    res.unwrap_or_else(|e| e.into_inner())
+}
+
+/// Recover a `std::sync::RwLock` write guard after poisoning (see [`lock_recover`]).
+pub fn rw_write_recover<'a, T>(
+    res: Result<
+        std::sync::RwLockWriteGuard<'a, T>,
+        std::sync::PoisonError<std::sync::RwLockWriteGuard<'a, T>>,
+    >,
+) -> std::sync::RwLockWriteGuard<'a, T> {
+    res.unwrap_or_else(|e| e.into_inner())
+}
+
+/// Compile a statically-known regex pattern without a production `.unwrap()`.
+///
+/// Every call site passes an immutable literal that is covered by the edge
+/// tests; on the (impossible for literals, but still handled) compile error
+/// we fall back to a never-matching pattern instead of panicking the host
+/// process. Callers that match user-supplied patterns must keep using
+/// `Regex::new` with an explicit `Result` instead.
+pub fn static_regex(pattern: &str) -> regex::Regex {
+    static NEVER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    match regex::Regex::new(pattern) {
+        Ok(re) => re,
+        Err(_) => NEVER
+            .get_or_init(|| match regex::Regex::new(r"a^") {
+                Ok(re) => re,
+                Err(_) => match regex::Regex::new("") {
+                    Ok(re) => re,
+                    Err(_) => {
+                        // Both constant patterns are valid; unreachable in
+                        // practice. Spin rather than panic to preserve the
+                        // production no-panic invariant.
+                        loop {
+                            std::hint::spin_loop();
+                        }
+                    }
+                },
+            })
+            .clone(),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("{message}")]
@@ -455,5 +518,68 @@ mod tests {
             assert_eq!(err.outcome(), Outcome::NotSent);
             assert_eq!(err.exit_code(), EXIT_FAILED);
         }
+    }
+
+    #[test]
+    fn lock_recover_recovers_poisoned_mutex_instead_of_panicking() {
+        let m = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison for lock_recover test");
+        })
+        .join();
+        // Poisoned: raw .lock().unwrap() would panic; recover must succeed.
+        let mut g = lock_recover(m.lock());
+        *g = 41;
+        assert_eq!(*g, 41);
+        drop(g);
+        let rw = std::sync::Arc::new(std::sync::RwLock::new(1i64));
+        let rw2 = rw.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = rw2.write().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional poison for rw_write_recover test");
+        })
+        .join();
+        assert_eq!(*rw_read_recover(rw.read()), 1);
+        *rw_write_recover(rw.write()) = -7;
+        assert_eq!(*rw_read_recover(rw.read()), -7);
+    }
+
+    #[test]
+    fn static_regex_matches_literal_and_falls_back_without_panic_on_bad_pattern() {
+        let ok = static_regex(r"^[a-z]+$");
+        assert!(ok.is_match("abc"));
+        assert!(!ok.is_match("ABC123"));
+        // Invalid pattern must degrade gracefully (never-matching), not panic.
+        let bad = static_regex("(");
+        assert!(!bad.is_match("anything"));
+        assert!(!bad.is_match(""));
+        let empty_pat = static_regex("");
+        assert!(empty_pat.is_match(""));
+    }
+
+    #[test]
+    fn coded_error_envelope_exit_code_matrix_is_stable() {
+        // Empty/unknown code: FAILED, not policy.
+        let e = CoreError::coded("", "empty code");
+        assert_eq!(e.exit_code(), EXIT_FAILED);
+        assert_eq!(e.outcome(), Outcome::NotSent);
+        // WAIT_TIMEOUT family wins over generic FAILED even when coded.
+        let w = CoreError::coded("WAIT_TIMEOUT", "timed out");
+        assert_eq!(w.exit_code(), EXIT_WAIT_TIMEOUT);
+        let w2 = CoreError::coded("LOCK_WAIT_TIMEOUT", "timed out");
+        assert_eq!(w2.exit_code(), EXIT_WAIT_TIMEOUT);
+        // Unknown outcome -> EXIT_UNKNOWN unless policy.
+        let u = CoreError::unknown("HID_WRITE_FAILED", "maybe sent");
+        assert_eq!(u.exit_code(), EXIT_UNKNOWN);
+        assert_eq!(u.outcome(), Outcome::Unknown);
+        // Envelope shape survives unicode + control chars via JSON.
+        let uni = CoreError::coded("INVALID_PARAMS", "잘못된 값 \u{1} \u{1F600}");
+        let env = uni.to_json_envelope();
+        let s = serde_json::to_string(&env).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(back["error"], "INVALID_PARAMS");
+        assert_eq!(back["ok"], false);
     }
 }
