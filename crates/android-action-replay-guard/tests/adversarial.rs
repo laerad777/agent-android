@@ -20,7 +20,7 @@ fn benign(package: &str) -> ScreenContext {
 
 fn blocked(policy: &PolicyEngine, screen: &ScreenContext, action: &ActionKind) -> PolicyDecision {
     let decision = policy.evaluate(screen, action);
-    assert!(decision.is_blocked(), "expected block for {:?}", action);
+    assert!(decision.is_blocked(), "expected block for {action:?}");
     decision
 }
 
