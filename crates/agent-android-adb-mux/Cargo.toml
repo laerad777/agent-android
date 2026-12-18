@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "agent-android-adb-mux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency std-only ADB multiplexer: per-device fair priority scheduling, atomic PID lease locks with stale reclamation, health circuit breakers, and deterministic JSONL audit logging."
+
+[lib]
+name = "agent_android_adb_mux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "adb-mux"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
