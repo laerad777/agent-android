@@ -1,0 +1,241 @@
+use agent_android_purchase_guard::ui::{
+    ScreenKind, TriageAction, UiClassification, UiFormat, UiScreenClassifier,
+};
+
+fn assert_borrowed_from(input: &str, slice: &str) {
+    let base = input.as_ptr() as usize;
+    let end = base + input.len();
+    let start = slice.as_ptr() as usize;
+    assert!(
+        start >= base && start + slice.len() <= end,
+        "slice {slice:?} is not borrowed from input"
+    );
+}
+
+const PAYMENT_XML: &str = r#"<hierarchy>
+  <node text="결제수단" resource-id="com.shop:id/payment_title" />
+  <node text="현대카드" content-desc="현대카드 9905" resource-id="com.shop:id/card_item" selected="true" />
+  <node text="안심번호 동의" resource-id="com.shop:id/agree_safe_number" checked="true" />
+  <node text="결제하기 1,234,500원" resource-id="com.shop:id/pay_button" />
+</hierarchy>"#;
+
+#[test]
+fn classifies_payment_sheet_and_extracts_fields_zero_copy() {
+    let result: UiClassification<'_> = UiScreenClassifier::classify(PAYMENT_XML);
+    assert_eq!(result.screen, ScreenKind::PaymentSheet);
+    assert_eq!(result.screen.as_str(), "PAYMENT_SHEET");
+    assert_eq!(result.action, TriageAction::Proceed);
+    assert_eq!(result.action.as_str(), "PROCEED");
+    assert_eq!(result.pay_amount_won, Some(1_234_500));
+    assert_eq!(result.pay_amount_text, Some("1,234,500"));
+    assert_eq!(result.card_label, Some("현대카드"));
+    assert_eq!(result.card_last4, Some("9905"));
+    assert!(result.safe_number_checked);
+    assert_eq!(result.matched_signal, Some("결제수단"));
+
+    assert_borrowed_from(PAYMENT_XML, result.pay_amount_text.unwrap());
+    assert_borrowed_from(PAYMENT_XML, result.card_label.unwrap());
+    assert_borrowed_from(PAYMENT_XML, result.card_last4.unwrap());
+    assert_borrowed_from(PAYMENT_XML, result.matched_signal.unwrap());
+}
+
+#[test]
+fn classifies_product_page_and_extracts_purchase_button_amount() {
+    let xml = r#"<hierarchy>
+      <node text="상품정보" />
+      <node text="장바구니 담기" />
+      <node text="구매하기 1,299,000원" resource-id="com.shop:id/buy_now" />
+    </hierarchy>"#;
+    let result = UiScreenClassifier::classify(xml);
+    assert_eq!(result.screen, ScreenKind::ProductPage);
+    assert_eq!(result.pay_amount_won, Some(1_299_000));
+    assert_eq!(result.action, TriageAction::Proceed);
+}
+
+#[test]
+fn cart_keyword_ignores_add_to_cart_button() {
+    let product = r#"<node text="장바구니 담기" /><node text="구매하기 1,299,000원" />"#;
+    assert_eq!(
+        UiScreenClassifier::classify(product).screen,
+        ScreenKind::ProductPage
+    );
+
+    let cart = r#"<node text="장바구니" /><node text="주문하기" />"#;
+    assert_eq!(UiScreenClassifier::classify(cart).screen, ScreenKind::Cart);
+
+    let cart_alt = r#"<node text="장바구니에서 삭제" />"#;
+    assert_eq!(
+        UiScreenClassifier::classify(cart_alt).screen,
+        ScreenKind::Cart
+    );
+}
+
+#[test]
+fn classifies_option_selector_order_form_sold_out_and_complete() {
+    let option = r#"<node text="옵션 선택" /><node text="색상 블랙" />"#;
+    assert_eq!(
+        UiScreenClassifier::classify(option).screen,
+        ScreenKind::OptionSelector
+    );
+
+    let order_form = r#"<hierarchy>
+      <node text="주문/결제" />
+      <node text="배송지" />
+      <node text="결제하기 1,234,500원" />
+    </hierarchy>"#;
+    let form = UiScreenClassifier::classify(order_form);
+    assert_eq!(form.screen, ScreenKind::OrderForm);
+    assert_eq!(form.pay_amount_won, Some(1_234_500));
+
+    let sold_out = r#"<hierarchy>
+      <node text="품절" />
+      <node text="구매하기 1,299,000원" />
+    </hierarchy>"#;
+    assert_eq!(
+        UiScreenClassifier::classify(sold_out).screen,
+        ScreenKind::SoldOut
+    );
+
+    let complete = r#"<node text="결제가 완료되었습니다" /><node text="주문번호 20261218-1" />"#;
+    assert_eq!(
+        UiScreenClassifier::classify(complete).screen,
+        ScreenKind::OrderComplete
+    );
+
+    let unknown = r#"<node text="홈" /><node text="메뉴" />"#;
+    let result = UiScreenClassifier::classify(unknown);
+    assert_eq!(result.screen, ScreenKind::Unknown);
+    assert_eq!(result.matched_signal, None);
+    assert_eq!(result.pay_amount_won, None);
+}
+
+#[test]
+fn strong_payment_signal_wins_over_order_form_overlay() {
+    let xml = r#"<hierarchy>
+      <node text="배송지" />
+      <node text="결제수단" />
+      <node text="결제하기 1,234,500원" />
+    </hierarchy>"#;
+    assert_eq!(
+        UiScreenClassifier::classify(xml).screen,
+        ScreenKind::PaymentSheet
+    );
+}
+
+#[test]
+fn captcha_biometric_and_password_screens_halt_immediately() {
+    let cases = [
+        (r#"<node text="보안문자 입력" />"#, "보안문자"),
+        (r#"<node text="생체인증으로 본인 확인" />"#, "생체인증"),
+        (r#"<node text="카드 비밀번호를 입력하세요" />"#, "비밀번호"),
+        (r#"<node content-desc="CAPTCHA" />"#, "CAPTCHA"),
+        (
+            r#"<node text="인증" resource-id="com.shop:id/password_input" />"#,
+            "password",
+        ),
+        (
+            r#"<node text="지문 인증" resource-id="com.shop:id/biometric_prompt" />"#,
+            "지문 인증",
+        ),
+    ];
+    for (xml, expected_signal) in cases {
+        let result = UiScreenClassifier::classify(xml);
+        assert_eq!(result.screen, ScreenKind::CaptchaOrAuthBlock, "{xml}");
+        assert_eq!(result.action, TriageAction::HaltHumanRequired, "{xml}");
+        assert_eq!(result.action.as_str(), "HALT_HUMAN_REQUIRED");
+        assert_eq!(result.matched_signal, Some(expected_signal), "{xml}");
+    }
+}
+
+#[test]
+fn auth_halt_returns_before_later_payment_nodes_are_scanned() {
+    let xml = r#"<hierarchy>
+      <node text="캡챠" />
+      <node text="결제수단" />
+      <node text="결제하기 1,234,500원" />
+    </hierarchy>"#;
+    let result = UiScreenClassifier::classify(xml);
+    assert_eq!(result.screen, ScreenKind::CaptchaOrAuthBlock);
+    assert_eq!(result.action, TriageAction::HaltHumanRequired);
+    assert_eq!(result.pay_amount_won, None);
+    assert_eq!(result.card_label, None);
+    assert!(!result.safe_number_checked);
+}
+
+#[test]
+fn plain_stream_extracts_tabs_selected_and_checked_markers() {
+    let plain = "결제수단\n현대카드\t현대카드 9905\tselected=true\n안심번호 동의\t\tchecked=true\n결제하기 1,234,500원\n";
+    let result = UiScreenClassifier::classify_with(plain, UiFormat::Plain);
+    assert_eq!(result.screen, ScreenKind::PaymentSheet);
+    assert_eq!(result.pay_amount_won, Some(1_234_500));
+    assert_eq!(result.card_label, Some("현대카드"));
+    assert_eq!(result.card_last4, Some("9905"));
+    assert!(result.safe_number_checked);
+
+    let unchecked = "결제수단\n현대카드 9905\n안심번호 동의\n결제하기 1,234,500원\n";
+    let result = UiScreenClassifier::classify_with(unchecked, UiFormat::Auto);
+    assert_eq!(result.screen, ScreenKind::PaymentSheet);
+    assert_eq!(result.card_last4, Some("9905"));
+    assert!(!result.safe_number_checked);
+}
+
+#[test]
+fn extracts_masked_card_last4_currency_prefix_and_card_label_variants() {
+    let plain = "결제수단\n현대카드 ****-****-****-9905\n안심번호 동의\tchecked=true\n결제하기 ₩1,234,500\n";
+    let result = UiScreenClassifier::classify_with(plain, UiFormat::Plain);
+    assert_eq!(result.card_label, Some("현대카드"));
+    assert_eq!(result.card_last4, Some("9905"));
+    assert_eq!(result.pay_amount_won, Some(1_234_500));
+    assert_eq!(result.pay_amount_text, Some("1,234,500"));
+    assert!(result.safe_number_checked);
+
+    let selected_unknown = "결제수단\n법인카드\tselected=true\n결제하기 1,200,000원\n";
+    let result = UiScreenClassifier::classify_with(selected_unknown, UiFormat::Plain);
+    assert_eq!(result.card_label, Some("법인카드"));
+    assert_eq!(result.card_last4, None);
+}
+
+#[test]
+fn card_label_keeps_product_name_and_strips_last4_or_status_text() {
+    let plain = "결제수단\n현대카드 9905\n현대카드 M\tselected=true\n결제하기 1,234,500원\n";
+    let result = UiScreenClassifier::classify_with(plain, UiFormat::Plain);
+    assert_eq!(result.card_label, Some("현대카드 M"));
+    assert_eq!(result.card_last4, Some("9905"));
+
+    let plain = "결제수단\n현대카드 M 선택됨\n결제하기 1,234,500원\n";
+    let result = UiScreenClassifier::classify_with(plain, UiFormat::Plain);
+    assert_eq!(result.card_label, Some("현대카드 M"));
+}
+
+#[test]
+fn pay_button_amount_beats_header_amount() {
+    let xml = r#"<hierarchy>
+      <node text="결제수단" />
+      <node text="결제 금액 1,000,000원" />
+      <node text="결제하기 1,234,500원" />
+    </hierarchy>"#;
+    let result = UiScreenClassifier::classify(xml);
+    assert_eq!(result.pay_amount_won, Some(1_234_500));
+    assert_eq!(result.pay_amount_text, Some("1,234,500"));
+}
+
+#[test]
+fn amount_parser_ignores_non_currency_numbers() {
+    let plain = "결제수단\nS26 256GB 2026년 모델\n결제하기 1,234,500원\n";
+    let result = UiScreenClassifier::classify_with(plain, UiFormat::Plain);
+    assert_eq!(result.pay_amount_won, Some(1_234_500));
+}
+
+#[test]
+fn format_detection_supports_explicit_xml_and_plain() {
+    let xml = "<hierarchy><node text=\"결제수단\" /></hierarchy>";
+    assert_eq!(
+        UiScreenClassifier::classify_with(xml, UiFormat::Xml).screen,
+        ScreenKind::PaymentSheet
+    );
+    let plain_as_xml = "결제수단";
+    assert_eq!(
+        UiScreenClassifier::classify_with(plain_as_xml, UiFormat::Plain).screen,
+        ScreenKind::PaymentSheet
+    );
+}

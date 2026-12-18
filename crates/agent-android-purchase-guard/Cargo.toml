@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "agent-android-purchase-guard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Zero-dependency exact-won purchase preflight gate, buyer policy binding, idempotency ledger, and Android accessibility UI triage classifier for agent-android."
+
+[lib]
+name = "agent_android_purchase_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "purchase-guard"
+path = "src/main.rs"
+
+[dependencies]
