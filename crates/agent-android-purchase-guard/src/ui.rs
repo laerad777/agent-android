@@ -124,8 +124,13 @@ const AUTH_KEYWORDS: &[&str] = &[
     "홍채",
     "본인인증",
     "본인 인증",
+    "휴대폰 인증",
+    "휴대폰인증",
     "인증번호 입력",
     "인증번호를 입력",
+    "인증번호 발송",
+    "로봇이 아닙니다",
+    "결제 비밀번호",
     "sms 인증",
     "otp",
     "2단계 인증",
@@ -330,7 +335,6 @@ enum KeywordKind {
 struct KeywordEntry {
     text: &'static str,
     kind: KeywordKind,
-    ascii: bool,
 }
 
 static SIGNAL_INDEX: LazyLock<HashMap<char, Vec<KeywordEntry>>> = LazyLock::new(|| {
@@ -342,7 +346,6 @@ static SIGNAL_INDEX: LazyLock<HashMap<char, Vec<KeywordEntry>>> = LazyLock::new(
                 buckets.entry(key).or_default().push(KeywordEntry {
                     text: keyword,
                     kind,
-                    ascii: keyword.is_ascii(),
                 });
             }
         }
@@ -370,14 +373,10 @@ fn match_keyword_at<'a>(text: &'a str, index: usize, entry: &KeywordEntry) -> Op
     if bytes.len() < keyword.len() {
         return None;
     }
-    if entry.ascii {
-        if bytes[..keyword.len()].eq_ignore_ascii_case(keyword) {
-            Some(&tail[..keyword.len()])
-        } else {
-            None
-        }
-    } else if tail.starts_with(entry.text) {
-        Some(&tail[..entry.text.len()])
+    // `eq_ignore_ascii_case` folds only ASCII bytes and leaves UTF-8 bytes
+    // untouched, so mixed Hangul+ASCII keywords match regardless of ASCII case.
+    if bytes[..keyword.len()].eq_ignore_ascii_case(keyword) {
+        Some(&tail[..keyword.len()])
     } else {
         None
     }

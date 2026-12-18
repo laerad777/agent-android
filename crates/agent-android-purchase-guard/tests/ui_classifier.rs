@@ -148,6 +148,45 @@ fn captcha_biometric_and_password_screens_halt_immediately() {
 }
 
 #[test]
+fn mixed_script_auth_keywords_match_ascii_case_insensitively() {
+    let cases = [
+        ("<node text=\"SMS 인증\" />", "SMS 인증"),
+        ("<node text=\"sms 인증\" />", "sms 인증"),
+        ("<node text=\"PIN 번호\" />", "PIN 번호"),
+        ("<node text=\"pin 번호\" />", "pin 번호"),
+        ("<node content-desc=\"pIn 번호\" />", "pIn 번호"),
+        ("<node text=\"Captcha\" />", "Captcha"),
+    ];
+    for (xml, expected_signal) in cases {
+        let result = UiScreenClassifier::classify(xml);
+        assert_eq!(result.screen, ScreenKind::CaptchaOrAuthBlock, "{xml}");
+        assert_eq!(result.action, TriageAction::HaltHumanRequired, "{xml}");
+        assert_eq!(result.matched_signal, Some(expected_signal), "{xml}");
+        assert_borrowed_from(xml, result.matched_signal.unwrap());
+    }
+}
+
+#[test]
+fn korean_auth_and_captcha_phrases_halt() {
+    let cases = [
+        ("<node text=\"휴대폰 인증\" />", "휴대폰 인증"),
+        ("<node text=\"인증번호 발송\" />", "인증번호 발송"),
+        ("<node text=\"로봇이 아닙니다\" />", "로봇이 아닙니다"),
+        ("<node text=\"자동입력 방지\" />", "자동입력 방지"),
+        ("<node text=\"보안문자\" />", "보안문자"),
+        ("<node text=\"본인인증\" />", "본인인증"),
+        ("<node text=\"생체인증\" />", "생체인증"),
+        ("<node text=\"결제 비밀번호\" />", "결제 비밀번호"),
+    ];
+    for (xml, expected_signal) in cases {
+        let result = UiScreenClassifier::classify(xml);
+        assert_eq!(result.screen, ScreenKind::CaptchaOrAuthBlock, "{xml}");
+        assert_eq!(result.action, TriageAction::HaltHumanRequired, "{xml}");
+        assert_eq!(result.matched_signal, Some(expected_signal), "{xml}");
+    }
+}
+
+#[test]
 fn auth_halt_returns_before_later_payment_nodes_are_scanned() {
     let xml = r#"<hierarchy>
       <node text="캡챠" />
