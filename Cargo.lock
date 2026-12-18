@@ -168,6 +168,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-android-screen-diff"
+version = "0.9.6"
+
+[[package]]
 name = "agent-android-vision"
 version = "0.9.6"
 dependencies = [

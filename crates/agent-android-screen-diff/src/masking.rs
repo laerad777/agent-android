@@ -3,11 +3,11 @@
 //!
 //! Invariants:
 //! - Korean RRNs (`YYMMDD-GXXXXXX`, 13 digits, valid month/day/gender digit 1-8) are masked
-//!   in hyphen, space, dot, slash, and compact (no separator) variants, including full-width
-//!   digits and zero-width obfuscation through normalization.
+//!   in hyphen, space, dot, slash, tilde, and compact (no separator) variants, including
+//!   full-width digits and zero-width obfuscation through normalization.
 //! - Card numbers (12-19 digits, Luhn mod-10 valid) are masked with or without separators.
-//! - Secret tokens (provider prefixes, JWTs, bearer/basic headers, key-value secrets) are
-//!   masked as a whole.
+//! - Secret tokens (provider prefixes, JWTs, bearer/basic headers, Cookie/Set-Cookie,
+//!   Authorization headers, and key-value secrets) are masked as a whole.
 //! - Post office account numbers formatted `5-4-4` (e.g. `12345-1234-0005`) are preserved
 //!   verbatim: they are never mistaken for an RRN or card number.
 
@@ -161,6 +161,29 @@ struct DigitCandidate {
     digits: String,
 }
 
+fn looks_like_post_office(bytes: &[u8], start: usize) -> bool {
+    let mut i = start;
+    let mut groups = Vec::with_capacity(3);
+    loop {
+        let group_start = i;
+        while i < bytes.len() && is_digit_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == group_start {
+            return false;
+        }
+        groups.push(i - group_start);
+        if groups.len() == 3 {
+            break;
+        }
+        match parse_gap(bytes, i) {
+            Some(next) => i = next,
+            None => return false,
+        }
+    }
+    is_post_office_5_4_4(&groups)
+}
+
 fn scan_number(bytes: &[u8], start: usize) -> Option<DigitCandidate> {
     if !is_digit_byte(bytes[start]) {
         return None;
@@ -178,10 +201,24 @@ fn scan_number(bytes: &[u8], start: usize) -> Option<DigitCandidate> {
             break;
         }
         groups.push(i - group_start);
-        match parse_gap(bytes, i) {
-            Some(next) => i = next,
-            None => break,
+        if is_post_office_5_4_4(&groups) {
+            break;
         }
+        let total = digits.len();
+        let rrn_layout = groups.len() == 1
+            || (groups.len() == 2 && groups[0] == 6)
+            || (groups.len() == 3 && groups[0] == 6);
+        if total == 13 && rrn_layout && korean_rrn_valid(&digits) {
+            break;
+        }
+        let Some(next) = parse_gap(bytes, i) else {
+            break;
+        };
+        if (12..=19).contains(&total) && luhn_valid(&digits) && looks_like_post_office(bytes, next)
+        {
+            break;
+        }
+        i = next;
     }
     if groups.is_empty() {
         return None;
@@ -196,6 +233,106 @@ fn scan_number(bytes: &[u8], start: usize) -> Option<DigitCandidate> {
 
 fn is_post_office_5_4_4(groups: &[usize]) -> bool {
     groups == [5, 4, 4]
+}
+
+fn is_hspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+/// Locate the value span (first non-space to last non-space before line end) after a
+/// `Header: value` keyword ending at `after_keyword`.
+fn header_value_range(bytes: &[u8], after_keyword: usize) -> Option<(usize, usize)> {
+    let mut j = after_keyword;
+    while j < bytes.len() && is_hspace(bytes[j]) {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b':') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && is_hspace(bytes[j]) {
+        j += 1;
+    }
+    let start = j;
+    while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+        j += 1;
+    }
+    let mut end = j;
+    while end > start && is_hspace(bytes[end - 1]) {
+        end -= 1;
+    }
+    (start < end).then_some((start, end))
+}
+
+fn post_office_boundary_before(b: u8) -> bool {
+    !is_word_byte(b) && !matches!(b, b'=' | b':' | b'-' | b'.' | b'/')
+}
+
+fn post_office_boundary_after(b: u8) -> bool {
+    !is_word_byte(b) && !matches!(b, b'=' | b':' | b'-' | b'.' | b'/')
+}
+
+/// Find a post office `5-4-4` number separated from surrounding text within `from..to`.
+/// Numbers embedded in a `key=value` cookie pair are not considered separated.
+fn find_separated_post_office(bytes: &[u8], from: usize, to: usize) -> Option<(usize, usize)> {
+    let limit = to.min(bytes.len());
+    let mut i = from;
+    while i < limit {
+        if is_digit_byte(bytes[i])
+            && i > 0
+            && post_office_boundary_before(bytes[i - 1])
+            && let Some(candidate) = scan_number(&bytes[..limit], i)
+            && is_post_office_5_4_4(&candidate.groups)
+            && candidate.end <= limit
+            && (candidate.end == limit || post_office_boundary_after(bytes[candidate.end]))
+        {
+            return Some((candidate.start, candidate.end));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Mask every byte of a header value while preserving any separated post office `5-4-4`
+/// account number on the same line.
+fn push_header_value_spans(
+    bytes: &[u8],
+    value_start: usize,
+    value_end: usize,
+    spans: &mut Vec<RawSpan>,
+) {
+    let mut segment_start = value_start;
+    let mut cursor = value_start;
+    while let Some((po_start, po_end)) = find_separated_post_office(bytes, cursor, value_end) {
+        let mut segment_end = po_start;
+        while segment_end > segment_start && is_hspace(bytes[segment_end - 1]) {
+            segment_end -= 1;
+        }
+        if segment_end > segment_start {
+            spans.push(RawSpan {
+                category: MaskCategory::Token,
+                start: segment_start,
+                end: segment_end,
+            });
+        }
+        let mut next = po_end;
+        while next < value_end && is_hspace(bytes[next]) {
+            next += 1;
+        }
+        segment_start = next;
+        cursor = next;
+    }
+    let mut segment_end = value_end;
+    while segment_end > segment_start && is_hspace(bytes[segment_end - 1]) {
+        segment_end -= 1;
+    }
+    if segment_end > segment_start {
+        spans.push(RawSpan {
+            category: MaskCategory::Token,
+            start: segment_start,
+            end: segment_end,
+        });
+    }
 }
 
 fn classify_number(candidate: &DigitCandidate) -> Option<MaskCategory> {
@@ -270,6 +407,25 @@ fn scan_tokens(norm: &str, original: &str, map: &[(usize, usize)], spans: &mut V
     while i < bytes.len() {
         if !boundary_before(bytes, i) {
             i += 1;
+            continue;
+        }
+        // Header values are masked as a whole: Cookie, Set-Cookie, and Authorization
+        // (Bearer/Basic/raw credentials of any length). Separated post office 5-4-4
+        // numbers on the same line stay verbatim.
+        let header_keyword = if starts_with_at(bytes, i, b"set-cookie") {
+            Some(10)
+        } else if starts_with_at(bytes, i, b"cookie") {
+            Some(6)
+        } else if starts_with_at(bytes, i, b"authorization") {
+            Some(13)
+        } else {
+            None
+        };
+        if let Some(keyword_len) = header_keyword
+            && let Some((value_start, value_end)) = header_value_range(bytes, i + keyword_len)
+        {
+            push_header_value_spans(bytes, value_start, value_end, spans);
+            i = value_end;
             continue;
         }
         // sk-... provider keys.
@@ -377,7 +533,7 @@ fn scan_tokens(norm: &str, original: &str, map: &[(usize, usize)], spans: &mut V
                 continue;
             }
         }
-        // Authorization: Bearer/Basic <credentials>
+        // Standalone Bearer/Basic <credentials> (long token fallback outside headers).
         for keyword in [&b"bearer"[..], &b"basic"[..]] {
             if starts_with_at(bytes, i, keyword) {
                 let mut j = i + keyword.len();
@@ -682,6 +838,41 @@ mod tests {
     }
 
     #[test]
+    fn rrn_tilde_separator_variants_masked() {
+        for sep in [
+            '~', '\u{301C}', '\u{FF5E}', '\u{223C}', '\u{02DC}', '\u{2013}', '\u{2014}', '\u{00A0}',
+        ] {
+            let input = format!("900101{sep}1234567");
+            assert_masked(&input, "[MASKED:RRN]");
+            assert_clean(&format!("60249-9434-7809{sep}ok"));
+        }
+    }
+
+    #[test]
+    fn post_office_5_4_4_preserved_on_tilde_rrn_line() {
+        assert_masked(
+            "900101~1234567 / 우체국 60249-9434-7809",
+            "[MASKED:RRN] / 우체국 60249-9434-7809",
+        );
+        for sep in [
+            '~', '\u{301C}', '\u{FF5E}', '\u{223C}', '\u{02DC}', '\u{2013}', '\u{2014}',
+        ] {
+            let input = format!("900101{sep}1234567 60249-9434-7809");
+            assert_masked(&input, "[MASKED:RRN] 60249-9434-7809");
+            let reversed = format!("60249-9434-7809 900101{sep}1234567");
+            assert_masked(&reversed, "60249-9434-7809 [MASKED:RRN]");
+        }
+        assert_masked(
+            "900101 1234567 60249-9434-7809",
+            "[MASKED:RRN] 60249-9434-7809",
+        );
+        assert_masked(
+            "4532-0151-1283-0366 60249-9434-7809",
+            "[MASKED:CARD] 60249-9434-7809",
+        );
+    }
+
+    #[test]
     fn post_office_5_4_4_preserved() {
         assert_clean("우체국 계좌 12345-1234-0005 로 입금");
     }
@@ -794,6 +985,42 @@ mod tests {
             "Authorization: Bearer abcdefghijkl.mnopqrst",
             "Authorization: [MASKED:TOKEN]",
         );
+    }
+
+    #[test]
+    fn token_cookie_and_set_cookie_headers_fully_masked() {
+        assert_masked(
+            "Cookie: session=abc123; csrftoken=xyz987; theme=dark",
+            "Cookie: [MASKED:TOKEN]",
+        );
+        assert_masked(
+            "Set-Cookie: sid=secretvalue; Path=/; HttpOnly; Secure",
+            "Set-Cookie: [MASKED:TOKEN]",
+        );
+        assert_masked(
+            "Set-Cookie: sid=secretvalue 60249-9434-7809",
+            "Set-Cookie: [MASKED:TOKEN] 60249-9434-7809",
+        );
+        assert_masked(
+            "Cookie: sid=secretvalue 60249-9434-7809 tail",
+            "Cookie: [MASKED:TOKEN] 60249-9434-7809 [MASKED:TOKEN]",
+        );
+    }
+
+    #[test]
+    fn token_authorization_short_bearer_basic_and_raw_masked() {
+        assert_masked("Authorization: Bearer a", "Authorization: [MASKED:TOKEN]");
+        assert_masked("Authorization: Bearer xyz", "Authorization: [MASKED:TOKEN]");
+        assert_masked("authorization: Basic YQ==", "authorization: [MASKED:TOKEN]");
+        assert_masked(
+            "Authorization: rawtoken123",
+            "Authorization: [MASKED:TOKEN]",
+        );
+        assert_masked(
+            "Authorization: rawtoken123 60249-9434-7809",
+            "Authorization: [MASKED:TOKEN] 60249-9434-7809",
+        );
+        assert_clean("Authorization: ");
     }
 
     #[test]

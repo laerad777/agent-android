@@ -1,6 +1,6 @@
 use agent_android_screen_diff::{
-    AxTreeNode, NodeData, ScreenTreeDiff, SensitiveCategory, SensitiveScreenGuard,
-    HALT_HUMAN_REQUIRED,
+    AxTreeNode, HALT_HUMAN_REQUIRED, NodeData, ScreenTreeDiff, SensitiveCategory,
+    SensitiveScreenGuard,
 };
 
 fn leaf(text: &str, resource_id: &str) -> AxTreeNode {

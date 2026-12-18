@@ -179,8 +179,11 @@ const KEYWORDS: &[(SensitiveCategory, &[&str])] = &[
             "passcode",
             "pass code",
             "간편 비밀번호",
+            "간편비밀번호",
             "결제 비밀번호",
             "카드 비밀번호",
+            "보안카드",
+            "보안 카드",
         ],
     ),
     (
@@ -255,6 +258,11 @@ const KEYWORDS: &[(SensitiveCategory, &[&str])] = &[
             "request code",
             "get verification code",
             "verification code sent",
+            "otp",
+            "enter otp",
+            "verification code",
+            "인증번호",
+            "인증번호를 입력",
         ],
     ),
     (
@@ -457,12 +465,56 @@ impl SensitiveScreenGuard {
     }
 }
 
-fn collect_tree_signals(node: &AxTreeNode, out: &mut Vec<SensitiveMatch>) {
+/// Finance/payment/auth app package prefixes; any package or class name bearing one of
+/// these identities fail-closes automation even when the screen has no keyword.
+const SENSITIVE_PACKAGE_PREFIXES: &[&str] = &[
+    "com.kakaobank",
+    "viva.republica.toss",
+    "com.shinhan",
+    "com.kbstar",
+    "com.nhn.android.naverpay",
+    "com.samsung.android.spay",
+    "com.wooribank",
+    "com.hanabank",
+    "com.ibk",
+    "com.kbankwith",
+    "com.kakaopay",
+    "com.kbcard",
+    "com.shinhancard",
+    "com.samsungcard",
+    "com.hyundaicard",
+    "com.google.android.apps.authenticator2",
+    "com.azure.authenticator",
+];
+
+fn collect_package_signals(normalized: &str, out: &mut Vec<SensitiveMatch>) {
+    let bytes = normalized.as_bytes();
+    for pattern in SENSITIVE_PACKAGE_PREFIXES {
+        let Some((pos, _)) = normalized.match_indices(pattern).next() else {
+            continue;
+        };
+        let end = pos + pattern.len();
+        let ok_after = end >= bytes.len() || bytes[end] == b'.' || !is_ascii_word_byte(bytes[end]);
+        let ok_before = pos == 0 || bytes[pos - 1] == b'.' || !is_ascii_word_byte(bytes[pos - 1]);
+        if ok_after && ok_before {
+            out.push(SensitiveMatch {
+                category: SensitiveCategory::Payment,
+                keyword: pattern,
+                byte_start: pos,
+                byte_end: end,
+            });
+        }
+    }
+}
+
+fn collect_node_signals(node: &AxTreeNode, out: &mut Vec<SensitiveMatch>) {
     for signal in [
         node.data.text.as_str(),
         node.data.content_desc.as_str(),
         node.data.label.as_str(),
         node.data.resource_id.as_str(),
+        node.data.package.as_str(),
+        node.data.class_name.as_str(),
     ] {
         if signal.is_empty() {
             continue;
@@ -470,8 +522,21 @@ fn collect_tree_signals(node: &AxTreeNode, out: &mut Vec<SensitiveMatch>) {
         let normalized = normalize_for_matching(signal);
         collect_matches(&normalized, out);
     }
-    for child in &node.children {
-        collect_tree_signals(child, out);
+    for signal in [node.data.package.as_str(), node.data.class_name.as_str()] {
+        if signal.is_empty() {
+            continue;
+        }
+        let normalized = normalize_for_matching(signal);
+        collect_package_signals(&normalized, out);
+    }
+}
+
+/// Iterative preorder traversal over an explicit heap stack (no recursion limit).
+fn collect_tree_signals(root: &AxTreeNode, out: &mut Vec<SensitiveMatch>) {
+    let mut stack: Vec<&AxTreeNode> = vec![root];
+    while let Some(node) = stack.pop() {
+        collect_node_signals(node, out);
+        stack.extend(node.children.iter().rev());
     }
 }
 
@@ -696,16 +761,93 @@ mod tests {
     }
 
     #[test]
+    fn otp_and_verification_keywords_detected() {
+        for text in [
+            "OTP",
+            "otp code",
+            "Enter OTP",
+            "enter otp",
+            "Verification code",
+            "인증번호",
+            "인증번호를 입력하세요",
+        ] {
+            assert_category(text, SensitiveCategory::AuthCodeSend);
+        }
+        for text in [
+            "보안카드",
+            "보안카드 비밀번호",
+            "간편비밀번호",
+            "간편 비밀번호",
+        ] {
+            assert_category(text, SensitiveCategory::Pin);
+        }
+    }
+
+    #[test]
+    fn sensitive_package_or_class_fail_closes_tree() {
+        for package in [
+            "com.kakaobank.v2",
+            "viva.republica.toss",
+            "viva.republica.toss.home",
+            "com.shinhan.sol",
+            "com.kbstar.star",
+            "com.nhn.android.naverpay",
+            "com.samsung.android.spay",
+            "com.wooribank.one",
+            "com.hanabank.app",
+            "com.ibk.ibkapp",
+            "com.kbankwith.kbapp",
+        ] {
+            let tree = AxTreeNode::new(NodeData {
+                package: package.to_string(),
+                ..NodeData::new("홈")
+            });
+            let verdict = SensitiveScreenGuard::evaluate_tree(&tree);
+            assert!(verdict.is_halted(), "package {package}");
+            assert_eq!(verdict.status_code(), HALT_HUMAN_REQUIRED);
+            assert!(SensitiveScreenGuard::check_tree(&tree).is_err());
+        }
+        let class_tree = AxTreeNode::new(NodeData {
+            class_name: "com.kbstar.SecureMainActivity".to_string(),
+            ..NodeData::new("홈")
+        });
+        assert!(SensitiveScreenGuard::evaluate_tree(&class_tree).is_halted());
+        let safe_tree = AxTreeNode::new(NodeData {
+            package: "com.example.notes".to_string(),
+            class_name: "com.example.notes.MainActivity".to_string(),
+            ..NodeData::new("홈")
+        });
+        assert!(!SensitiveScreenGuard::evaluate_tree(&safe_tree).is_halted());
+    }
+
+    #[test]
+    fn deep_tree_evaluate_does_not_overflow_stack() {
+        let depth = 5_000;
+        let mut node = AxTreeNode::new(NodeData {
+            package: "com.kakaobank.app".to_string(),
+            ..NodeData::new("leaf")
+        });
+        for _ in 0..depth {
+            node = AxTreeNode::new(NodeData::new("node")).with_children(vec![node]);
+        }
+        let verdict = SensitiveScreenGuard::evaluate_tree(&node);
+        assert!(verdict.is_halted());
+        assert_eq!(verdict.status_code(), HALT_HUMAN_REQUIRED);
+        drop(node);
+    }
+
+    #[test]
     fn tree_scan_reads_text_content_desc_label_resource_id_children() {
-        let tree =
-            AxTreeNode::new(NodeData::new("홈")).with_children(vec![AxTreeNode::new(NodeData {
+        let tree = AxTreeNode::new(NodeData::new("홈")).with_children(vec![
+            AxTreeNode::new(NodeData {
                 content_desc: "Payment Confirmation".to_string(),
                 ..NodeData::new("")
             })
             .with_children(vec![AxTreeNode::new(NodeData {
                 resource_id: "checkout/captcha".to_string(),
                 ..NodeData::new("")
-            })])]);
+            })]),
+        ]);
         let verdict = SensitiveScreenGuard::evaluate_tree(&tree);
         assert!(verdict.is_halted());
         let categories = verdict.categories();

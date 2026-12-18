@@ -83,6 +83,21 @@ impl AxTreeNode {
     }
 }
 
+impl Drop for AxTreeNode {
+    /// Iterative deallocation: a recursive default drop would overflow the stack on
+    /// deeply nested trees (depth thousands), so children are drained onto a heap stack.
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+            // `node` now has no children; its own drop call hits the empty fast path.
+        }
+    }
+}
+
 /// A flattened node entry with deterministic path and digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashedNode {
@@ -194,7 +209,26 @@ pub fn hash_tree(root: &AxTreeNode) -> ScreenTree {
     let mut nodes = Vec::new();
     let root_path = "/".to_string();
     let root_disc = discriminator(&root.data);
-    let root_hash = visit(root, &root_path, &root_disc, 0, &mut nodes);
+    let root_self_hash = hash_self(&root_path, &root.data);
+    let root_child_layout = child_paths(&root.children);
+    let root_position = nodes.len();
+    nodes.push(HashedNode {
+        path: root_path.clone(),
+        discriminator: root_disc.clone(),
+        sibling_index: 0,
+        self_hash: root_self_hash.clone(),
+        subtree_hash: String::new(),
+        child_count: root.children.len(),
+        data: root.data.clone(),
+    });
+    let root_hash = visit_iter(
+        root,
+        root_path,
+        root_self_hash,
+        root_position,
+        root_child_layout,
+        &mut nodes,
+    );
     ScreenTree { root_hash, nodes }
 }
 
@@ -220,43 +254,87 @@ fn child_paths(children: &[AxTreeNode]) -> Vec<(String, usize)> {
     out
 }
 
-fn visit(
-    node: &AxTreeNode,
-    path: &str,
-    disc: &str,
-    sibling_index: usize,
+struct VisitFrame<'a> {
+    node: &'a AxTreeNode,
+    path: String,
+    self_hash: String,
+    position: usize,
+    child_layout: Vec<(String, usize)>,
+    next_child: usize,
+    child_hashes: Vec<String>,
+}
+
+/// Iterative preorder hashing over an explicit heap stack; identical output to a recursive
+/// visit, but immune to stack overflow at arbitrary tree depth.
+fn visit_iter<'a>(
+    root: &'a AxTreeNode,
+    root_path: String,
+    root_self_hash: String,
+    root_position: usize,
+    root_child_layout: Vec<(String, usize)>,
     out: &mut Vec<HashedNode>,
 ) -> String {
-    let self_hash = hash_self(path, &node.data);
-    let child_layout = child_paths(&node.children);
-    let position = out.len();
-    out.push(HashedNode {
-        path: path.to_string(),
-        discriminator: disc.to_string(),
-        sibling_index,
-        self_hash: self_hash.clone(),
-        subtree_hash: String::new(),
-        child_count: node.children.len(),
-        data: node.data.clone(),
-    });
-
-    let mut child_hashes: Vec<String> = Vec::with_capacity(node.children.len());
-    for (child, (child_disc, child_index)) in node.children.iter().zip(&child_layout) {
-        // `discriminator` output is already escaped, so segment assembly must not re-escape.
-        let segment = format!("{child_disc}[{child_index}]");
-        let child_path = if path == "/" {
-            format!("/{segment}")
-        } else {
-            format!("{path}/{segment}")
+    let mut stack: Vec<VisitFrame<'a>> = vec![VisitFrame {
+        node: root,
+        path: root_path,
+        self_hash: root_self_hash,
+        position: root_position,
+        child_layout: root_child_layout,
+        next_child: 0,
+        child_hashes: Vec::new(),
+    }];
+    while !stack.is_empty() {
+        let ready = {
+            let frame = stack.last_mut().expect("non-empty stack");
+            frame.next_child >= frame.node.children.len()
         };
-        let hash = visit(child, &child_path, child_disc, *child_index, out);
-        child_hashes.push(hash);
+        if !ready {
+            let frame = stack.last_mut().expect("non-empty stack");
+            let child_idx = frame.next_child;
+            frame.next_child += 1;
+            let node = frame.node;
+            let child = &node.children[child_idx];
+            let (child_disc, child_index) = &frame.child_layout[child_idx];
+            // `discriminator` output is already escaped, so segment assembly must not re-escape.
+            let segment = format!("{child_disc}[{child_index}]");
+            let child_path = if frame.path == "/" {
+                format!("/{segment}")
+            } else {
+                format!("{}/{segment}", frame.path)
+            };
+            let self_hash = hash_self(&child_path, &child.data);
+            let child_layout = child_paths(&child.children);
+            let position = out.len();
+            out.push(HashedNode {
+                path: child_path.clone(),
+                discriminator: child_disc.clone(),
+                sibling_index: *child_index,
+                self_hash: self_hash.clone(),
+                subtree_hash: String::new(),
+                child_count: child.children.len(),
+                data: child.data.clone(),
+            });
+            stack.push(VisitFrame {
+                node: child,
+                path: child_path,
+                self_hash,
+                position,
+                child_layout,
+                next_child: 0,
+                child_hashes: Vec::with_capacity(child.children.len()),
+            });
+            continue;
+        }
+        let frame = stack.pop().expect("non-empty stack");
+        let child_refs: Vec<&str> = frame.child_hashes.iter().map(String::as_str).collect();
+        let subtree_hash = hash_subtree(&frame.self_hash, &child_refs);
+        out[frame.position].subtree_hash = subtree_hash.clone();
+        match stack.last_mut() {
+            Some(parent) => parent.child_hashes.push(subtree_hash),
+            None => return subtree_hash,
+        }
     }
-
-    let child_refs: Vec<&str> = child_hashes.iter().map(String::as_str).collect();
-    let subtree_hash = hash_subtree(&self_hash, &child_refs);
-    out[position].subtree_hash = subtree_hash.clone();
-    subtree_hash
+    unreachable!("root frame always terminates by returning its subtree hash")
 }
 
 /// One field-level change on a node that exists at the same path in both trees.
@@ -696,6 +774,39 @@ mod tests {
             &ScreenTreeDiff::hash(&after),
         );
         assert_eq!(hashed, ScreenTreeDiff::diff(&before, &after));
+    }
+
+    #[test]
+    fn deep_nested_tree_hash_diff_and_drop_do_not_overflow_stack() {
+        fn chain(depth: usize, leaf_text: &str) -> AxTreeNode {
+            let mut node = AxTreeNode::new(NodeData::new(leaf_text).with_resource_id("leaf"));
+            for _ in 0..depth {
+                node = AxTreeNode::new(NodeData::new("n").with_resource_id("n"))
+                    .with_children(vec![node]);
+            }
+            node
+        }
+        let depth = 5_000;
+        let before = chain(depth, "old");
+        let after = chain(depth, "new");
+        let hashed = hash_tree(&before);
+        assert_eq!(hashed.nodes.len(), depth + 1);
+        assert_eq!(hashed.nodes[0].path, "/");
+        assert!(
+            hashed
+                .nodes
+                .last()
+                .expect("leaf")
+                .path
+                .ends_with("/id:leaf[0]")
+        );
+        let diff = diff_trees(&before, &after);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].changes[0].field, "text");
+        // Explicit deallocation must be iterative as well.
+        drop(hashed);
+        drop(before);
+        drop(after);
     }
 
     #[test]

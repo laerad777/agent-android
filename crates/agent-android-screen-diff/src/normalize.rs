@@ -26,6 +26,11 @@ fn fold_char(ch: char) -> Option<char> {
         '\u{FEFF}' => return None,
         other => other,
     };
+    // Tilde-like separators (including full-width forms folded above) are RRN delimiters.
+    let folded = match folded {
+        '~' | '\u{301C}' | '\u{223C}' | '\u{02DC}' => '-',
+        other => other,
+    };
     if is_zero_width(folded) {
         None
     } else {
@@ -34,8 +39,8 @@ fn fold_char(ch: char) -> Option<char> {
 }
 
 /// Normalize text for case-insensitive keyword matching: fold full-width ASCII, unify
-/// dash/space variants, strip zero-width characters, lowercase, collapse whitespace to a
-/// single ASCII space, and trim.
+/// dash/tilde/space variants, strip zero-width characters, lowercase, collapse whitespace
+/// to a single ASCII space, and trim.
 pub(crate) fn normalize_for_matching(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -62,8 +67,9 @@ pub(crate) fn normalize_for_matching(input: &str) -> String {
 }
 
 /// Normalize text while preserving a per-byte map back to `(orig_start, orig_end)` byte
-/// offsets in `input`. Full-width ASCII is folded, dashes unified, zero-width characters
-/// removed, and characters lowercased; whitespace is preserved as-is.
+/// offsets in `input`. Full-width ASCII is folded, dashes and tilde-like separators
+/// unified, zero-width characters removed, and characters lowercased; whitespace is
+/// preserved as-is.
 pub(crate) fn normalize_with_map(input: &str) -> (String, Vec<(usize, usize)>) {
     let mut norm = String::with_capacity(input.len());
     let mut map = Vec::with_capacity(input.len());
