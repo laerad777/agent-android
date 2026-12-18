@@ -13,6 +13,9 @@ use crate::ClockSource;
 /// Replacement value written for any sensitive metadata field.
 pub const AUDIT_MASK: &str = "[MASKED]";
 
+/// Replacement value written for masked resident registration numbers.
+pub const RRN_MASK: &str = "[REDACTED_RRN]";
+
 const SENSITIVE_KEYWORDS: &[&str] = &[
     "secret",
     "pin",
@@ -30,9 +33,25 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
     "private_key",
     "api_key",
     "apikey",
+    "rrn",
+    "resident",
+    "resident_registration",
+    "주민",
+    "등록번호",
     "비밀",
     "인증번호",
     "핀번호",
+];
+
+const CONTENT_SECRET_KEYWORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "pin",
+    "otp",
+    "cookie",
 ];
 
 /// Fail-closed sensitivity classifier for structured audit field names.
@@ -47,13 +66,239 @@ pub fn is_sensitive_field(key: &str) -> bool {
         .any(|keyword| lower.contains(keyword))
 }
 
-/// Return the masked or original value for a metadata field.
+/// Fail-closed content sanitizer for arbitrary audit text.
+///
+/// Masks Korean resident registration numbers (RRN) in contiguous and
+/// separator-delimited forms, then masks inline credential assignments such
+/// as `Bearer <token>`, `token=...`, `pin=...`, `otp=...`, `password=...`,
+/// `secret=...`, `cookie=...`, and Korean `인증번호`/`비밀번호`/`PIN` values.
+pub fn sanitize_content(value: &str) -> String {
+    let rrn_masked = mask_rrn_patterns(value);
+    mask_inline_secrets(&rrn_masked)
+}
+
+/// Return the masked or content-sanitized value for a metadata field.
 pub fn sanitize_field(key: &str, value: &str) -> String {
     if is_sensitive_field(key) {
         AUDIT_MASK.to_string()
     } else {
-        value.to_string()
+        sanitize_content(value)
     }
+}
+
+fn is_rrn_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '-' | '~' | '〜' | '～' | '–' | '—' | '―' | '−')
+}
+
+/// Match an RRN starting at `start`: 13+ contiguous digits, or 6 digits,
+/// separator run (dashes, tildes, Unicode dashes, whitespace), 7+ digits.
+fn match_rrn_at(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut first_end = start;
+    while first_end < bytes.len() && bytes[first_end].is_ascii_digit() {
+        first_end += 1;
+    }
+    let first_len = first_end - start;
+    if first_len >= 13 {
+        return Some(first_end);
+    }
+    if first_len != 6 {
+        return None;
+    }
+    let mut cursor = first_end;
+    while cursor < bytes.len() {
+        let ch = input[cursor..].chars().next()?;
+        if is_rrn_separator(ch) {
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if cursor == first_end {
+        return None;
+    }
+    let second_start = cursor;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+    }
+    if cursor - second_start >= 7 {
+        Some(cursor)
+    } else {
+        None
+    }
+}
+
+/// Mask RRN patterns while preserving every other byte of the input.
+fn mask_rrn_patterns(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() && (index == 0 || !bytes[index - 1].is_ascii_digit()) {
+            if let Some(end) = match_rrn_at(input, index) {
+                out.push_str(RRN_MASK);
+                index = end;
+                continue;
+            }
+        }
+        let ch = input[index..].chars().next().expect("char boundary");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+fn matches_keyword_ci(bytes: &[u8], at: usize, keyword: &str) -> bool {
+    let kw = keyword.as_bytes();
+    at + kw.len() <= bytes.len() && bytes[at..at + kw.len()].eq_ignore_ascii_case(kw)
+}
+
+fn has_keyword_boundary_before(input: &str, at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    let prev = input[..at].chars().next_back().expect("char boundary");
+    !prev.is_ascii_alphanumeric()
+}
+
+fn skip_whitespace(input: &str, mut at: usize) -> usize {
+    let bytes = input.as_bytes();
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+fn is_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b',' | b';' | b'&' | b')' | b']' | b'}' | b'"' | b'\'' | b'|' | b'<' | b'>'
+        )
+}
+
+/// Locate the value span immediately following a detected keyword position.
+fn scan_value(input: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    let quote = match bytes[start] {
+        b'"' | b'\'' => Some(bytes[start]),
+        _ => None,
+    };
+    let value_start = if quote.is_some() { start + 1 } else { start };
+    let mut end = value_start;
+    if let Some(closing) = quote {
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if byte == closing || byte == b'\n' || byte == b'\r' {
+                break;
+            }
+            end += 1;
+        }
+    } else {
+        while end < bytes.len() && !is_value_delimiter(bytes[end]) {
+            end += 1;
+        }
+    }
+    if end > value_start {
+        Some((value_start, end))
+    } else {
+        None
+    }
+}
+
+/// Value span for an inline credential keyword starting at `at`.
+fn match_inline_secret_at(input: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    if at >= bytes.len() {
+        return None;
+    }
+
+    if has_keyword_boundary_before(input, at) && matches_keyword_ci(bytes, at, "bearer") {
+        let after = at + "bearer".len();
+        let start = skip_whitespace(input, after);
+        if start > after {
+            if let Some(span) = scan_value(input, start) {
+                return Some(span);
+            }
+        }
+    }
+
+    if has_keyword_boundary_before(input, at) {
+        for keyword in CONTENT_SECRET_KEYWORDS {
+            if !matches_keyword_ci(bytes, at, keyword) {
+                continue;
+            }
+            let after = at + keyword.len();
+            let mut cursor = skip_whitespace(input, after);
+            if cursor < bytes.len() && (bytes[cursor] == b'=' || bytes[cursor] == b':') {
+                cursor += 1;
+                cursor = skip_whitespace(input, cursor);
+                if let Some(span) = scan_value(input, cursor) {
+                    return Some(span);
+                }
+            }
+            if *keyword == "pin" {
+                let spaced = skip_whitespace(input, after);
+                if spaced > after && spaced < bytes.len() && bytes[spaced].is_ascii_alphanumeric() {
+                    if let Some(span) = scan_value(input, spaced) {
+                        return Some(span);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
+    for keyword in ["인증번호", "비밀번호"] {
+        if input[at..].starts_with(keyword) {
+            let mut cursor = at + keyword.len();
+            while cursor < bytes.len() {
+                let ch = input[cursor..].chars().next().expect("char boundary");
+                if ch.is_whitespace()
+                    || matches!(ch, ':' | '=' | '-' | '：')
+                    || matches!(ch, '은' | '는' | '이' | '가' | '를' | '의' | '에' | '로')
+                {
+                    cursor += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if cursor < bytes.len() && bytes[cursor].is_ascii_alphanumeric() {
+                if let Some(span) = scan_value(input, cursor) {
+                    return Some(span);
+                }
+            }
+            return None;
+        }
+    }
+
+    None
+}
+
+/// Mask inline credential values while preserving surrounding text.
+fn mask_inline_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some((value_start, value_end)) = match_inline_secret_at(input, index) {
+            if value_start >= cursor {
+                out.push_str(&input[cursor..value_start]);
+                out.push_str(AUDIT_MASK);
+                cursor = value_end;
+                index = value_end;
+                continue;
+            }
+        }
+        let ch = input[index..].chars().next().expect("char boundary");
+        index += ch.len_utf8();
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 /// Deterministic audit result classification.
@@ -168,16 +413,16 @@ impl AuditEntry {
         out.push_str(",\"timestamp_ms\":");
         out.push_str(&timestamp_ms.to_string());
         out.push_str(",\"serial\":");
-        json::push_quoted(&mut out, &self.serial);
+        json::push_quoted(&mut out, &sanitize_content(&self.serial));
         out.push_str(",\"action\":");
-        json::push_quoted(&mut out, &self.action);
+        json::push_quoted(&mut out, &sanitize_content(&self.action));
         out.push_str(",\"duration_ms\":");
         out.push_str(&duration_ms.to_string());
         out.push_str(",\"result\":");
         json::push_quoted(&mut out, self.result.as_str());
         out.push_str(",\"detail\":");
         match &self.detail {
-            Some(detail) => json::push_quoted(&mut out, detail),
+            Some(detail) => json::push_quoted(&mut out, &sanitize_content(detail)),
             None => out.push_str("null"),
         }
         out.push_str(",\"fields\":{");
@@ -399,6 +644,104 @@ mod tests {
         }
         assert_eq!(sanitize_field("pin", "1234"), AUDIT_MASK);
         assert_eq!(sanitize_field("safe", "value"), "value");
+    }
+
+    #[test]
+    fn rrn_and_registration_keys_are_sensitive() {
+        for key in [
+            "rrn",
+            "RRN",
+            "resident",
+            "resident_registration",
+            "resident_registration_number",
+            "주민등록번호",
+            "주민번호",
+            "등록번호",
+        ] {
+            assert!(is_sensitive_field(key), "expected sensitive: {key}");
+        }
+        assert_eq!(sanitize_field("rrn", "900101-1234567"), AUDIT_MASK);
+        assert_eq!(sanitize_field("주민등록번호", "900101-1234567"), AUDIT_MASK);
+        assert_eq!(
+            sanitize_field("resident_registration_number", "900101-1234567"),
+            AUDIT_MASK
+        );
+    }
+
+    #[test]
+    fn content_sanitizer_masks_rrn_variants() {
+        for raw in [
+            "9001011234567",
+            "900101-1234567",
+            "900101~1234567",
+            "900101〜1234567",
+            "900101～1234567",
+            "900101–1234567",
+            "900101—1234567",
+            "900101―1234567",
+            "900101−1234567",
+            "900101 1234567",
+            "900101 - 1234567",
+        ] {
+            let masked = sanitize_content(&format!("주민등록번호 {raw} 확인"));
+            assert!(masked.contains(RRN_MASK), "not masked: {raw} -> {masked}");
+            assert!(
+                !masked.contains("900101"),
+                "prefix leaked: {raw} -> {masked}"
+            );
+            assert!(
+                !masked.contains("1234567"),
+                "suffix leaked: {raw} -> {masked}"
+            );
+        }
+        let masked = sanitize_field("device_model", "주민등록번호 900101~1234567");
+        assert!(masked.contains(RRN_MASK));
+        assert!(!masked.contains("900101"));
+        assert!(!masked.contains("1234567"));
+    }
+
+    #[test]
+    fn content_sanitizer_masks_inline_credentials() {
+        for (raw, secret) in [
+            ("token=tok_abc123", "tok_abc123"),
+            ("pin=123456", "123456"),
+            ("otp=998877", "998877"),
+            ("password=hunter2", "hunter2"),
+            ("secret=s3cr3t", "s3cr3t"),
+            ("cookie=session=xyz789", "xyz789"),
+            ("Bearer abcdef123456", "abcdef123456"),
+            ("인증번호 123456", "123456"),
+            ("인증번호: 654321", "654321"),
+            ("비밀번호는 778899", "778899"),
+            ("PIN 445566", "445566"),
+        ] {
+            let masked = sanitize_content(raw);
+            assert!(
+                !masked.contains(secret),
+                "leaked [{secret}] from {raw}: {masked}"
+            );
+            assert!(masked.contains(AUDIT_MASK), "expected mask: {masked}");
+        }
+    }
+
+    #[test]
+    fn json_line_masks_rrn_and_inline_secrets_end_to_end() {
+        let entry = AuditEntry::new(
+            "S21",
+            "purchase.approve",
+            Duration::from_millis(9),
+            AuditResult::Success,
+        )
+        .with_detail("pin=123456 / otp=998877 / Bearer abcdef123456 / 900101-1234567")
+        .with_field("device_model", "주민등록번호 900101~1234567")
+        .with_field("resident_registration_number", "900101-1234567");
+
+        let line = entry.to_json_line(3, 1_700_000_000_000);
+        for secret in ["123456", "998877", "abcdef123456", "900101", "1234567"] {
+            assert!(!line.contains(secret), "leaked [{secret}] in {line}");
+        }
+        assert_eq!(line.matches(RRN_MASK).count(), 2);
+        assert_eq!(line.matches(AUDIT_MASK).count(), 4);
     }
 
     #[test]
