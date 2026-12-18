@@ -1,0 +1,13 @@
+[package]
+name = "android-execution-kernel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Zero-dependency, std-only execution-safety kernel: exact purchase payment gate, ADB device lease lock, action loop breaker, and masked audit redaction."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
