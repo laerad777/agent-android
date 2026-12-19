@@ -67,6 +67,7 @@ dependencies = [
  "agent-android-mcp",
  "agent-android-protocol",
  "agent-android-vision",
+ "android-ilux-cutover",
  "anyhow",
  "base64 0.22.1",
  "clap",
@@ -86,6 +87,7 @@ version = "0.9.6"
 dependencies = [
  "agent-android-protocol",
  "agent-android-vision",
+ "android-ilux-cutover",
  "async-trait",
  "base64 0.22.1",
  "chrono",
@@ -195,6 +197,10 @@ checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "android-ilux-cutover"
+version = "0.1.0"
 
 [[package]]
 name = "android_system_properties"

@@ -283,6 +283,27 @@ impl ControlLock {
         self.external_lock_path.as_deref()
     }
 
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Construct a `PublicLease` projection from an integer millisecond expiry.
+    pub fn public_lease_from_ms(
+        owner: String,
+        reason: String,
+        expires_at_ms: u64,
+        mine: bool,
+        epoch: u64,
+    ) -> PublicLease {
+        PublicLease {
+            owner,
+            reason,
+            expires_at: (expires_at_ms as f64) / 1000.0,
+            mine,
+            epoch,
+        }
+    }
+
     fn acquire_external(&self) -> CoreResult<()> {
         let Some(path) = self.external_lock_path.clone() else {
             return Ok(());

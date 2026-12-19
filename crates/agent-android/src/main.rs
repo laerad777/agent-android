@@ -763,6 +763,11 @@ enum Commands {
         #[arg(long = "check-sms-provider")]
         check_sms_provider: bool,
     },
+    /// Staged ilux Rust core cutover controls (`status`, `purchase-gate`, `lease`; default `ILUX_CORE_MODE=off`).
+    Ilux {
+        #[command(subcommand)]
+        command: commands::ilux::IluxCommand,
+    },
     /// Hand off Keyguard/BiometricPrompt/FLAG_SECURE screen to human owner and wait for completion.
     WaitAuth {
         #[arg(long)]
@@ -1309,6 +1314,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
 
     let rt_dir = resolve_runtime_dir(cli.runtime_dir.as_deref());
     let sess_key = resolve_session_key(cli.session.as_deref());
+
+    // `ilux`: env-configured ilux Rust core cutover commands (default ILUX_CORE_MODE=off; no ADB device needed).
+    if let Commands::Ilux { ref command } = cli.command {
+        let res = commands::ilux::run_ilux(command);
+        return finish_result("ilux", res, &cli);
+    }
 
     // `health`: non-invasive read-only preflight (fleet alias aware, no daemon split).
     if let Commands::Health {
@@ -2103,7 +2114,7 @@ fn cli_to_daemon_rpc(
 ) -> Option<CoreResult<(&'static str, Value)>> {
     let sk = session_key.map(ToString::to_string);
     match &cli.command {
-        Commands::Health { .. } => None,
+        Commands::Health { .. } | Commands::Ilux { .. } => None,
         Commands::Doctor { device } => Some(Ok((
             "doctor",
             json!({ "device_checks": device, "serial": cli.serial }),
@@ -4332,12 +4343,12 @@ async fn dispatch_command(
                 })
                 .await
         }
-        Commands::Health { .. } => {
-            // `health` is intercepted in `run_cli` before dispatch (it bypasses the
-            // daemon split). Keep dispatch total: a direct call gets an explicit error.
+        Commands::Health { .. } | Commands::Ilux { .. } => {
+            // `health` and `ilux` are intercepted in `run_cli` before dispatch (they bypass
+            // the daemon split). Keep dispatch total: a direct call gets an explicit error.
             Err(CoreError::coded(
                 "INVALID_PARAMS",
-                "`health` is handled before dispatch and cannot be routed to the daemon.",
+                "`health`/`ilux` are handled before dispatch and cannot be routed to the daemon.",
             ))
         }
         Commands::WaitAuth {

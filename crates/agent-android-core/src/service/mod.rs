@@ -581,6 +581,10 @@ pub struct AndroidClient {
     takeover_guard: Arc<TakeoverObservationGuard>,
     approval_broker: Arc<ApprovalBroker>,
     aoa_pool: Arc<Mutex<HashMap<String, AoaHidSessionPool<AnyAoaTransport>>>>,
+    ilux_runtime: Result<
+        android_ilux_cutover::runtime::IluxRuntime,
+        android_ilux_cutover::runtime::RuntimeConfigError,
+    >,
     #[cfg(test)]
     skip_lineage_check_for_test: bool,
 }
@@ -746,6 +750,7 @@ impl AndroidClient {
             takeover_guard,
             approval_broker,
             aoa_pool: Arc::new(Mutex::new(HashMap::new())),
+            ilux_runtime: android_ilux_cutover::runtime::IluxRuntime::from_env(),
             #[cfg(test)]
             skip_lineage_check_for_test: false,
         }
@@ -756,6 +761,49 @@ impl AndroidClient {
     pub fn with_require_control_epoch(mut self, require: bool) -> Self {
         self.require_control_epoch = require;
         self
+    }
+
+    /// Override the environment-loaded [`android_ilux_cutover::runtime::IluxRuntime`].
+    #[must_use]
+    pub fn with_ilux_runtime(
+        mut self,
+        runtime: android_ilux_cutover::runtime::IluxRuntime,
+    ) -> Self {
+        self.ilux_runtime = Ok(runtime);
+        self
+    }
+
+    /// Access the active `IluxRuntime`, failing closed on invalid `ILUX_CORE_*` env configuration.
+    pub fn ilux_runtime(&self) -> CoreResult<&android_ilux_cutover::runtime::IluxRuntime> {
+        self.ilux_runtime
+            .as_ref()
+            .map_err(|err| crate::ilux_cutover::config_error_to_core(*err))
+    }
+
+    /// Effective `ILUX_CORE_MODE` (`off` default | `shadow` | `primary`).
+    pub fn ilux_mode(&self) -> CoreResult<crate::ilux_cutover::IluxCutoverMode> {
+        Ok(self.ilux_runtime()?.mode())
+    }
+
+    /// Inspect effective `ILUX_CORE_*` configuration and optionally probe `/healthz`.
+    pub fn ilux_status(
+        &self,
+        probe_health: bool,
+        request_id: Option<&str>,
+    ) -> CoreResult<crate::ilux_cutover::IluxStatusReport> {
+        let rt = self.ilux_runtime()?;
+        crate::ilux_cutover::probe_ilux_status(rt, probe_health, request_id)
+    }
+
+    /// Evaluate a checkout purchase gate through the configured `IluxRuntime`.
+    pub fn evaluate_purchase_gate(
+        &self,
+        intent: &crate::ilux_cutover::PurchaseIntentInput,
+        proof: &crate::ilux_cutover::PurchaseProofInput,
+        request_id: Option<&str>,
+    ) -> CoreResult<crate::ilux_cutover::PurchaseGateReport> {
+        let rt = self.ilux_runtime()?;
+        crate::ilux_cutover::evaluate_purchase_gate_with_runtime(rt, intent, proof, request_id)
     }
 
     /// Override process-lineage anti-self-approval verification for `resume()` (used by mock

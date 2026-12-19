@@ -274,6 +274,149 @@ impl AndroidClient {
             self.estop.check_fast()?;
             self.enforce_control_enabled_and_not_paused(&format!("control_lock:{op}"))?;
         }
+        let ilux_rt = self.ilux_runtime()?;
+        if ilux_rt.mode() == crate::ilux_cutover::IluxCutoverMode::Primary {
+            let mut resp = match op.as_str() {
+                "status" | "" => {
+                    let lease = crate::ilux_cutover::read_persisted_primary_lease(
+                        self.control_lock.directory(),
+                    )?;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|d| u64::try_from(d.as_millis()).ok())
+                        .unwrap_or(0);
+                    let active = lease.filter(|l| l.expires_at_ms > now_ms);
+                    let caller_hash = session_key
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            use sha2::{Digest, Sha256};
+                            let mut h = Sha256::new();
+                            h.update(s.as_bytes());
+                            format!("{:x}", h.finalize())
+                        });
+                    let (pub_lease, ep) = match active {
+                        Some(l) => {
+                            let mine = caller_hash.as_deref() == Some(l.owner_hash.as_str());
+                            let ep = l.fencing_token;
+                            (
+                                Some(ControlLock::public_lease_from_ms(
+                                    l.owner,
+                                    l.reason,
+                                    l.expires_at_ms,
+                                    mine,
+                                    ep,
+                                )),
+                                Some(ep),
+                            )
+                        }
+                        None => (None, None),
+                    };
+                    ControlLockResponse {
+                        ok: true,
+                        control_lock: pub_lease,
+                        keep_awake_active: None,
+                        control_epoch: ep,
+                    }
+                }
+                "acquire" => {
+                    let resolved_serial = match self.serial.as_deref() {
+                        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                        _ => self.backend.resolve_serial(None).await?,
+                    };
+                    let persisted = crate::ilux_cutover::acquire_primary_adb_lease(
+                        ilux_rt,
+                        self.control_lock.directory(),
+                        crate::ilux_cutover::PrimaryLeaseAcquireParams {
+                            serial: &resolved_serial,
+                            session_key,
+                            owner,
+                            reason,
+                            ttl_secs: ttl,
+                            request_id: None,
+                        },
+                    )?;
+                    let ep = persisted.fencing_token;
+                    ControlLockResponse {
+                        ok: true,
+                        control_lock: Some(ControlLock::public_lease_from_ms(
+                            persisted.owner,
+                            persisted.reason,
+                            persisted.expires_at_ms,
+                            true,
+                            ep,
+                        )),
+                        keep_awake_active: Some(true),
+                        control_epoch: Some(ep),
+                    }
+                }
+                "release" => {
+                    let released_ep = crate::ilux_cutover::release_primary_adb_lease(
+                        ilux_rt,
+                        self.control_lock.directory(),
+                        session_key,
+                        None,
+                    )?;
+                    ControlLockResponse {
+                        ok: true,
+                        control_lock: None,
+                        keep_awake_active: None,
+                        control_epoch: Some(released_ep),
+                    }
+                }
+                "renew" | "preempt" => {
+                    return Err(CoreError::coded(
+                        "UNSUPPORTED_IN_PRIMARY",
+                        format!(
+                            "control_lock '{op}' is not supported under ILUX_CORE_MODE=primary; release and re-acquire with a fresh fencing token."
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Expected acquire, release, wait or status.",
+                    ));
+                }
+            };
+            if op == "acquire" && resp.ok {
+                if let Some(ep) = resp.control_epoch {
+                    self.record_observed_epoch(session_key, ep);
+                }
+                if let Ok(serial) = self.backend.resolve_serial(self.serial.as_deref()).await {
+                    let orig_stay = self
+                        .backend
+                        .get_setting("global", "stay_on_while_plugged_in", Some(&serial))
+                        .await
+                        .ok()
+                        .flatten();
+                    let orig_to = self
+                        .backend
+                        .get_setting("system", "screen_off_timeout", Some(&serial))
+                        .await
+                        .ok()
+                        .flatten();
+                    self.keep_awake
+                        .record_snapshot(&serial, orig_stay.clone(), orig_to.clone());
+                    let _ = self
+                        .settings_journal
+                        .record_keep_awake(&serial, orig_stay, orig_to);
+                    let _ = self
+                        .backend
+                        .put_setting_verified("global", "stay_on_while_plugged_in", "7", Some(&serial))
+                        .await;
+                }
+                resp.keep_awake_active = Some(self.keep_awake.is_active());
+            } else if op == "release" && resp.ok {
+                self.clear_observed_epoch(session_key, resp.control_epoch);
+                if end_keep_awake {
+                    self.restore_keep_awake().await;
+                    resp.keep_awake_active = Some(false);
+                }
+            }
+            return Ok(resp);
+        }
         let mut resp = match op.as_str() {
             "renew" => self.control_lock.renew(session_key, ttl)?,
             "preempt" => self.control_lock.preempt(session_key, owner, reason, ttl)?,
