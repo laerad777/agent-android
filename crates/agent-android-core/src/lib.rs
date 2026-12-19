@@ -17,6 +17,7 @@ pub mod fleet_config;
 pub mod flow;
 pub mod health;
 pub mod html_report;
+pub mod ilux_cutover;
 pub mod ipc;
 pub mod journal;
 pub mod ner;
@@ -113,6 +114,13 @@ pub use flow::{
 };
 pub use html_report::{
     build_otel_trace_json, escape_html, render_diagnose_html, render_timeline_html,
+};
+pub use ilux_cutover::{
+    DEFAULT_ILUX_CORE_ADDR, DEFAULT_ILUX_CORE_TIMEOUT_MS, DirectLeaseReport, ENV_ILUX_CORE_ADDR,
+    ENV_ILUX_CORE_LEASE_CONTRACT, ENV_ILUX_CORE_MODE, ENV_ILUX_CORE_TIMEOUT_MS, IluxCutoverMode,
+    IluxLeaseWireContract, IluxRuntimeConfig, IluxStatusReport, PersistedIluxLease,
+    PurchaseGateReport, PurchaseIntentInput, PurchaseProductInput, PurchaseProofInput,
+    direct_ilux_lease_op, evaluate_purchase_gate_with_runtime, probe_ilux_status,
 };
 pub use ipc::{
     DEFAULT_IPC_TIMEOUT_SECS, OPERATOR_UID_ENV, PeerCredentials, RpcDispatcher, RpcRequest,

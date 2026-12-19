@@ -189,6 +189,57 @@ impl<'a> PurchaseCutoverRouter<'a> {
     }
 }
 
+pub const DEFAULT_PURCHASE_CARD: &str = "naver_pay_line_friends_shinhan_9905";
+
+/// Deterministic local purchase gate evaluator (integer-only exact 1-won policy).
+///
+/// Mirrors `ilux-core-server` `phone_purchase.evaluate_gate` rules with zero floats
+/// and zero tolerance. Used as the local authority in `off` and `shadow` modes.
+pub fn local_evaluate_purchase_gate(
+    intent: &PurchaseIntent<'_>,
+    proof: &PurchaseProof<'_>,
+) -> PurchaseDecision {
+    if proof.buyer_id != intent.buyer_id
+        || !matches!(
+            intent.buyer_id,
+            "reflexion" | "reflex777" | "lgdirect" | "jiyoung_c"
+        )
+    {
+        return Err(PurchaseBlock::UnassignedBuyer);
+    }
+    let product = proof.product.ok_or(PurchaseBlock::MissingAttestation)?;
+    let option_color = proof
+        .option_color
+        .ok_or(PurchaseBlock::MissingAttestation)?;
+    let quantity = proof.quantity.ok_or(PurchaseBlock::MissingAttestation)?;
+    let address = proof.address.ok_or(PurchaseBlock::MissingAttestation)?;
+    let safe_phone = proof.safe_phone.ok_or(PurchaseBlock::MissingAttestation)?;
+    let button_amount_won = proof
+        .button_amount_won
+        .ok_or(PurchaseBlock::MissingAttestation)?;
+    let card = proof.card.ok_or(PurchaseBlock::MissingAttestation)?;
+
+    if product.model_key != intent.product.model_key
+        || product.name != intent.product.name
+        || option_color != intent.option_color
+        || quantity != intent.quantity
+        || address != intent.random_address
+        || safe_phone != intent.safe_phone
+    {
+        return Err(PurchaseBlock::AttestationMismatch);
+    }
+    if button_amount_won != intent.target_amount_won {
+        return Err(PurchaseBlock::AmountMismatch);
+    }
+    let expected_card = intent
+        .exact_amount_card_override
+        .unwrap_or(DEFAULT_PURCHASE_CARD);
+    if card != expected_card {
+        return Err(PurchaseBlock::WrongCard);
+    }
+    Ok(())
+}
+
 fn exact_boundary(intent: &PurchaseIntent<'_>, proof: &PurchaseProof<'_>) -> PurchaseDecision {
     if proof.buyer_id != intent.buyer_id
         || !matches!(
@@ -337,11 +388,46 @@ impl AdbLease {
     pub fn lease_key(&self) -> &str {
         &self.key
     }
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
     pub const fn fencing_token(&self) -> NonZeroU64 {
         self.grant.fencing_token
     }
     pub const fn expires_at_ms(&self) -> u64 {
         self.grant.expires_at_ms
+    }
+
+    /// Reconstruct a primary remote lease receipt persisted across CLI invocations.
+    ///
+    /// Binds strictly to `Authority::Ilux(endpoint, wire)` so `AdbLeaseCutoverRouter::release`
+    /// still rejects any mismatching mode, endpoint, or wire contract with `WrongAuthority`.
+    pub fn from_persisted_primary(
+        serial: &str,
+        owner: &str,
+        grant: LeaseGrant,
+        endpoint: SocketAddr,
+        wire: LeaseWireContract,
+    ) -> Result<Self, LeaseError> {
+        let valid = |text: &str| {
+            !text.is_empty()
+                && text.len() <= 255
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        if !valid(serial)
+            || !valid(owner)
+            || !endpoint.ip().is_loopback()
+            || endpoint.port() == 0
+            || matches!(endpoint, SocketAddr::V6(v6) if v6.scope_id() != 0)
+        {
+            return Err(LeaseError::InvalidInput);
+        }
+        Ok(Self {
+            key: format!("adb:{serial}"),
+            owner: owner.to_owned(),
+            grant,
+            authority: Authority::Ilux(endpoint, wire),
+        })
     }
 }
 

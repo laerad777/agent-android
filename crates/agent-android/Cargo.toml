@@ -27,6 +27,7 @@ agent-android-protocol.workspace = true
 agent-android-vision.workspace = true
 agent-android-core.workspace = true
 agent-android-mcp.workspace = true
+android-ilux-cutover.workspace = true
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true
