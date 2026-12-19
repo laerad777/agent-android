@@ -1,0 +1,13 @@
+[package]
+name = "android-core-platform"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Std-only core platform primitives for agent-android: fail-closed screen policy, redaction, and bounded audit ring."
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
