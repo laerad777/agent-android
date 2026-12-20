@@ -427,3 +427,41 @@ async fn android_client_shadow_and_primary_live_server_wiring_e2e() {
 
     server_v2.shutdown_cleanly();
 }
+
+#[tokio::test]
+async fn android_client_corrupt_ilux_lease_receipt_fails_closed() {
+    let rt_dir = TempDir::new().unwrap();
+    let control_dir = rt_dir.path().join("mock-control");
+    fs::create_dir_all(&control_dir).unwrap();
+    fs::write(control_dir.join("ilux_lease.json"), b"{corrupt json").unwrap();
+
+    let primary_rt = IluxRuntime::from_config(IluxRuntimeConfig {
+        mode: IluxCutoverMode::Primary,
+        addr: "127.0.0.1:18790".parse().unwrap(),
+        timeout: Duration::from_millis(500),
+        lease_contract: IluxLeaseWireContract::Main,
+    })
+    .unwrap();
+    let client = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        Some("R3CR409R71J".to_string()),
+        true,
+        false,
+        false,
+        None,
+        rt_dir.path().to_path_buf(),
+    )
+    .with_ilux_runtime(primary_rt);
+
+    let err_status = client
+        .control_lock_op("status", Some("sess-a"), None, None, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err_status.code(), "CORRUPT_ILUX_LEASE");
+
+    let err_release = client
+        .control_lock_op("release", Some("sess-a"), None, None, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err_release.code(), "CORRUPT_ILUX_LEASE");
+}

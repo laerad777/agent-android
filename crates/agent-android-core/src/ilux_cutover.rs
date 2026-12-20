@@ -410,7 +410,15 @@ fn format_client_error(err: ClientError) -> String {
 pub fn read_persisted_primary_lease(control_dir: &Path) -> CoreResult<Option<PersistedIluxLease>> {
     let path = control_dir.join(ILUX_LEASE_FILENAME);
     match read_private_bytes(&path)? {
-        Some(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Some(bytes) => {
+            let lease: PersistedIluxLease = serde_json::from_slice(&bytes).map_err(|_| {
+                CoreError::coded(
+                    "CORRUPT_ILUX_LEASE",
+                    "Persisted ilux primary lease receipt is malformed; drain or remove before retrying.",
+                )
+            })?;
+            Ok(Some(lease))
+        }
         None => Ok(None),
     }
 }
