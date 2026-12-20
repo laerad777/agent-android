@@ -1,6 +1,9 @@
+//! Minimal RFC 8259 JSON parser with bounded recursion depth and zero panics.
+
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 
-const MAX_DEPTH: usize = 32;
+/// Maximum container nesting depth (`[` / `{`) accepted by the parser.
+pub const MAX_DEPTH: usize = 32;
 
 type Object<'a> = BTreeMap<Cow<'a, str>, Value<'a>>;
 
@@ -46,6 +49,20 @@ impl Value<'_> {
     }
 }
 
+/// Returns `true` iff `input` is a valid, unique-key JSON value within [`MAX_DEPTH`].
+pub fn validate(input: &str) -> bool {
+    parse(input).is_some()
+}
+
+/// Parses a standalone JSON string literal (including UTF-16 surrogate pairs) and returns its
+/// decoded UTF-8 contents, or `None` if malformed.
+pub fn parse_string_literal(input: &str) -> Option<String> {
+    match parse(input)? {
+        Value::String(text) => Some(text.into_owned()),
+        _ => None,
+    }
+}
+
 pub(crate) fn parse(input: &str) -> Option<Value<'_>> {
     let mut parser = Parser(input);
     let value = parser.value(0)?;
@@ -66,7 +83,7 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self, depth: usize) -> Option<Value<'a>> {
-        if depth == MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             return None;
         }
         self.whitespace();
@@ -136,9 +153,10 @@ impl<'a> Parser<'a> {
                 .0
                 .bytes()
                 .position(|b| b <= 0x1f || matches!(b, b'"' | b'\\'))?;
-            let (part, rest) = self.0.split_at(end);
-            self.0 = &rest[1..];
-            match rest.as_bytes()[0] {
+            let (part, rest) = self.0.split_at_checked(end)?;
+            let marker = *rest.as_bytes().first()?;
+            self.0 = rest.get(1..)?;
+            match marker {
                 b'"' => {
                     return Some(match decoded {
                         Some(mut value) => {
@@ -146,7 +164,7 @@ impl<'a> Parser<'a> {
                             Cow::Owned(value)
                         }
                         None => Cow::Borrowed(part),
-                    })
+                    });
                 }
                 b'\\' => {
                     let out = decoded.get_or_insert_with(String::new);
@@ -155,7 +173,7 @@ impl<'a> Parser<'a> {
                     if !escape.is_ascii() {
                         return None;
                     }
-                    self.0 = &self.0[1..];
+                    self.0 = self.0.get(1..)?;
                     out.push(match escape {
                         b'"' => '"',
                         b'\\' => '\\',
@@ -179,7 +197,7 @@ impl<'a> Parser<'a> {
         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        self.0 = &self.0[4..];
+        self.0 = self.0.get(4..)?;
         u16::from_str_radix(hex, 16).ok()
     }
 
@@ -220,7 +238,8 @@ impl<'a> Parser<'a> {
             let _ = self.take("+").or_else(|| self.take("-"));
             self.digits()?;
         }
-        Some(&input[..input.len() - self.0.len()])
+        let consumed = input.len().checked_sub(self.0.len())?;
+        input.get(..consumed)
     }
 }
 
@@ -239,18 +258,24 @@ impl std::fmt::Display for Quoted<'_> {
                 '\r' => "\\r",
                 '\t' => "\\t",
                 '\0'..='\u{1f}' => {
-                    f.write_str(&self.0[last..index])?;
+                    if let Some(chunk) = self.0.get(last..index) {
+                        f.write_str(chunk)?;
+                    }
                     write!(f, "\\u{:04x}", u32::from(ch))?;
                     last = index + 1;
                     continue;
                 }
                 _ => continue,
             };
-            f.write_str(&self.0[last..index])?;
+            if let Some(chunk) = self.0.get(last..index) {
+                f.write_str(chunk)?;
+            }
             f.write_str(escape)?;
             last = index + 1;
         }
-        f.write_str(&self.0[last..])?;
+        if let Some(tail) = self.0.get(last..) {
+            f.write_str(tail)?;
+        }
         f.write_char('"')
     }
 }

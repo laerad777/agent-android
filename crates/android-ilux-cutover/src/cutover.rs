@@ -193,50 +193,74 @@ pub const DEFAULT_PURCHASE_CARD: &str = "naver_pay_line_friends_shinhan_9905";
 
 /// Deterministic local purchase gate evaluator (integer-only exact 1-won policy).
 ///
-/// Mirrors `ilux-core-server` `phone_purchase.evaluate_gate` rules with zero floats
-/// and zero tolerance. Used as the local authority in `off` and `shadow` modes.
+/// Mirrors `ilux-core-server` `phone_purchase.evaluate_gate` (`core-phone-purchase`) rules
+/// with zero floats, zero tolerance, and exact evaluation order:
+/// 1. Buyer allowlist and `proof.buyer_id == intent.buyer_id`
+/// 2. Exact 1-won amount (`target > 0`, `button == target`, `button > 0`)
+/// 3. Non-blank attestation matching for product, option_color, quantity, address, safe_phone
+/// 4. Real-mobile (`010`..`019` / `+82`) rejection on `safe_phone`
+/// 5. Card rule (`exact_amount_card_override`, `jiyoung_c` any non-empty card, else default card)
 pub fn local_evaluate_purchase_gate(
     intent: &PurchaseIntent<'_>,
     proof: &PurchaseProof<'_>,
 ) -> PurchaseDecision {
-    if proof.buyer_id != intent.buyer_id
-        || !matches!(
-            intent.buyer_id,
-            "reflexion" | "reflex777" | "lgdirect" | "jiyoung_c"
-        )
+    if !matches!(
+        intent.buyer_id,
+        "reflexion" | "reflex777" | "lgdirect" | "jiyoung_c"
+    ) || proof.buyer_id != intent.buyer_id
     {
         return Err(PurchaseBlock::UnassignedBuyer);
     }
-    let product = proof.product.ok_or(PurchaseBlock::MissingAttestation)?;
-    let option_color = proof
-        .option_color
-        .ok_or(PurchaseBlock::MissingAttestation)?;
-    let quantity = proof.quantity.ok_or(PurchaseBlock::MissingAttestation)?;
-    let address = proof.address.ok_or(PurchaseBlock::MissingAttestation)?;
-    let safe_phone = proof.safe_phone.ok_or(PurchaseBlock::MissingAttestation)?;
+
     let button_amount_won = proof
         .button_amount_won
         .ok_or(PurchaseBlock::MissingAttestation)?;
-    let card = proof.card.ok_or(PurchaseBlock::MissingAttestation)?;
-
-    if product.model_key != intent.product.model_key
-        || product.name != intent.product.name
-        || option_color != intent.option_color
-        || quantity != intent.quantity
-        || address != intent.random_address
-        || safe_phone != intent.safe_phone
-        || looks_like_real_mobile(intent.safe_phone)
-    {
+    if intent.target_amount_won <= 0 {
         return Err(PurchaseBlock::AttestationMismatch);
     }
     if button_amount_won != intent.target_amount_won {
         return Err(PurchaseBlock::AmountMismatch);
     }
-    let expected_card = intent
-        .exact_amount_card_override
-        .unwrap_or(DEFAULT_PURCHASE_CARD);
-    if card != expected_card {
+    if button_amount_won <= 0 {
+        return Err(PurchaseBlock::AttestationMismatch);
+    }
+
+    let product = proof.product.ok_or(PurchaseBlock::MissingAttestation)?;
+    check_attestation_text(intent.product.name, Some(product.name))?;
+    if product.model_key != intent.product.model_key {
+        return Err(PurchaseBlock::AttestationMismatch);
+    }
+    check_attestation_text(intent.option_color, proof.option_color)?;
+    let quantity = proof.quantity.ok_or(PurchaseBlock::MissingAttestation)?;
+    if quantity != intent.quantity {
+        return Err(PurchaseBlock::AttestationMismatch);
+    }
+    check_attestation_text(intent.random_address, proof.address)?;
+    check_attestation_text(intent.safe_phone, proof.safe_phone)?;
+    if looks_like_real_mobile(intent.safe_phone) {
+        return Err(PurchaseBlock::AttestationMismatch);
+    }
+
+    let card = proof
+        .card
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(PurchaseBlock::MissingAttestation)?;
+    if let Some(expected) = intent.exact_amount_card_override {
+        if expected.trim().is_empty() || card != expected {
+            return Err(PurchaseBlock::WrongCard);
+        }
+    } else if intent.buyer_id != "jiyoung_c" && card != DEFAULT_PURCHASE_CARD {
         return Err(PurchaseBlock::WrongCard);
+    }
+    Ok(())
+}
+
+fn check_attestation_text(expected: &str, observed: Option<&str>) -> PurchaseDecision {
+    let observed = observed
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(PurchaseBlock::MissingAttestation)?;
+    if observed != expected {
+        return Err(PurchaseBlock::AttestationMismatch);
     }
     Ok(())
 }
