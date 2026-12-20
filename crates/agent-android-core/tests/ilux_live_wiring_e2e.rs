@@ -12,8 +12,9 @@ use std::{
 };
 
 use agent_android_core::{
-    AndroidClient, IluxCutoverMode, IluxLeaseWireContract, IluxRuntimeConfig, MockAndroidBackend,
-    PurchaseIntentInput, PurchaseProductInput, PurchaseProofInput,
+    AndroidAction, AndroidClient, ENV_ILUX_CORE_URL, IluxCutoverMode, IluxLeaseWireContract,
+    IluxRuntimeConfig, MockAndroidBackend, PurchaseIntentInput, PurchaseProductInput,
+    PurchaseProofInput, WaitLockOptions,
 };
 use android_ilux_cutover::{cutover::DEFAULT_PURCHASE_CARD, runtime::IluxRuntime};
 use tempfile::TempDir;
@@ -472,4 +473,286 @@ async fn android_client_corrupt_ilux_lease_receipt_fails_closed() {
         .await
         .unwrap_err();
     assert_eq!(err_release.code(), "CORRUPT_ILUX_LEASE");
+}
+
+#[tokio::test]
+async fn android_client_primary_mutation_fence_e2e_holder_allowed_foreign_blocked() {
+    let Some(bin) = server_bin() else {
+        eprintln!("SKIP: ilux-core-server binary not present at {DEFAULT_SERVER_BIN}");
+        return;
+    };
+
+    assert_eq!(ENV_ILUX_CORE_URL, "ILUX_CORE_URL");
+
+    let tmp = TempDir::new().unwrap();
+    let wal_dir = tmp.path().join("wal");
+    let addr = free_loopback_addr();
+    let server = LiveServer::spawn(&bin, addr, &wal_dir, tmp.path().join("stop-fence"));
+
+    let shared_rt_dir = TempDir::new().unwrap();
+    let serial = test_serial("FENCE");
+    let make_client = || {
+        let rt = IluxRuntime::from_config(IluxRuntimeConfig {
+            mode: IluxCutoverMode::Primary,
+            addr,
+            timeout: Duration::from_millis(2000),
+            lease_contract: IluxLeaseWireContract::Main,
+        })
+        .unwrap();
+        AndroidClient::with_backend(
+            Arc::new(MockAndroidBackend::new()),
+            Some(serial.clone()),
+            true,
+            false,
+            false,
+            None,
+            shared_rt_dir.path().to_path_buf(),
+        )
+        .with_ilux_runtime(rt)
+    };
+
+    let holder = make_client();
+    let foreign = make_client();
+
+    // Owner contains invisible ZWSP (must be sanitized so acquire succeeds) + phone PII
+    // (must be redacted in any CONTROL_LOCKED / EPOCH_MISMATCH error reflected to other sessions).
+    let acq = holder
+        .control_lock_op(
+            "acquire",
+            Some("sess-holder"),
+            Some("worker\u{200b}010-9999-8888"),
+            Some("checkout"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(acq.ok);
+    let ep1 = acq.control_epoch.unwrap();
+    assert_eq!(ep1, 1);
+
+    // 1. Legitimate holder succeeds with explicit control_epoch = Some(1)
+    let act_explicit = holder
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: Some("sess-holder".to_string()),
+            control_epoch: Some(ep1),
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(act_explicit["ok"], true);
+
+    // Respect default 50ms min action interval before second mutation.
+    tokio::time::sleep(Duration::from_millis(65)).await;
+
+    // 2. Legitimate holder succeeds with control_epoch = None (observed epoch matches ilux_lease.json)
+    let act_observed = holder
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: Some("sess-holder".to_string()),
+            control_epoch: None,
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(act_observed["ok"], true);
+
+    // 3. observe/status reflects active ilux_lease.json for holder and foreign alike
+    let st_holder = holder.status(None, Some("sess-holder")).await.unwrap();
+    assert_eq!(st_holder["control_lock"]["mine"], true);
+    assert_eq!(st_holder["control_lock"]["epoch"], ep1);
+    let st_foreign = foreign.status(None, Some("sess-foreign")).await.unwrap();
+    assert_eq!(st_foreign["control_lock"]["mine"], false);
+    assert_eq!(st_foreign["control_lock"]["epoch"], ep1);
+
+    // 4. Foreign session with control_epoch = None is BLOCKED with CONTROL_LOCKED & redacted owner
+    let err_foreign_none = foreign
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: Some("sess-foreign".to_string()),
+            control_epoch: None,
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_foreign_none.code(), "CONTROL_LOCKED");
+    assert!(
+        !err_foreign_none.to_string().contains("010-9999-8888"),
+        "CONTROL_LOCKED leaked raw owner PII: {err_foreign_none}"
+    );
+
+    // 5. Foreign anonymous session (session_key = None) is also BLOCKED with CONTROL_LOCKED
+    let err_anon = foreign
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: None,
+            control_epoch: None,
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_anon.code(), "CONTROL_LOCKED");
+
+    // 6. Foreign session guessing holder's fencing token is BLOCKED with EPOCH_MISMATCH
+    let err_foreign_ep = foreign
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: Some("sess-foreign".to_string()),
+            control_epoch: Some(ep1),
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_foreign_ep.code(), "EPOCH_MISMATCH");
+    assert!(!err_foreign_ep.to_string().contains("010-9999-8888"));
+
+    // 7. Holder passing stale/wrong fencing token is BLOCKED with EPOCH_MISMATCH
+    let err_wrong_ep = holder
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: Some("sess-holder".to_string()),
+            control_epoch: Some(ep1 + 99),
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_wrong_ep.code(), "EPOCH_MISMATCH");
+
+    // 8. wait_control_lock respects active ilux_lease.json and times out for foreign session
+    let wait_res = foreign
+        .wait_control_lock(&WaitLockOptions {
+            session_key: Some("sess-foreign".to_string()),
+            timeout: Some(0.15),
+            interval: Some(0.05),
+            auto_acquire: false,
+            ..WaitLockOptions::default()
+        })
+        .await
+        .unwrap();
+    assert!(wait_res.timed_out);
+    assert!(!wait_res.acquired);
+
+    // 9. Clean release clears ilux_lease.json -> stale epoch 1 fails closed with EPOCH_MISMATCH
+    let rel1 = holder
+        .control_lock_op("release", Some("sess-holder"), None, None, None, false)
+        .await
+        .unwrap();
+    assert!(rel1.ok);
+    assert_eq!(rel1.control_epoch, Some(ep1));
+
+    let err_stale_after_release = holder
+        .act(&AndroidAction {
+            action: "press_key".to_string(),
+            key: Some("HOME".to_string()),
+            session_key: Some("sess-holder".to_string()),
+            control_epoch: Some(ep1),
+            ..AndroidAction::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_stale_after_release.code(), "EPOCH_MISMATCH");
+
+    // 10. Foreign acquires token 2; E-STOP releases primary lease both locally AND on live server!
+    let acq2 = foreign
+        .control_lock_op(
+            "acquire",
+            Some("sess-foreign"),
+            Some("worker-foreign"),
+            Some("takeover"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(acq2.control_epoch, Some(2));
+
+    let estop_res = foreign
+        .estop_trigger(Some("fence-test".to_string()), "operator", None)
+        .await
+        .unwrap();
+    assert_eq!(estop_res["ok"], true);
+    let st_after_estop = foreign.status(None, Some("sess-foreign")).await.unwrap();
+    assert!(st_after_estop["control_lock"].is_null());
+
+    // A fresh unpaused client against the SAME live server immediately acquires token 3,
+    // proving E-STOP released the remote ilux-core-server lease as well as ilux_lease.json!
+    let clean_rt_dir = TempDir::new().unwrap();
+    let clean_rt = IluxRuntime::from_config(IluxRuntimeConfig {
+        mode: IluxCutoverMode::Primary,
+        addr,
+        timeout: Duration::from_millis(2000),
+        lease_contract: IluxLeaseWireContract::Main,
+    })
+    .unwrap();
+    let clean_client = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        Some(serial.clone()),
+        true,
+        false,
+        false,
+        None,
+        clean_rt_dir.path().to_path_buf(),
+    )
+    .with_ilux_runtime(clean_rt);
+    let acq3 = clean_client
+        .control_lock_op(
+            "acquire",
+            Some("sess-clean"),
+            Some("worker-clean"),
+            Some("post-estop"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(acq3.control_epoch, Some(3));
+    let _ = clean_client
+        .control_lock_op("release", Some("sess-clean"), None, None, None, false)
+        .await
+        .unwrap();
+
+    // 11. Invalid order_key + unknown buyer -> block_reason == "invalid_params" (NOT "ilux_unavailable")
+    // AND shadow mode agrees with live ilux-core-server (0 drifts)!
+    let (mut bad_intent, mut bad_proof) = sample_inputs(150_000);
+    bad_intent.order_key = "ORD\u{200b}BAD".to_string();
+    bad_intent.buyer_id = "unknown_buyer".to_string();
+    bad_proof.buyer_id = "unknown_buyer".to_string();
+    let gate_primary = clean_client
+        .evaluate_purchase_gate(&bad_intent, &bad_proof, None)
+        .unwrap();
+    assert!(!gate_primary.ok);
+    assert_eq!(gate_primary.block_reason.as_deref(), Some("invalid_params"));
+
+    let shadow_rt = IluxRuntime::from_config(IluxRuntimeConfig {
+        mode: IluxCutoverMode::Shadow,
+        addr,
+        timeout: Duration::from_millis(2000),
+        lease_contract: IluxLeaseWireContract::Main,
+    })
+    .unwrap();
+    let shadow_client = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        Some(serial),
+        true,
+        false,
+        false,
+        None,
+        clean_rt_dir.path().to_path_buf(),
+    )
+    .with_ilux_runtime(shadow_rt);
+    let gate_shadow = shadow_client
+        .evaluate_purchase_gate(&bad_intent, &bad_proof, None)
+        .unwrap();
+    assert!(!gate_shadow.ok);
+    assert_eq!(gate_shadow.block_reason.as_deref(), Some("invalid_params"));
+    assert_eq!(gate_shadow.shadow.as_deref(), Some("agreed"));
+
+    server.shutdown_cleanly();
 }

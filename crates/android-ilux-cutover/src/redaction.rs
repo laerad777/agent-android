@@ -1,18 +1,20 @@
 //! Scrubbing for unstructured audit correlation text, not RPC payloads.
 //!
-//! Synchronized with canonical `ilux` (`commerce-kernel::Redactor` at `9381408348b7`) including
-//! `#113` Red-Team hardening: escaped JSON, multi-token `Bearer`/`Basic`, prefixed & compact
-//! credential keys (up to 512 chars), URL-encoded `%3D`/`%3A` separators and `%26`/`%23` query
-//! stops, obs-fold multiline HTTP headers, protocol-relative `//user:pass@host`, parenthesized
-//! mobile phones, full-width digits, dot-phones, 1..9-digit bank accounts, 15-digit Amex,
-//! extended/compound RRN separators (incl. `_` and `\u{00ad}`), strict `60249-9434-7809` waybill
-//! preservation outside secret contexts, zero panics, and strict fixed-point idempotence.
+//! Synchronized with canonical `ilux` (`commerce-kernel::Redactor` through `#69`/`#73`/`#79`)
+//! including: escaped/triple-escaped/unicode-escaped JSON, multi-token `Bearer`/`Basic`/`Token`/`OAuth`,
+//! prefixed & compact credential keys (up to 512 chars), fullwidth Latin & Cyrillic/Greek confusable
+//! homoglyph keys, URL-encoded `%3D`/`%3A` separators and `%26`/`%23` query stops, obs-fold multiline
+//! HTTP headers, protocol-relative `//user:pass@host`, `0082`/`+82` & parenthesized mobile phones,
+//! full-width digits, zero-width (`ZWNJ`/`ZWJ`/`WJ`/`ZWSP`/`BOM`/SHY) & combining-mark obfuscation,
+//! dot-phones, 1..9-digit bank accounts, 15-digit Amex, chained card+RRN/card+phone/card+card,
+//! extended/compound RRN separators, strict `60249-9434-7809` waybill preservation outside secret
+//! contexts, zero panics, and strict fixed-point idempotence.
 
 use std::borrow::Cow;
 
+use crate::cutover::is_invisible;
+
 const MASK: &str = "[REDACTED]";
-const JSON_MASK: &str = "\"[REDACTED]\"";
-const ESCAPED_JSON_MASK: &str = "\\\"[REDACTED]\\\"";
 const RRN: &str = "[REDACTED:RRN]";
 const PHONE: &str = "[REDACTED:PHONE]";
 const CARD: &str = "[REDACTED:CARD]";
@@ -32,10 +34,15 @@ const AUTH_SCHEMES: [&str; 7] = [
 /// If nothing matches, return the original slice without allocating.
 /// Converges to a strict fixed point so `redact(&redact(x)) == redact(x)` holds universally.
 pub fn redact(input: &str) -> Cow<'_, str> {
-    let Cow::Owned(mut current) = redact_once(input) else {
-        return Cow::Borrowed(input);
+    let mut current = match redact_once(input) {
+        Cow::Borrowed(clean) => return Cow::Borrowed(clean),
+        Cow::Owned(redacted) => redacted,
     };
-    for _ in 0..4 {
+    // Bounded fixed-point pass: redacting a trailing token can expose a previously
+    // adjacent masked pattern (e.g. `4111-2222-3333-4444900101` or chained phones).
+    // Already-redacted text returns `Cow::Borrowed` without allocating, so clean text
+    // pays zero extra work.
+    for _ in 0..64 {
         match redact_once(&current) {
             Cow::Borrowed(_) => break,
             Cow::Owned(next) if next == current => break,
@@ -51,7 +58,7 @@ fn redact_once(input: &str) -> Cow<'_, str> {
     let mut cursor = 0;
     let mut query = false;
     let mut in_scheme_run = false;
-    let mut last_redacted: Option<(usize, u8)> = None;
+    let mut just_replaced = false;
     let has_scheme = input.contains("//");
     let has_kv = input
         .as_bytes()
@@ -59,6 +66,8 @@ fn redact_once(input: &str) -> Cow<'_, str> {
         .any(|&b| matches!(b, b':' | b'=' | b'%'));
 
     while cursor < input.len() {
+        let prev_replaced = just_replaced;
+        just_replaced = false;
         let Some(rest) = input.get(cursor..) else {
             break;
         };
@@ -70,28 +79,28 @@ fn redact_once(input: &str) -> Cow<'_, str> {
         } else if ch.is_whitespace() || matches!(ch, '#' | '<' | '>' | '"' | '\'') {
             query = false;
         }
-
-        let (previous_byte, previous_char) = match last_redacted {
-            Some((end, mask_last)) if end == cursor => {
-                in_scheme_run = false;
-                (Some(mask_last), Some(char::from(mask_last)))
-            }
-            _ => (
-                cursor
-                    .checked_sub(1)
-                    .and_then(|index| input.as_bytes().get(index).copied()),
-                None,
-            ),
-        };
-
+        let previous_byte = cursor
+            .checked_sub(1)
+            .and_then(|index| input.as_bytes().get(index).copied());
         let check_url = has_scheme && !in_scheme_run && ch.is_ascii_alphabetic();
         in_scheme_run =
             has_scheme && (check_url || (in_scheme_run && ch.is_ascii() && scheme_byte(ch as u8)));
-
-        let escaped_prefix = rest.starts_with("\\\"");
-        if escaped_prefix || !previous_byte.is_some_and(key_byte) {
+        let escaped_prefix = rest.starts_with("\\\\\\\"")
+            || rest.starts_with("\\\"")
+            || starts_unicode_quote(rest).is_some();
+        let preceded_by_encoded_delim = cursor >= 3
+            && input
+                .as_bytes()
+                .get(cursor - 3..cursor)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"%26") || b.eq_ignore_ascii_case(b"%3f"));
+        let quoted_start = matches!(ch, '"' | '\'');
+        let prev_is_key_char = input
+            .get(..cursor)
+            .and_then(|prefix| prefix.chars().next_back())
+            .is_some_and(|prev| confusable_key_byte(prev).is_some());
+        if escaped_prefix || quoted_start || preceded_by_encoded_delim || !prev_is_key_char {
             if has_kv {
-                if let Some((start, end, mask)) = secret(rest, query) {
+                if let Some((start, end, mask)) = secret(rest, query || preceded_by_encoded_delim) {
                     replace(
                         &mut out,
                         input,
@@ -101,12 +110,12 @@ fn redact_once(input: &str) -> Cow<'_, str> {
                         mask,
                     );
                     cursor += end;
-                    last_redacted = Some((cursor, mask.as_bytes().last().copied().unwrap_or(b']')));
                     in_scheme_run = false;
+                    just_replaced = true;
                     continue;
                 }
             }
-            if !escaped_prefix {
+            if !escaped_prefix && !quoted_start {
                 if let Some((start, end)) = standalone_auth_scheme(rest) {
                     replace(
                         &mut out,
@@ -117,8 +126,8 @@ fn redact_once(input: &str) -> Cow<'_, str> {
                         MASK,
                     );
                     cursor += end;
-                    last_redacted = Some((cursor, b']'));
                     in_scheme_run = false;
+                    just_replaced = true;
                     continue;
                 }
             }
@@ -161,41 +170,36 @@ fn redact_once(input: &str) -> Cow<'_, str> {
             if let Some(end) = parenthesized_phone(rest) {
                 replace(&mut out, input, &mut copied, cursor, cursor + end, PHONE);
                 cursor += end;
-                last_redacted = Some((cursor, b']'));
+                in_scheme_run = false;
+                just_replaced = true;
+                continue;
+            }
+        }
+        if (is_digit_char(ch) || ch == '+' || ch == '\u{ff0b}')
+            && (prev_replaced
+                || !input
+                    .get(..cursor)
+                    .and_then(|prefix| prefix.chars().next_back())
+                    .is_some_and(is_digit_char))
+        {
+            if let Some((end, mask)) = number(rest) {
+                if let Some(mask) = mask {
+                    replace(&mut out, input, &mut copied, cursor, cursor + end, mask);
+                    just_replaced = true;
+                }
+                cursor += end;
                 in_scheme_run = false;
                 continue;
             }
         }
-        if is_digit_char(ch) || ch == '+' || ch == '\u{ff0b}' {
-            let prev = previous_char.or_else(|| {
-                input
-                    .get(..cursor)
-                    .and_then(|head| head.chars().next_back())
-            });
-            if !prev.is_some_and(is_digit_char) {
-                if let Some((end, mask)) = number(rest) {
-                    if let Some(mask) = mask {
-                        replace(&mut out, input, &mut copied, cursor, cursor + end, mask);
-                        last_redacted = Some((cursor + end, b']'));
-                    }
-                    cursor += end;
-                    in_scheme_run = false;
-                    continue;
-                }
-            }
-        }
         cursor += ch.len_utf8();
     }
-
-    match out {
-        None => Cow::Borrowed(input),
-        Some(mut output) => {
-            if let Some(tail) = input.get(copied..) {
-                output.push_str(tail);
-            }
-            Cow::Owned(output)
+    out.map_or(Cow::Borrowed(input), |mut output| {
+        if let Some(tail) = input.get(copied..) {
+            output.push_str(tail);
         }
-    }
+        Cow::Owned(output)
+    })
 }
 
 fn replace(
@@ -206,12 +210,12 @@ fn replace(
     end: usize,
     mask: &str,
 ) {
-    if input.get(start..end) == Some(mask) {
+    if out.is_none() && input.get(start..end) == Some(mask) {
         return;
     }
     let out = out.get_or_insert_with(|| String::with_capacity(input.len()));
-    if let Some(prefix) = input.get(*copied..start) {
-        out.push_str(prefix);
+    if let Some(segment) = input.get(*copied..start) {
+        out.push_str(segment);
     }
     out.push_str(mask);
     *copied = end;
@@ -225,17 +229,51 @@ fn key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'%')
 }
 
-fn is_line_break(c: char) -> bool {
-    matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
-}
-
-fn trim_horizontal(input: &str) -> &str {
-    input.trim_start_matches(|c: char| !is_line_break(c) && c.is_whitespace())
-}
-
-fn current_line(input: &str) -> &str {
-    let end = input.find(is_line_break).unwrap_or(input.len());
-    input.get(..end).unwrap_or(input)
+/// Normalizes ASCII key characters, fullwidth Latin/digits/underscore/hyphen, and common
+/// Cyrillic/Greek confusable homoglyphs to lowercase ASCII key bytes.
+fn confusable_key_byte(ch: char) -> Option<u8> {
+    if ch.is_ascii() {
+        let byte = ch as u8;
+        return key_byte(byte).then_some(byte);
+    }
+    match ch {
+        '\u{ff21}'..='\u{ff3a}' => Some(b'a' + (ch as u32 - 0xff21) as u8),
+        '\u{ff41}'..='\u{ff5a}' => Some(b'a' + (ch as u32 - 0xff41) as u8),
+        '\u{ff10}'..='\u{ff19}' => Some(b'0' + (ch as u32 - 0xff10) as u8),
+        '\u{ff3f}' | '\u{ff0d}' => Some(b'_'),
+        // Cyrillic homoglyphs
+        '\u{0430}' | '\u{0410}' => Some(b'a'),
+        '\u{0441}' | '\u{0421}' => Some(b'c'),
+        '\u{0501}' => Some(b'd'),
+        '\u{0435}' | '\u{0415}' => Some(b'e'),
+        '\u{04bb}' | '\u{041d}' => Some(b'h'),
+        '\u{0456}' | '\u{0406}' | '\u{0457}' => Some(b'i'),
+        '\u{0458}' | '\u{0408}' => Some(b'j'),
+        '\u{043a}' | '\u{041a}' | '\u{049b}' => Some(b'k'),
+        '\u{043c}' | '\u{041c}' => Some(b'm'),
+        '\u{043e}' | '\u{041e}' => Some(b'o'),
+        '\u{0440}' | '\u{0420}' => Some(b'p'),
+        '\u{0455}' | '\u{0405}' => Some(b's'),
+        '\u{0442}' | '\u{0422}' => Some(b't'),
+        '\u{0443}' | '\u{0423}' => Some(b'y'),
+        '\u{0445}' | '\u{0425}' => Some(b'x'),
+        '\u{051d}' => Some(b'w'),
+        // Greek homoglyphs
+        '\u{03b1}' | '\u{0391}' => Some(b'a'),
+        '\u{03b5}' | '\u{0395}' => Some(b'e'),
+        '\u{0397}' => Some(b'h'),
+        '\u{03b7}' | '\u{03bd}' | '\u{039d}' => Some(b'n'),
+        '\u{03b9}' | '\u{0399}' => Some(b'i'),
+        '\u{03ba}' | '\u{039a}' => Some(b'k'),
+        '\u{03bc}' | '\u{039c}' => Some(b'm'),
+        '\u{03bf}' | '\u{039f}' => Some(b'o'),
+        '\u{03c1}' | '\u{03a1}' => Some(b'p'),
+        '\u{03c2}' | '\u{03f2}' | '\u{03f9}' => Some(b'c'),
+        '\u{03c4}' | '\u{03a4}' => Some(b't'),
+        '\u{03c5}' | '\u{03a5}' => Some(b'y'),
+        '\u{03c7}' | '\u{03a7}' => Some(b'x'),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +289,38 @@ enum QuoteKind {
     Single,
     Double,
     EscapedDouble,
+    TripleEscapedDouble,
+    UnicodeEscapedDouble,
+    DoubleUnicodeEscapedDouble,
+}
+
+fn starts_unicode_quote(input: &str) -> Option<(QuoteKind, usize)> {
+    let bytes = input.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"\\\\u0022"))
+    {
+        return Some((QuoteKind::DoubleUnicodeEscapedDouble, 7));
+    }
+    if bytes
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"\\u0022"))
+    {
+        return Some((QuoteKind::UnicodeEscapedDouble, 6));
+    }
+    None
+}
+
+fn is_key_obfuscator(c: char) -> bool {
+    c == '\0'
+        || matches!(c, '\u{0300}'..='\u{036f}')
+        || (!c.is_ascii_whitespace()
+            && !matches!(
+                c,
+                '\u{000b}' | '\u{000c}' | '\u{001c}'
+                    ..='\u{001e}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+            )
+            && is_invisible(c))
 }
 
 fn is_auth_scheme(word: &str) -> bool {
@@ -260,12 +330,14 @@ fn is_auth_scheme(word: &str) -> bool {
 }
 
 fn standalone_auth_scheme(input: &str) -> Option<(usize, usize)> {
-    let scheme_len = ["Bearer", "Basic"].into_iter().find_map(|scheme| {
-        input
-            .get(..scheme.len())
-            .filter(|head| head.eq_ignore_ascii_case(scheme))
-            .map(|_| scheme.len())
-    })?;
+    let scheme_len = ["Bearer", "Basic", "Token", "OAuth"]
+        .into_iter()
+        .find_map(|scheme| {
+            input
+                .get(..scheme.len())
+                .filter(|head| head.eq_ignore_ascii_case(scheme))
+                .map(|_| scheme.len())
+        })?;
     let after = input.get(scheme_len..)?;
     let trimmed = trim_horizontal(after);
     if trimmed.len() == after.len() || trimmed.is_empty() {
@@ -275,8 +347,8 @@ fn standalone_auth_scheme(input: &str) -> Option<(usize, usize)> {
     if matches!(first_byte, b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}') {
         return None;
     }
-    let start = input.len().checked_sub(trimmed.len())?;
-    let line = current_line(trimmed);
+    let start = input.len() - trimmed.len();
+    let line = trimmed.get(..trimmed.find(['\r', '\n']).unwrap_or(trimmed.len()))?;
     let token_end = line
         .find(|c: char| {
             c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '\\')
@@ -290,14 +362,31 @@ fn standalone_auth_scheme(input: &str) -> Option<(usize, usize)> {
         return None;
     }
     let scheme = input.get(..scheme_len)?;
-    // Avoid masking ordinary prose after "Basic " (e.g. "Basic auth failed"); require encoded-credential shape.
+    // Avoid masking ordinary prose after "Basic " / "Token " / "OAuth ".
     if scheme.eq_ignore_ascii_case("basic") && !looks_like_basic_credential(token) {
+        return None;
+    }
+    if (scheme.eq_ignore_ascii_case("token") || scheme.eq_ignore_ascii_case("oauth"))
+        && !looks_like_standalone_token(token)
+    {
         return None;
     }
     if scheme.eq_ignore_ascii_case("bearer") && !token.bytes().all(is_auth_token_byte) {
         return None;
     }
     Some((start, start + token_end))
+}
+
+fn looks_like_standalone_token(token: &str) -> bool {
+    if token.len() < 8 || !token.bytes().all(is_auth_token_byte) {
+        return false;
+    }
+    if looks_like_basic_credential(token) {
+        return true;
+    }
+    token
+        .bytes()
+        .any(|b| matches!(b, b'_' | b'-' | b'.' | b':' | b'~'))
 }
 
 fn looks_like_basic_credential(token: &str) -> bool {
@@ -316,7 +405,7 @@ fn looks_like_basic_credential(token: &str) -> bool {
     let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
     let has_inner_upper = bytes
         .get(1..)
-        .is_some_and(|tail| tail.iter().any(u8::is_ascii_uppercase));
+        .is_some_and(|rest| rest.iter().any(u8::is_ascii_uppercase));
     has_lower && has_inner_upper
 }
 
@@ -327,7 +416,10 @@ fn is_auth_token_byte(b: u8) -> bool {
 fn secret(input: &str, query: bool) -> Option<(usize, usize, &'static str)> {
     let (key, key_end, quote) = recognize_key(input)?;
     let after_key = input.get(key_end..)?;
-    let separator = if matches!(quote, QuoteKind::Double | QuoteKind::EscapedDouble) {
+    let separator = if matches!(
+        quote,
+        QuoteKind::Double | QuoteKind::EscapedDouble | QuoteKind::TripleEscapedDouble
+    ) {
         after_key.trim_start_matches(char::is_whitespace)
     } else {
         trim_horizontal(after_key)
@@ -346,40 +438,144 @@ fn secret(input: &str, query: bool) -> Option<(usize, usize, &'static str)> {
     };
     let after_separator = separator.get(delim_len..)?;
     let escaped_json = quote == QuoteKind::EscapedDouble && delimiter == b':';
+    let triple_escaped_json = quote == QuoteKind::TripleEscapedDouble && delimiter == b':';
+    let unicode_escaped_json = matches!(
+        quote,
+        QuoteKind::UnicodeEscapedDouble | QuoteKind::DoubleUnicodeEscapedDouble
+    ) && delimiter == b':';
     let json = quote == QuoteKind::Double && delimiter == b':';
-    let value = if json || escaped_json {
+    let value = if json || escaped_json || triple_escaped_json || unicode_escaped_json {
         after_separator.trim_start_matches(char::is_whitespace)
     } else {
         trim_horizontal(after_separator)
     };
-    let start = input.len().checked_sub(value.len())?;
-    let line = current_line(value);
+    let start = input.len() - value.len();
+    let line = value.get(..value.find(['\r', '\n']).unwrap_or(value.len()))?;
     let effective_query = query || encoded_delim;
     let end = if quote == QuoteKind::None && !matches!(key, Key::Credential) && !effective_query {
         let header_slice = obs_fold_header_slice(value);
         header_end(key, header_slice)
+    } else if triple_escaped_json {
+        triple_escaped_json_end(value, line)
     } else if escaped_json {
         escaped_json_end(value, line)
+    } else if unicode_escaped_json {
+        unicode_escaped_json_end(value, line, quote)
     } else {
         credential_end(value, line, json, effective_query, encoded_delim)
     };
-    let mask = if escaped_json {
-        ESCAPED_JSON_MASK
+    let mask = if triple_escaped_json {
+        "\\\\\\\"[REDACTED]\\\\\\\""
+    } else if escaped_json {
+        "\\\"[REDACTED]\\\""
+    } else if quote == QuoteKind::UnicodeEscapedDouble && delimiter == b':' {
+        "\\u0022[REDACTED]\\u0022"
+    } else if quote == QuoteKind::DoubleUnicodeEscapedDouble && delimiter == b':' {
+        "\\\\u0022[REDACTED]\\\\u0022"
     } else if json {
-        JSON_MASK
+        "\"[REDACTED]\""
     } else {
         MASK
     };
     Some((start, start + end, mask))
 }
 
+fn triple_escaped_json_end(value: &str, line: &str) -> usize {
+    if value.starts_with("\\\\\\\"") {
+        return triple_escaped_quote_end(value.as_bytes()).unwrap_or(value.len());
+    }
+    if matches!(value.as_bytes().first(), Some(b'{' | b'[')) {
+        return triple_escaped_collection_end(value.as_bytes()).unwrap_or(value.len());
+    }
+    line.find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '"'))
+        .unwrap_or(line.len())
+}
+
+fn triple_escaped_quote_end(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"\\\\\\\"") {
+        return None;
+    }
+    let mut index = 4;
+    while index < bytes.len() {
+        if bytes.get(index..index + 8) == Some(b"\\\\\\\\\\\\\\\\")
+            || bytes.get(index..index + 8) == Some(b"\\\\\\\\\\\\\\\"")
+        {
+            index += 8;
+            continue;
+        }
+        if bytes.get(index..index + 4) == Some(b"\\\\\\\"") {
+            return Some(index + 4);
+        }
+        if bytes.get(index) == Some(&b'\\') && index + 1 < bytes.len() {
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn triple_escaped_collection_end(bytes: &[u8]) -> Option<usize> {
+    let mut end = 0;
+    let mut stack = Vec::new();
+    while let Some(&byte) = bytes.get(end) {
+        if bytes.get(end..end + 4) == Some(b"\\\\\\\"") {
+            end += triple_escaped_quote_end(bytes.get(end..)?)?;
+            continue;
+        }
+        match byte {
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'}' | b']' => {
+                if stack.pop() != Some(byte) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(end + 1);
+                }
+            }
+            _ => (),
+        }
+        end += 1;
+    }
+    None
+}
+
+fn unicode_escaped_json_end(value: &str, line: &str, quote: QuoteKind) -> usize {
+    let delim: &[u8] = match quote {
+        QuoteKind::DoubleUnicodeEscapedDouble => b"\\\\u0022",
+        _ => b"\\u0022",
+    };
+    let dlen = delim.len();
+    if value
+        .as_bytes()
+        .get(..dlen)
+        .is_some_and(|head| head.eq_ignore_ascii_case(delim))
+    {
+        let mut idx = dlen;
+        while idx + dlen <= value.len() {
+            if value
+                .as_bytes()
+                .get(idx..idx + dlen)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(delim))
+            {
+                return idx + dlen;
+            }
+            idx += 1;
+        }
+        return value.len();
+    }
+    line.find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '"'))
+        .unwrap_or(line.len())
+}
+
 fn obs_fold_header_slice(value: &str) -> &str {
-    let mut end = value.find(is_line_break).unwrap_or(value.len());
+    let mut end = value.find(['\r', '\n']).unwrap_or(value.len());
     while let Some(rest) = value.get(end..) {
         let nl_len = if rest.starts_with("\r\n") {
             2
-        } else if let Some(ch) = first(rest).filter(|c| is_line_break(*c)) {
-            ch.len_utf8()
+        } else if rest.starts_with(['\r', '\n']) {
+            1
         } else {
             break;
         };
@@ -389,15 +585,23 @@ fn obs_fold_header_slice(value: &str) -> &str {
         if !matches!(next.as_bytes().first(), Some(b' ' | b'\t')) {
             break;
         }
-        let next_end = next.find(is_line_break).unwrap_or(next.len());
+        let next_end = next.find(['\r', '\n']).unwrap_or(next.len());
         end += nl_len + next_end;
     }
     value.get(..end).unwrap_or(value)
 }
 
+fn trim_horizontal(input: &str) -> &str {
+    input.trim_start_matches(|c: char| c != '\r' && c != '\n' && c.is_whitespace())
+}
+
 fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
     let bytes = input.as_bytes();
-    let (quote, mut index) = if bytes.starts_with(b"\\\"") {
+    let (quote, mut index) = if let Some((kind, width)) = starts_unicode_quote(input) {
+        (kind, width)
+    } else if bytes.starts_with(b"\\\\\\\"") {
+        (QuoteKind::TripleEscapedDouble, 4)
+    } else if bytes.starts_with(b"\\\"") {
         (QuoteKind::EscapedDouble, 2)
     } else if bytes.first() == Some(&b'"') {
         (QuoteKind::Double, 1)
@@ -410,11 +614,33 @@ fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
     let mut len = 0;
     let mut total_chars = 0;
     while let Some(&byte) = bytes.get(index) {
+        let ch = input.get(index..).and_then(first)?;
+        if is_key_obfuscator(ch) {
+            index += ch.len_utf8();
+            continue;
+        }
         match quote {
+            QuoteKind::DoubleUnicodeEscapedDouble
+                if bytes
+                    .get(index..index + 7)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"\\\\u0022")) =>
+            {
+                break;
+            }
+            QuoteKind::UnicodeEscapedDouble
+                if bytes
+                    .get(index..index + 6)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"\\u0022")) =>
+            {
+                break;
+            }
+            QuoteKind::TripleEscapedDouble if bytes.get(index..index + 4) == Some(b"\\\\\\\"") => {
+                break;
+            }
             QuoteKind::EscapedDouble if bytes.get(index..index + 2) == Some(b"\\\"") => break,
             QuoteKind::Double if byte == b'"' => break,
             QuoteKind::Single if byte == b'\'' => break,
-            QuoteKind::None if !key_byte(byte) => break,
+            QuoteKind::None if confusable_key_byte(ch).is_none() => break,
             _ => (),
         }
         // Stop before URL-encoded `=` (`%3D`) or `:` (`%3A`) delimiters in unquoted keys.
@@ -427,27 +653,48 @@ fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
         if total_chars >= 512 {
             return None;
         }
-        // Recognize URL-encoded keys and escaped ASCII JSON keys without decoding values.
-        let (decoded, width) = match (byte, quote) {
-            (b'%', QuoteKind::None) => (hex_byte(bytes.get(index + 1..index + 3)?)?, 3),
-            (b'\\', QuoteKind::Double) if bytes.get(index + 1..index + 4) == Some(b"u00") => {
-                (hex_byte(bytes.get(index + 4..index + 6)?)?, 6)
+        let (decoded, width) = if !ch.is_ascii() {
+            (confusable_key_byte(ch).unwrap_or(0xff), ch.len_utf8())
+        } else {
+            match (byte, quote) {
+                (b'%', QuoteKind::None) => {
+                    let first_byte = hex_byte(bytes.get(index + 1..index + 3)?)?;
+                    if first_byte == b'%' {
+                        if let Some(inner) = bytes.get(index + 3..index + 5).and_then(hex_byte) {
+                            (inner, 5)
+                        } else {
+                            (first_byte, 3)
+                        }
+                    } else {
+                        (first_byte, 3)
+                    }
+                }
+                (b'\\', QuoteKind::Double | QuoteKind::Single)
+                    if bytes.get(index + 1..index + 4) == Some(b"u00") =>
+                {
+                    (hex_byte(bytes.get(index + 4..index + 6)?)?, 6)
+                }
+                (
+                    b'\\',
+                    QuoteKind::EscapedDouble
+                    | QuoteKind::TripleEscapedDouble
+                    | QuoteKind::DoubleUnicodeEscapedDouble,
+                ) if bytes.get(index + 1..index + 5) == Some(b"\\u00") => {
+                    (hex_byte(bytes.get(index + 5..index + 7)?)?, 7)
+                }
+                _ => (byte, 1),
             }
-            (b'\\', QuoteKind::EscapedDouble)
-                if bytes.get(index + 1..index + 5) == Some(b"\\u00") =>
-            {
-                (hex_byte(bytes.get(index + 5..index + 7)?)?, 7)
-            }
-            _ => (byte, 1),
         };
         let norm = if decoded == b'-' {
             b'_'
         } else {
             decoded.to_ascii_lowercase()
         };
-        if let Some(slot) = key.get_mut(len) {
-            *slot = norm;
-            len += 1;
+        if len < key.len() {
+            if let Some(slot) = key.get_mut(len) {
+                *slot = norm;
+                len += 1;
+            }
         } else {
             key.copy_within(1.., 0);
             if let Some(last) = key.last_mut() {
@@ -458,6 +705,30 @@ fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
         total_chars += 1;
     }
     match quote {
+        QuoteKind::DoubleUnicodeEscapedDouble => {
+            if !bytes
+                .get(index..index + 7)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"\\\\u0022"))
+            {
+                return None;
+            }
+            index += 7;
+        }
+        QuoteKind::UnicodeEscapedDouble => {
+            if !bytes
+                .get(index..index + 6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"\\u0022"))
+            {
+                return None;
+            }
+            index += 6;
+        }
+        QuoteKind::TripleEscapedDouble => {
+            if bytes.get(index..index + 4) != Some(b"\\\\\\\"") {
+                return None;
+            }
+            index += 4;
+        }
         QuoteKind::EscapedDouble => {
             if bytes.get(index..index + 2) != Some(b"\\\"") {
                 return None;
@@ -530,7 +801,7 @@ fn classify_key_suffix(normalized: &[u8]) -> Option<Key> {
     }
 }
 
-/// Non-secret domain identifiers ending with `_key` or `_token`.
+/// Non-secret domain identifiers ending with `_key` or `_token` (e.g., `model_key`, `fencing_token`).
 fn is_non_secret_key_suffix(normalized: &[u8]) -> bool {
     matches!(
         normalized,
@@ -562,15 +833,33 @@ fn is_non_secret_key_suffix(normalized: &[u8]) -> bool {
 }
 
 fn hex_byte(bytes: &[u8]) -> Option<u8> {
-    let [a, b] = *bytes else { return None };
-    let high = char::from(a).to_digit(16)? as u8;
-    let low = char::from(b).to_digit(16)? as u8;
+    let high = char::from(*bytes.first()?).to_digit(16)? as u8;
+    let low = char::from(*bytes.get(1)?).to_digit(16)? as u8;
     Some(high * 16 + low)
+}
+
+/// Canonical Korea Post waybill (`5-4-4` ASCII digits separated by ASCII `-`, e.g. `60249-9434-7809`).
+fn is_post_waybill(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 15 {
+        return false;
+    }
+    bytes.get(5) == Some(&b'-')
+        && bytes.get(10) == Some(&b'-')
+        && bytes
+            .get(0..5)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        && bytes
+            .get(6..10)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        && bytes
+            .get(11..15)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
 }
 
 fn header_end(key: Key, line: &str) -> usize {
     let trimmed = line.trim_end_matches(char::is_whitespace);
-    let Some((prefix, tail)) = trimmed
+    let Some((prefix, waybill)) = trimmed
         .len()
         .checked_sub(15)
         .and_then(|cut| trimmed.split_at_checked(cut))
@@ -580,7 +869,7 @@ fn header_end(key: Key, line: &str) -> usize {
     let before = prefix.trim_end_matches(char::is_whitespace);
     if before.len() == prefix.len()
         || before.is_empty()
-        || !waybill(tail)
+        || !is_post_waybill(waybill)
         || before.ends_with(['=', ':', '&'])
         || !balanced_header_quotes(before)
     {
@@ -594,16 +883,16 @@ fn header_end(key: Key, line: &str) -> usize {
 
 fn balanced_header_quotes(mut header: &str) -> bool {
     while let Some(start) = header.find(['"', '\'']) {
-        let Some(tail) = header.as_bytes().get(start..) else {
+        let Some(slice) = header.as_bytes().get(start..) else {
             return false;
         };
-        let Some(end) = quote_end(tail) else {
+        let Some(end) = quote_end(slice) else {
             return false;
         };
-        let Some(next) = header.get(start + end..) else {
+        let Some(rest) = header.get(start + end..) else {
             return false;
         };
-        header = next;
+        header = rest;
     }
     true
 }
@@ -624,8 +913,7 @@ fn escaped_quote_end(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let mut index = 2;
-    while let Some(&byte) = bytes.get(index) {
-        // Nested escaped backslash (`\\\\`) or nested escaped quote (`\\\"`) inside outer-escaped JSON.
+    while index < bytes.len() {
         if bytes.get(index..index + 4) == Some(b"\\\\\\\\")
             || bytes.get(index..index + 4) == Some(b"\\\\\\\"")
         {
@@ -635,7 +923,7 @@ fn escaped_quote_end(bytes: &[u8]) -> Option<usize> {
         if bytes.get(index..index + 2) == Some(b"\\\"") {
             return Some(index + 2);
         }
-        if byte == b'\\' {
+        if bytes.get(index) == Some(&b'\\') {
             index += 2;
             continue;
         }
@@ -670,27 +958,28 @@ fn escaped_collection_end(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn find_encoded_query_stop(segment: &str) -> Option<usize> {
-    let bytes = segment.as_bytes();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes.get(i) == Some(&b'%') {
-            if let Some(decoded) = bytes.get(i + 1..i + 3).and_then(hex_byte) {
-                if matches!(decoded, b'&' | b'#') {
-                    return Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn credential_end(value: &str, line: &str, json: bool, query: bool, encoded_delim: bool) -> usize {
     let end = match value.as_bytes().first() {
         Some(b'"') if json => quote_end(value.as_bytes()).unwrap_or(value.len()),
         Some(b'\'' | b'"') => quote_end(line.as_bytes()).unwrap_or(line.len()),
-        Some(b'{' | b'[') => collection_end(value.as_bytes()).unwrap_or(value.len()),
+        Some(b'{' | b'[') if json => collection_end(value.as_bytes()).unwrap_or(value.len()),
+        Some(b'[')
+            if value.starts_with(MASK)
+                && (value.as_bytes().get(MASK.len()).is_none_or(|b| {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b',' | b';' | b'}' | b']' | b')' | b'&' | b'#')
+                        || (matches!(b, b'"' | b'\'')
+                            && value.as_bytes().get(MASK.len() + 1).is_none_or(|next| {
+                                next.is_ascii_whitespace()
+                                    || matches!(
+                                        next,
+                                        b',' | b';' | b'}' | b']' | b')' | b'&' | b'#'
+                                    )
+                            }))
+                }) || value.get(MASK.len()..).is_some_and(starts_with_url_scheme)) =>
+        {
+            MASK.len()
+        }
         _ => {
             let mut first_end = line
                 .find(|c: char| {
@@ -704,19 +993,14 @@ fn credential_end(value: &str, line: &str, json: bool, query: bool, encoded_deli
                     first_end = pct_stop;
                 }
             }
-            let first_word = line.get(..first_end).unwrap_or(line);
-            if !json && !query && is_auth_scheme(first_word) {
+            if !json && !query && line.get(..first_end).is_some_and(is_auth_scheme) {
                 let rest = line.get(first_end..).unwrap_or_default();
                 let after_ws = trim_horizontal(rest);
                 if after_ws.len() < rest.len() && !after_ws.is_empty() {
-                    let ws_len = rest.len().saturating_sub(after_ws.len());
-                    let next_end = if matches!(after_ws.as_bytes().first(), Some(b'"' | b'\'')) {
-                        quote_end(after_ws.as_bytes()).unwrap_or(after_ws.len())
-                    } else {
-                        after_ws
-                            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
-                            .unwrap_or(after_ws.len())
-                    };
+                    let ws_len = rest.len() - after_ws.len();
+                    let next_end = after_ws
+                        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+                        .unwrap_or(after_ws.len());
                     if next_end > 0 {
                         first_end + ws_len + next_end
                     } else {
@@ -783,6 +1067,22 @@ fn scheme_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
+fn find_encoded_query_stop(segment: &str) -> Option<usize> {
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes.get(i) == Some(&b'%') {
+            if let Some(decoded) = bytes.get(i + 1..i + 3).and_then(hex_byte) {
+                if matches!(decoded, b'&' | b'#') {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn protocol_relative_userinfo(input: &str) -> Option<(usize, usize)> {
     let authority = input.strip_prefix("//")?;
     let end = authority
@@ -798,7 +1098,8 @@ fn protocol_relative_userinfo(input: &str) -> Option<(usize, usize)> {
 }
 
 fn parenthesized_phone(input: &str) -> Option<usize> {
-    let open = first(input)?;
+    let mut chars = input.chars();
+    let open = chars.next()?;
     let close_expected = match open {
         '(' => ')',
         '\u{ff08}' => '\u{ff09}',
@@ -837,6 +1138,17 @@ fn parenthesized_phone(input: &str) -> Option<usize> {
     (tail_count == 4 && !starts_digit_group(input.get(end..).unwrap_or_default())).then_some(end)
 }
 
+fn starts_with_url_scheme(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let scheme_end = bytes.iter().take_while(|b| scheme_byte(**b)).count();
+    input
+        .get(scheme_end..)
+        .is_some_and(|rest| rest.starts_with("://"))
+}
+
 fn url_userinfo(input: &str) -> Option<(usize, usize)> {
     let scheme_end = input.bytes().take_while(|b| scheme_byte(*b)).count();
     let authority = input.get(scheme_end..)?.strip_prefix("://")?;
@@ -863,14 +1175,30 @@ fn is_digit_char(c: char) -> bool {
     digit_value(c).is_some()
 }
 
-/// Returns `(digit_count, byte_len)` for a run of ASCII or full-width digits.
+fn is_digit_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'
+            | '\u{feff}'
+            | '\u{00ad}'
+    )
+}
+
+/// Returns `(digit_count, byte_len)` for a run of ASCII or full-width digits,
+/// ignoring combining diacritics or zero-width obfuscators embedded strictly between digits.
 fn digit_run(input: &str) -> (usize, usize) {
     let mut count = 0;
     let mut bytes = 0;
+    let mut pending = 0;
     for ch in input.chars() {
         if is_digit_char(ch) {
+            bytes += pending + ch.len_utf8();
+            pending = 0;
             count += 1;
-            bytes += ch.len_utf8();
+        } else if count > 0 && is_digit_ignorable(ch) {
+            pending += ch.len_utf8();
         } else {
             break;
         }
@@ -907,14 +1235,15 @@ fn is_rrn_sep_char(c: char) -> bool {
                 | '\u{02dc}'
                 | '.'
                 | '\u{ff0e}'
-                | ' '
-                | '\t'
                 | '/'
                 | '\\'
                 | '_'
+                | ' '
+                | '\t'
                 | '\u{00a0}'
                 | '\u{00ad}'
-                | '\u{2000}'..='\u{200b}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                | '\u{2000}'
+                ..='\u{200d}' | '\u{202f}' | '\u{205f}' | '\u{2060}' | '\u{3000}' | '\u{feff}'
         )
 }
 
@@ -948,8 +1277,6 @@ fn rrn_separator_unit(text: &str) -> usize {
         }
 }
 
-/// Supports single and 1..=3-unit compound RRN separators (e.g. `" - "`, `"_"`, `"\u{00ad}"`,
-/// `"\u{3000}"`, `"\t"`, `"/"`, `"\\"`, `"\u{200b}"`, `"\u{fe63}"`, `"\\u2010"`, `" \u{0303}"`).
 fn rrn_separator(input: &str) -> usize {
     let mut total = 0;
     for _ in 0..3 {
@@ -965,37 +1292,32 @@ fn rrn_separator(input: &str) -> usize {
     total
 }
 
-fn waybill(text: &str) -> bool {
-    let mut parts = text.split('-');
-    [5, 4, 4].into_iter().all(|n| {
-        parts
-            .next()
-            .is_some_and(|part| part.len() == n && part.bytes().all(|b| b.is_ascii_digit()))
-    }) && parts.next().is_none()
-}
-
 fn number(input: &str) -> Option<(usize, Option<&'static str>)> {
     if let Some(prefix_len) = international_korea_prefix(input) {
-        let after_prefix = input.get(prefix_len..)?;
-        let sep = joiner(after_prefix, true, true);
+        let sep = joiner(input.get(prefix_len..).unwrap_or_default(), true, true);
         let start = prefix_len + sep;
-        let end = phone(input.get(start..)?, false)?;
-        return Some((start + end, Some(PHONE)));
+        if let Some(rest) = input.get(start..) {
+            if let Some(end) = phone(rest, false)
+                .or_else(|| phone(rest, true))
+                .or_else(|| parenthesized_phone(rest))
+            {
+                return Some((start + end, Some(PHONE)));
+            }
+        }
     }
     let (initial_count, initial_bytes) = digit_run(input);
     if initial_count == 6 {
-        let after_six = input.get(initial_bytes..).unwrap_or_default();
-        let separator = rrn_separator(after_six);
+        let separator = rrn_separator(input.get(initial_bytes..).unwrap_or_default());
         if separator != 0 {
-            let tail = input.get(initial_bytes + separator..).unwrap_or_default();
-            let (tail_count, tail_bytes) = digit_run(tail);
+            let (tail_count, tail_bytes) =
+                digit_run(input.get(initial_bytes + separator..).unwrap_or_default());
             if tail_count == 7 {
                 return Some((initial_bytes + separator + tail_bytes, Some(RRN)));
             }
         }
     }
-    if let Some((candidate, tail)) = input.split_at_checked(15) {
-        if !starts_digit_group(tail) && waybill(candidate) {
+    if let Some((waybill, tail)) = input.split_at_checked(15) {
+        if !starts_digit_group(tail) && is_post_waybill(waybill) {
             return Some((15, None));
         }
     }
@@ -1005,6 +1327,9 @@ fn number(input: &str) -> Option<(usize, Option<&'static str>)> {
     if let Some((end, _, _)) =
         groups(input, 4, |n| n == 4, true, false).filter(|(_, _, count)| *count == 4)
     {
+        return Some((end, Some(CARD)));
+    }
+    if let Some(end) = chained_card_prefix(input) {
         return Some((end, Some(CARD)));
     }
     if let Some(end) = amex_card(input) {
@@ -1017,6 +1342,16 @@ fn number(input: &str) -> Option<(usize, Option<&'static str>)> {
             return Some((end, Some(ACCOUNT)));
         }
     }
+    if initial_count > 8 {
+        let separator = rrn_separator(input.get(initial_bytes..).unwrap_or_default());
+        if separator != 0 {
+            let (tail_count, tail_bytes) =
+                digit_run(input.get(initial_bytes + separator..).unwrap_or_default());
+            if tail_count == 7 {
+                return Some((initial_bytes + separator + tail_bytes, Some(RRN)));
+            }
+        }
+    }
     let mask = match initial_count {
         16 => Some(CARD),
         13 => Some(RRN),
@@ -1026,19 +1361,94 @@ fn number(input: &str) -> Option<(usize, Option<&'static str>)> {
     (initial_count > 0).then_some((initial_bytes, mask))
 }
 
-fn international_korea_prefix(input: &str) -> Option<usize> {
-    let mut chars = input.chars();
-    let plus = chars.next()?;
-    if plus != '+' && plus != '\u{ff0b}' {
+fn rrn_match(input: &str) -> Option<usize> {
+    let (head_count, head_bytes) = digit_run(input);
+    if head_count != 6 {
         return None;
     }
-    let d8 = chars.next()?;
-    let d2 = chars.next()?;
-    if digit_value(d8) == Some(8) && digit_value(d2) == Some(2) {
-        Some(plus.len_utf8() + d8.len_utf8() + d2.len_utf8())
-    } else {
-        None
+    let separator = rrn_separator(input.get(head_bytes..)?);
+    if separator == 0 {
+        return None;
     }
+    let (tail_count, tail_bytes) = digit_run(input.get(head_bytes + separator..)?);
+    (tail_count == 7).then_some(head_bytes + separator + tail_bytes)
+}
+
+fn card_prefix_end(input: &str) -> Option<usize> {
+    let mut pos = 0;
+    for _ in 0..3 {
+        let (n, bytes) = digit_run(input.get(pos..)?);
+        if n != 4 {
+            return None;
+        }
+        pos += bytes;
+        let sep = joiner(input.get(pos..)?, true, false);
+        if sep == 0 {
+            return None;
+        }
+        pos += sep;
+    }
+    let mut digits = 0;
+    let mut fourth_bytes = 0;
+    for ch in input.get(pos..)?.chars() {
+        if is_digit_char(ch) {
+            fourth_bytes += ch.len_utf8();
+            digits += 1;
+            if digits == 4 {
+                break;
+            }
+        } else if digits > 0 && is_digit_ignorable(ch) {
+            fourth_bytes += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    (digits == 4).then_some(pos + fourth_bytes)
+}
+
+/// Non-recursively recognizes a 4-4-4-4 card number directly glued onto a trailing PII number
+/// (e.g., `4111-2222-3333-4444900101-1234567`, `4111-2222-3333-4444010-1234-5678`, or
+/// `4111-2222-3333-44445555-6666-7777-8888`) so each chained token is redacted cleanly.
+fn chained_card_prefix(input: &str) -> Option<usize> {
+    let card_end = card_prefix_end(input)?;
+    let suffix = input.get(card_end..)?;
+    if !first(suffix).is_some_and(is_digit_char) {
+        return None;
+    }
+    let has_trailing_pii = rrn_match(suffix).is_some()
+        || phone(suffix, true).is_some()
+        || international_korea_prefix(suffix).is_some_and(|prefix_len| {
+            let sep = joiner(suffix.get(prefix_len..).unwrap_or_default(), true, true);
+            let start = prefix_len + sep;
+            suffix
+                .get(start..)
+                .is_some_and(|s| phone(s, false).is_some() || phone(s, true).is_some())
+        })
+        || card_prefix_end(suffix).is_some()
+        || digit_run(suffix).0 >= 10;
+    has_trailing_pii.then_some(card_end)
+}
+
+fn international_korea_prefix(input: &str) -> Option<usize> {
+    let mut chars = input.chars();
+    let first = chars.next()?;
+    if first == '+' || first == '\u{ff0b}' {
+        let d8 = chars.next()?;
+        let d2 = chars.next()?;
+        if digit_value(d8) == Some(8) && digit_value(d2) == Some(2) {
+            return Some(first.len_utf8() + d8.len_utf8() + d2.len_utf8());
+        }
+        return None;
+    }
+    if digit_value(first) == Some(0) {
+        let d0 = chars.next()?;
+        let d8 = chars.next()?;
+        let d2 = chars.next()?;
+        if digit_value(d0) == Some(0) && digit_value(d8) == Some(8) && digit_value(d2) == Some(2) {
+            return Some(first.len_utf8() + d0.len_utf8() + d8.len_utf8() + d2.len_utf8());
+        }
+    }
+    None
 }
 
 /// Match 15-digit Amex card numbers in 4-6-5 grouping (e.g. `3782 822463 10005` or `3412-567890-12345`).
@@ -1084,14 +1494,66 @@ fn starts_digit_group(tail: &str) -> bool {
         })
 }
 
+fn skip_digit_ignorables(input: &str) -> usize {
+    let mut offset = 0;
+    for ch in input.chars() {
+        if is_digit_ignorable(ch) {
+            offset += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    offset
+}
+
 fn joiner(input: &str, spaces: bool, dot: bool) -> usize {
-    first(input)
-        .filter(|c| {
-            dash(*c)
-                || (spaces && matches!(c, ' ' | '\u{a0}'))
-                || (dot && matches!(c, '.' | '\u{ff0e}'))
-        })
-        .map_or(0, char::len_utf8)
+    let lead = skip_digit_ignorables(input);
+    let Some(rest) = input.get(lead..) else {
+        return 0;
+    };
+    let Some(c) = first(rest) else { return 0 };
+    if dash(c) {
+        let mut len = lead + c.len_utf8();
+        len += skip_digit_ignorables(input.get(len..).unwrap_or_default());
+        if spaces {
+            if let Some(sp) = input
+                .get(len..)
+                .and_then(first)
+                .filter(|ch| matches!(ch, ' ' | '\u{a0}'))
+            {
+                len += sp.len_utf8();
+                len += skip_digit_ignorables(input.get(len..).unwrap_or_default());
+            }
+        }
+        return len;
+    }
+    if spaces && matches!(c, ' ' | '\u{a0}') {
+        let mut len = lead + c.len_utf8();
+        let after_sp_ign = skip_digit_ignorables(input.get(len..).unwrap_or_default());
+        if let Some(d) = input
+            .get(len + after_sp_ign..)
+            .and_then(first)
+            .filter(|ch| dash(*ch))
+        {
+            len += after_sp_ign + d.len_utf8();
+            len += skip_digit_ignorables(input.get(len..).unwrap_or_default());
+            if let Some(sp2) = input
+                .get(len..)
+                .and_then(first)
+                .filter(|ch| matches!(ch, ' ' | '\u{a0}'))
+            {
+                len += sp2.len_utf8();
+                len += skip_digit_ignorables(input.get(len..).unwrap_or_default());
+            }
+        }
+        return len;
+    }
+    if dot && matches!(c, '.' | '\u{ff0e}') {
+        let mut len = lead + c.len_utf8();
+        len += skip_digit_ignorables(input.get(len..).unwrap_or_default());
+        return len;
+    }
+    0
 }
 
 fn phone(input: &str, domestic: bool) -> Option<usize> {
@@ -1111,8 +1573,9 @@ fn phone(input: &str, domestic: bool) -> Option<usize> {
     let rest = input.get(prefix_bytes..)?;
     let separator = joiner(rest, true, true);
     if separator == 0 {
-        let (tail_count, tail_bytes) = digit_run(rest);
-        return matches!(tail_count, 7 | 8).then_some(prefix_bytes + tail_bytes);
+        let lead = skip_digit_ignorables(rest);
+        let (tail_count, tail_bytes) = digit_run(rest.get(lead..).unwrap_or_default());
+        return matches!(tail_count, 7 | 8).then_some(prefix_bytes + lead + tail_bytes);
     }
     let (mid_count, mid_bytes) = digit_run(rest.get(separator..)?);
     if !matches!(mid_count, 3 | 4) {
@@ -1142,7 +1605,6 @@ fn groups(
     loop {
         let (n, bytes) = digit_run(input.get(start..).unwrap_or_default());
         if !check(n) {
-            // Do not mask an incomplete prefix of a hyphen-grouped value.
             if !spaces && n != 0 {
                 return None;
             }

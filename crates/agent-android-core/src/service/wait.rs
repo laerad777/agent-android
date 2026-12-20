@@ -720,11 +720,10 @@ impl AndroidClient {
 
             // 1. Event-driven control_lock wait (zero screenshots!)
             if opts.wait_lock {
-                let lock_st = self.control_lock.status(opts.session_key.as_deref())?;
+                let lock_st = self.effective_control_lock_status(opts.session_key.as_deref())?;
                 if lock_st.as_ref().is_some_and(|l| !l.mine) {
                     let lr = self
-                        .control_lock
-                        .wait(&WaitLockOptions {
+                        .wait_control_lock(&WaitLockOptions {
                             session_key: opts.session_key.clone(),
                             owner: opts.owner.clone(),
                             reason: opts.reason.clone(),

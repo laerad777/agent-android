@@ -13,15 +13,16 @@ use android_ilux_cutover::{
     cutover::{
         AdbLease, AdbLeaseRequest, CutoverMode, LeaseError, LeaseGrant, LeaseWireContract,
         LocalAdbLeases, Product, PurchaseBlock, PurchaseIntent, PurchaseOutcome, PurchaseProof,
-        ShadowObservation, local_evaluate_purchase_gate,
+        ShadowObservation, is_invisible, local_evaluate_purchase_gate,
     },
-    http_client::{ClientError, RequestId},
+    http_client::{ClientError, RemoteCode, RequestId},
+    redaction::redact,
     runtime::{IluxRuntime, RuntimeConfigError},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::control_lock::{DEFAULT_TTL, MAX_TTL, SESSION_ENV};
+use crate::control_lock::{ControlLock, DEFAULT_TTL, MAX_TTL, PublicLease, SESSION_ENV};
 use crate::error::{CoreError, CoreResult};
 use crate::runtime_paths::{ensure_private_dir, read_private_bytes, write_private_bytes};
 
@@ -30,11 +31,12 @@ pub use android_ilux_cutover::{
     runtime::{
         DEFAULT_ILUX_CORE_ADDR, DEFAULT_ILUX_CORE_TIMEOUT_MS, ENV_ILUX_CORE_ADDR,
         ENV_ILUX_CORE_LEASE_CONTRACT, ENV_ILUX_CORE_MODE, ENV_ILUX_CORE_TIMEOUT_MS,
-        IluxRuntimeConfig,
+        ENV_ILUX_CORE_URL, IluxRuntimeConfig,
     },
 };
 
 const ILUX_LEASE_FILENAME: &str = "ilux_lease.json";
+const LOCAL_RELEASE_TTL_MS: NonZeroU64 = NonZeroU64::MIN.saturating_add(999);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurchaseProductInput {
@@ -163,6 +165,9 @@ fn block_code(block: PurchaseBlock) -> &'static str {
         PurchaseBlock::AttestationMismatch => "attestation_mismatch",
         PurchaseBlock::WrongCard => "wrong_card",
         PurchaseBlock::AlreadyClaimed => "already_claimed",
+        PurchaseBlock::Unavailable(ClientError::Remote(RemoteCode::InvalidParams)) => {
+            "invalid_params"
+        }
         PurchaseBlock::Unavailable(_) => "ilux_unavailable",
     }
 }
@@ -202,18 +207,21 @@ fn hash_session(raw: &str) -> String {
 
 fn sanitize_owner_token(owner: Option<&str>, caller_hash: &str) -> String {
     let fallback = format!("session-{}", &caller_hash[..10]);
-    let Some(raw) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = owner
+        .map(|s| s.trim_matches(is_invisible))
+        .filter(|s| !s.is_empty())
+    else {
         return fallback;
     };
-    let sanitized: String = raw
+    let visible: String = raw
         .chars()
-        .map(|c| {
-            if c.is_whitespace() || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_invisible(c) { '_' } else { c })
+        .take(255)
+        .collect();
+    let scrubbed = redact(&visible);
+    let sanitized: String = scrubbed
+        .chars()
+        .map(|c| if is_invisible(c) { '_' } else { c })
         .take(255)
         .collect();
     if sanitized.is_empty() {
@@ -423,6 +431,195 @@ pub fn read_persisted_primary_lease(control_dir: &Path) -> CoreResult<Option<Per
     }
 }
 
+/// Read the active (unexpired) persisted primary lease, pruning an expired receipt file.
+/// Malformed `ilux_lease.json` fails closed with `CORRUPT_ILUX_LEASE`.
+pub fn read_active_primary_lease(control_dir: &Path) -> CoreResult<Option<PersistedIluxLease>> {
+    let Some(lease) = read_persisted_primary_lease(control_dir)? else {
+        return Ok(None);
+    };
+    if lease.expires_at_ms <= unix_now_ms() {
+        let _ = std::fs::remove_file(control_dir.join(ILUX_LEASE_FILENAME));
+        return Ok(None);
+    }
+    Ok(Some(lease))
+}
+
+fn caller_session_hash(session_key: Option<&str>) -> Option<String> {
+    session_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(hash_session)
+}
+
+fn persisted_to_public(lease: &PersistedIluxLease, caller_hash: Option<&str>) -> PublicLease {
+    let mine = caller_hash.is_some_and(|h| h == lease.owner_hash);
+    ControlLock::public_lease_from_ms(
+        redact(&lease.owner).into_owned(),
+        lease.reason.clone(),
+        lease.expires_at_ms,
+        mine,
+        lease.fencing_token,
+    )
+}
+
+fn deny_primary_lease(lease: &PersistedIluxLease, caller_hash: Option<&str>) -> CoreError {
+    let owner_safe = redact(&lease.owner);
+    CoreError::with_details(
+        "CONTROL_LOCKED",
+        format!("Control lease is held by {owner_safe}: {}", lease.reason),
+        None,
+        serde_json::json!({ "control_lock": persisted_to_public(lease, caller_hash) }),
+    )
+}
+
+pub fn primary_lease_status(
+    control_dir: &Path,
+    session_key: Option<&str>,
+) -> CoreResult<Option<PublicLease>> {
+    let caller_hash = caller_session_hash(session_key);
+    let active = read_active_primary_lease(control_dir)?;
+    Ok(active.map(|l| persisted_to_public(&l, caller_hash.as_deref())))
+}
+
+pub fn primary_has_active_lease(control_dir: &Path) -> CoreResult<bool> {
+    Ok(read_active_primary_lease(control_dir)?.is_some())
+}
+
+pub fn primary_current_epoch(control_dir: &Path) -> CoreResult<u64> {
+    Ok(read_active_primary_lease(control_dir)?
+        .map(|l| l.fencing_token)
+        .unwrap_or(0))
+}
+
+pub fn check_primary_admitted(control_dir: &Path, session_key: Option<&str>) -> CoreResult<()> {
+    let Some(active) = read_active_primary_lease(control_dir)? else {
+        return Ok(());
+    };
+    let caller_hash = caller_session_hash(session_key);
+    if caller_hash.as_deref() != Some(active.owner_hash.as_str()) {
+        return Err(deny_primary_lease(&active, caller_hash.as_deref()));
+    }
+    Ok(())
+}
+
+pub fn assert_primary_owner(
+    control_dir: &Path,
+    session_key: Option<&str>,
+) -> CoreResult<PublicLease> {
+    let raw_key = session_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::coded(
+                "SESSION_REQUIRED",
+                format!("Provide session_key or set {SESSION_ENV} to a private per-session key."),
+            )
+        })?;
+    let caller_hash = hash_session(raw_key);
+    match read_active_primary_lease(control_dir)? {
+        Some(active) if active.owner_hash == caller_hash => {
+            Ok(persisted_to_public(&active, Some(&caller_hash)))
+        }
+        Some(other) => {
+            let owner_safe = redact(&other.owner);
+            Err(CoreError::with_details(
+                "CONTROL_LOCKED",
+                format!("Control lease is held by {owner_safe}: {}", other.reason),
+                None,
+                serde_json::json!({
+                    "control_lock": persisted_to_public(&other, Some(&caller_hash)),
+                    "caller_hash_prefix": &caller_hash[..8],
+                }),
+            ))
+        }
+        None => Err(CoreError::coded(
+            "CONTROL_LOCK_NOT_HELD",
+            "No active ilux primary control lease is currently held.",
+        )),
+    }
+}
+
+pub fn validate_primary_epoch(
+    control_dir: &Path,
+    expected_epoch: u64,
+    session_key: Option<&str>,
+) -> CoreResult<PublicLease> {
+    let caller_hash = caller_session_hash(session_key);
+    let Some(active) = read_active_primary_lease(control_dir)? else {
+        return Err(CoreError::epoch_mismatch(
+            expected_epoch,
+            0,
+            format!(
+                "Control epoch mismatch: expected {expected_epoch}, but no active ilux primary control lease (current_epoch=0)."
+            ),
+        ));
+    };
+    if expected_epoch == 0 || active.fencing_token != expected_epoch {
+        return Err(CoreError::epoch_mismatch(
+            expected_epoch,
+            active.fencing_token,
+            format!(
+                "Control epoch mismatch: expected {expected_epoch}, current ilux primary lease epoch is {}.",
+                active.fencing_token
+            ),
+        ));
+    }
+    if let Some(raw_key) = session_key {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() || hash_session(trimmed) != active.owner_hash {
+            let owner_safe = redact(&active.owner);
+            return Err(CoreError::epoch_mismatch(
+                expected_epoch,
+                active.fencing_token,
+                format!(
+                    "Control epoch {expected_epoch} is held by another session (owner={owner_safe}, current_epoch={}).",
+                    active.fencing_token
+                ),
+            ));
+        }
+    }
+    Ok(persisted_to_public(&active, caller_hash.as_deref()))
+}
+
+/// Best-effort release of any persisted ilux primary lease on E-STOP.
+/// Always removes `ilux_lease.json` locally even if `ilux-core-server` is unreachable.
+pub fn force_release_primary_on_estop(runtime: &IluxRuntime, control_dir: &Path) -> u64 {
+    let path = control_dir.join(ILUX_LEASE_FILENAME);
+    let mut released_token = 0;
+    if let Ok(Some(persisted)) = read_persisted_primary_lease(control_dir) {
+        released_token = persisted.fencing_token;
+        if runtime.mode() == CutoverMode::Primary {
+            if let (Ok(endpoint), Some(wire), Some(token)) = (
+                persisted.endpoint.parse::<SocketAddr>(),
+                parse_lease_contract_name(&persisted.lease_contract),
+                NonZeroU64::new(persisted.fencing_token),
+            ) {
+                if let Ok(lease) = AdbLease::from_persisted_primary(
+                    &persisted.serial,
+                    &persisted.owner,
+                    LeaseGrant {
+                        fencing_token: token,
+                        expires_at_ms: persisted.expires_at_ms,
+                    },
+                    endpoint,
+                    wire,
+                ) {
+                    let mut fail_closed = FailClosedLocalLeases;
+                    let _ = runtime.release_adb_lease(
+                        &lease,
+                        unix_now_ms(),
+                        None,
+                        &mut fail_closed,
+                        |_| {},
+                    );
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    released_token
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PrimaryLeaseAcquireParams<'a> {
     pub serial: &'a str,
@@ -546,9 +743,10 @@ pub fn release_primary_adb_lease(
     };
 
     if persisted.owner_hash != caller_hash {
+        let owner_safe = redact(&persisted.owner);
         return Err(CoreError::coded(
             "CONTROL_LOCKED",
-            format!("Control lease is held by {}.", persisted.owner),
+            format!("Control lease is held by {owner_safe}."),
         ));
     }
 
@@ -658,14 +856,13 @@ pub fn direct_ilux_lease_op(
                     .map_err(map_lease_error)?;
             } else {
                 // Local-only modes (`off`/`shadow`) never touch the network.
-                let ttl = NonZeroU64::new(1000).expect("non-zero");
                 let lease = runtime
                     .acquire_adb_lease(
                         AdbLeaseRequest {
                             serial,
                             owner,
                             now_ms: unix_now_ms(),
-                            ttl_ms: ttl,
+                            ttl_ms: LOCAL_RELEASE_TTL_MS,
                         },
                         req_id.as_ref(),
                         &mut local,

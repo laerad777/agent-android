@@ -313,7 +313,7 @@ impl AndroidClient {
         session_key: Option<&str>,
     ) -> CoreResult<Value> {
         let st = self.backend.get_status(self.eff_serial(serial)).await?;
-        let lock = self.control_lock.status(session_key)?;
+        let lock = self.effective_control_lock_status(session_key)?;
         let last_obs_id = self
             .last_obs
             .lock()

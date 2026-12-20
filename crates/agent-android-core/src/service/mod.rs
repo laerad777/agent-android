@@ -993,6 +993,73 @@ impl AndroidClient {
             })
     }
 
+    pub(super) fn is_ilux_primary(&self) -> CoreResult<bool> {
+        Ok(self.ilux_runtime()?.mode() == crate::ilux_cutover::IluxCutoverMode::Primary)
+    }
+
+    pub(super) fn effective_control_lock_status(
+        &self,
+        session_key: Option<&str>,
+    ) -> CoreResult<Option<crate::control_lock::PublicLease>> {
+        if self.is_ilux_primary()? {
+            crate::ilux_cutover::primary_lease_status(self.control_lock.directory(), session_key)
+        } else {
+            self.control_lock.status(session_key)
+        }
+    }
+
+    pub(super) fn effective_has_active_lease(&self) -> CoreResult<bool> {
+        if self.is_ilux_primary()? {
+            crate::ilux_cutover::primary_has_active_lease(self.control_lock.directory())
+        } else {
+            self.control_lock.has_active_lease()
+        }
+    }
+
+    pub(super) fn effective_current_epoch(&self) -> CoreResult<u64> {
+        if self.is_ilux_primary()? {
+            crate::ilux_cutover::primary_current_epoch(self.control_lock.directory())
+        } else {
+            self.control_lock.current_epoch()
+        }
+    }
+
+    pub(super) fn effective_check_admitted(&self, session_key: Option<&str>) -> CoreResult<()> {
+        if self.is_ilux_primary()? {
+            crate::ilux_cutover::check_primary_admitted(self.control_lock.directory(), session_key)
+        } else {
+            self.control_lock.check_admitted(session_key)
+        }
+    }
+
+    pub(super) fn effective_assert_owner(
+        &self,
+        session_key: Option<&str>,
+    ) -> CoreResult<crate::control_lock::PublicLease> {
+        if self.is_ilux_primary()? {
+            crate::ilux_cutover::assert_primary_owner(self.control_lock.directory(), session_key)
+        } else {
+            self.control_lock.assert_owner(session_key)
+        }
+    }
+
+    pub(super) fn effective_validate_epoch(
+        &self,
+        expected_epoch: u64,
+        session_key: Option<&str>,
+    ) -> CoreResult<crate::control_lock::PublicLease> {
+        if self.is_ilux_primary()? {
+            crate::ilux_cutover::validate_primary_epoch(
+                self.control_lock.directory(),
+                expected_epoch,
+                session_key,
+            )
+        } else {
+            self.control_lock
+                .validate_epoch(expected_epoch, session_key)
+        }
+    }
+
     /// Fail-closed preflight shared by every mutating entry point: refuses on E-STOP
     /// (`ESTOP_ACTIVE`), quarantined HID input (`INPUT_QUARANTINED`), tainted session
     /// (`SESSION_TAINTED`), and stale `control_epoch` tokens (`EPOCH_MISMATCH`).
@@ -1018,15 +1085,25 @@ impl AndroidClient {
         }
         self.taint.assert_clean()?;
         if self.policy.allow_control {
+            let primary = self.is_ilux_primary()?;
             if let Some(epoch) = control_epoch {
                 // Read-only sessions are refused with `CONTROL_DISABLED` by the policy gate instead.
-                let lease = self.control_lock.validate_epoch(epoch, session_key)?;
+                let lease = self.effective_validate_epoch(epoch, session_key)?;
                 self.record_observed_epoch(session_key, lease.epoch);
             } else {
-                if self.control_lock.has_active_lease().unwrap_or(false) {
-                    self.control_lock.check_admitted(session_key)?;
+                let active = if primary {
+                    crate::ilux_cutover::primary_has_active_lease(self.control_lock.directory())?
+                } else {
+                    self.control_lock.has_active_lease().unwrap_or(false)
+                };
+                if active {
+                    self.effective_check_admitted(session_key)?;
                 }
-                let cur_epoch = self.control_lock.current_epoch().unwrap_or(0);
+                let cur_epoch = if primary {
+                    crate::ilux_cutover::primary_current_epoch(self.control_lock.directory())?
+                } else {
+                    self.control_lock.current_epoch().unwrap_or(0)
+                };
                 if self.require_control_epoch {
                     return Err(CoreError::epoch_mismatch(
                         0,
@@ -1034,13 +1111,16 @@ impl AndroidClient {
                         "Strict control_epoch fencing requires an explicit control_epoch.",
                     ));
                 }
-                let expected = self.expected_seen_epoch(session_key).max(
+                let persisted_ep = if primary {
+                    0
+                } else {
                     self.control_lock
                         .persisted_session_epoch(session_key)
-                        .unwrap_or(0),
-                );
+                        .unwrap_or(0)
+                };
+                let expected = self.expected_seen_epoch(session_key).max(persisted_ep);
                 if expected > 0 {
-                    let lease = self.control_lock.validate_epoch(expected, session_key)?;
+                    let lease = self.effective_validate_epoch(expected, session_key)?;
                     self.record_observed_epoch(session_key, lease.epoch);
                 }
             }
@@ -1128,7 +1208,7 @@ impl AndroidClient {
             if is_hid_input_action(action) {
                 let eff_serial = self.effective_quarantine_serial(serial);
                 let eff_epoch = control_epoch
-                    .or_else(|| self.control_lock.current_epoch().ok().filter(|&e| e > 0));
+                    .or_else(|| self.effective_current_epoch().ok().filter(|&e| e > 0));
                 let _ = self
                     .quarantine
                     .trip(&eff_serial, action, &reason, eff_epoch);

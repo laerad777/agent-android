@@ -1763,3 +1763,148 @@ fn differential_fuzz_2048_purchase_cutover_cases_against_live_ilux_server() {
         "insufficient real-mobile 010..019 block coverage"
     );
 }
+
+#[test]
+fn w4_redaction_r4_25_and_ilux_parity_vectors() {
+    let cases: &[(&str, &str)] = &[
+        // #69 / #73 / #79: 0082 Korea international mobile prefix
+        (
+            "연락처 0082-10-1234-5678 확인",
+            "연락처 [REDACTED:PHONE] 확인",
+        ),
+        (
+            "연락처 0082 10 1234 5678 확인",
+            "연락처 [REDACTED:PHONE] 확인",
+        ),
+        (
+            "연락처 0082-010-1234-5678 확인",
+            "연락처 [REDACTED:PHONE] 확인",
+        ),
+        // #73 / R4-25: zero-width obfuscated phones (ZWNJ/ZWJ/WJ)
+        ("010\u{200c}-1234-5678", "[REDACTED:PHONE]"),
+        ("010\u{200d}1234\u{2060}5678", "[REDACTED:PHONE]"),
+        // #73 / R4-25: Greek & Cyrillic homoglyph & fullwidth Latin secret keys
+        ("\u{03b1}pi_key=GREEKAND9999", "\u{03b1}pi_key=[REDACTED]"),
+        ("\u{0430}pi_key=CYRILLIC9999", "\u{0430}pi_key=[REDACTED]"),
+        (
+            "\u{ff41}\u{ff50}\u{ff49}_key=FULLWIDTH99",
+            "\u{ff41}\u{ff50}\u{ff49}_key=[REDACTED]",
+        ),
+        // #73: triple-escaped JSON secret
+        (
+            r#"{\\\"api_key\\\":\\\"TripleEsc99\\\"}"#,
+            r#"{\\\"api_key\\\":\\\"[REDACTED]\\\"}"#,
+        ),
+        // #73 / #79: chained card+RRN and card+card
+        (
+            "4111-2222-3333-4444900101-1234567",
+            "[REDACTED:CARD][REDACTED:RRN]",
+        ),
+        (
+            "4111-2222-3333-44445555-6666-7777-8888",
+            "[REDACTED:CARD][REDACTED:CARD]",
+        ),
+        // Unclosed quote in Cookie header must NOT leak trailing waybill
+        ("Cookie: \"unclosed 60249-9434-7809", "Cookie: [REDACTED]"),
+        // Balanced quote in Cookie header preserves trailing waybill
+        (
+            "Cookie: sid=\"SecVal\" 60249-9434-7809",
+            "Cookie: [REDACTED] 60249-9434-7809",
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let once = redact(input);
+        assert_eq!(once, *expected, "mismatch for input={input:?}");
+        assert_eq!(redact(&once), once, "non-idempotent for input={input:?}");
+    }
+
+    // R4-25 & #329 P1 RequestId vectors
+    for (raw, forbidden) in [
+        ("010\u{200c}-1234-5678", "1234"),
+        ("010\u{200d}1234\u{2060}5678", "5678"),
+        ("\u{03b1}pi_key=GREEKAND9999", "GREEKAND9999"),
+        ("\u{0430}pi_key=CYRILLIC9999", "CYRILLIC9999"),
+        ("\u{ff41}\u{ff50}\u{ff49}_key=FULLWIDTH99", "FULLWIDTH99"),
+        (r#"\\\"api_key\\\":\\\"TripleEsc99\\\""#, "TripleEsc99"),
+        ("900101?1234567apikey = SecVal999", "SecVal999"),
+        ("900101?1234567apikey = SecVal999", "1234567"),
+        ("4111-2222-3333-4444900101-1234567", "4444"),
+        ("4111-2222-3333-4444900101-1234567", "1234567"),
+    ] {
+        let id = RequestId::new(raw).unwrap();
+        assert!(
+            !id.as_str().contains(forbidden),
+            "RequestId leaked {forbidden:?} from {raw:?} -> {:?}",
+            id.as_str()
+        );
+        assert_eq!(RequestId::new(id.as_str()).unwrap(), id);
+    }
+}
+
+#[test]
+fn w4_purchase_gate_validation_ordering_parity() {
+    // Identifier keys (order_key, intent.product.model_key, proof.product.model_key)
+    // MUST be validated BEFORE buyer_id allowlist, matching ilux-core-server 406b95a1f6a2+.
+    let bad_keys = [
+        "",
+        " ",
+        "ORD 1",
+        "ORD\u{200b}1",
+        "ORD\u{feff}1",
+        "ORD\u{2800}1",
+    ];
+    for bad in bad_keys {
+        for buyer in ["unknown_buyer", "REFLEXION"] {
+            let intent_bad_ok = PurchaseIntent {
+                order_key: bad,
+                buyer_id: buyer,
+                product: Product {
+                    model_key: "SM-S931N",
+                    name: "Galaxy",
+                },
+                option_color: "black",
+                quantity: NonZeroU32::MIN,
+                random_address: "Seoul",
+                safe_phone: "0507-1234-5678",
+                target_amount_won: 50_000,
+                exact_amount_card_override: None,
+            };
+            let proof_ok = PurchaseProof {
+                buyer_id: buyer,
+                product: Some(Product {
+                    model_key: "SM-S931N",
+                    name: "Galaxy",
+                }),
+                option_color: Some("black"),
+                quantity: Some(NonZeroU32::MIN),
+                address: Some("Seoul"),
+                safe_phone: Some("0507-1234-5678"),
+                button_amount_won: Some(50_000),
+                card: Some(DEFAULT_PURCHASE_CARD),
+            };
+            assert_eq!(
+                local_evaluate_purchase_gate(&intent_bad_ok, &proof_ok),
+                Err(PurchaseBlock::Unavailable(ClientError::Remote(
+                    RemoteCode::InvalidParams
+                ))),
+                "expected InvalidParams before UnassignedBuyer for order_key={bad:?}"
+            );
+
+            let mut intent_ok = intent_bad_ok;
+            intent_ok.order_key = "VALID-ORD-1";
+            let mut proof_bad_mk = proof_ok;
+            proof_bad_mk.product = Some(Product {
+                model_key: bad,
+                name: "Galaxy",
+            });
+            assert_eq!(
+                local_evaluate_purchase_gate(&intent_ok, &proof_bad_mk),
+                Err(PurchaseBlock::Unavailable(ClientError::Remote(
+                    RemoteCode::InvalidParams
+                ))),
+                "expected InvalidParams before UnassignedBuyer for proof.model_key={bad:?}"
+            );
+        }
+    }
+}

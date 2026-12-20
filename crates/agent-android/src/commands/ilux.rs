@@ -10,7 +10,7 @@ use serde_json::Value;
 
 #[derive(Debug, Subcommand)]
 pub enum IluxCommand {
-    /// Inspect effective ILUX_CORE_MODE/ADDR/TIMEOUT_MS config and optionally probe /healthz.
+    /// Inspect effective ILUX_CORE_MODE/ADDR/URL/TIMEOUT_MS config and optionally probe /healthz.
     Status {
         /// Actively probe GET /healthz on the configured loopback ilux-core-server.
         #[arg(long)]
