@@ -319,6 +319,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
     let rt_b = TempDir::new().unwrap();
     let rt_a_str = rt_a.path().to_str().unwrap();
     let rt_b_str = rt_b.path().to_str().unwrap();
+    let cli_serial = format!("TEST-CLI-{}", std::process::id());
 
     let (acq1_code, acq1_json) = run_cli(
         &[
@@ -326,7 +327,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
             "--no-daemon",
             "--allow-control",
             "--serial",
-            "R3CR409R71J",
+            &cli_serial,
             "--runtime-dir",
             rt_a_str,
             "--session",
@@ -349,7 +350,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
             "--no-daemon",
             "--allow-control",
             "--serial",
-            "R3CR409R71J",
+            &cli_serial,
             "--runtime-dir",
             rt_b_str,
             "--session",
@@ -377,7 +378,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
             "--no-daemon",
             "--allow-control",
             "--serial",
-            "R3CR409R71J",
+            &cli_serial,
             "--runtime-dir",
             rt_a_str,
             "--session",
@@ -397,7 +398,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
             "--no-daemon",
             "--allow-control",
             "--serial",
-            "R3CR409R71J",
+            &cli_serial,
             "--runtime-dir",
             rt_b_str,
             "--session",
@@ -420,7 +421,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
             "--no-daemon",
             "--allow-control",
             "--serial",
-            "R3CR409R71J",
+            &cli_serial,
             "--runtime-dir",
             rt_b_str,
             "--session",

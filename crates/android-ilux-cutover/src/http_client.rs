@@ -225,6 +225,19 @@ impl IluxClient {
         let length = response_head(&mut input)?;
         let mut body = vec![0; length];
         input.read_exact(&mut body)?;
+        if !input.buffer().is_empty() {
+            return Err(ClientError::Protocol);
+        }
+        // Probe for unexpected trailing bytes if peer sent extra data beyond Content-Length
+        // without delaying normal servers that keep the socket open briefly until client closes.
+        input.get_mut().stream.set_nonblocking(true)?;
+        let mut trailing = [0u8; 1];
+        match input.get_mut().stream.read(&mut trailing) {
+            Ok(0) => {}
+            Ok(_) => return Err(ClientError::Protocol),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err.into()),
+        }
         remaining(deadline)?;
         Ok(body)
     }
@@ -306,6 +319,8 @@ fn response_head(input: &mut impl BufRead) -> Result<usize, ClientError> {
             return Err(ClientError::Protocol);
         }
     }
+    // Reject HTTP/1.1 framing ambiguities before interpreting status codes so
+    // a malformed peer cannot disguise a smuggling response as 409/503.
     if status == 409 || schema == Some(false) {
         return Err(ClientError::SchemaConflict);
     }

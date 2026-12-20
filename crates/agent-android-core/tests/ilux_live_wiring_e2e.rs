@@ -35,6 +35,10 @@ fn server_bin() -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
+fn test_serial(tag: &str) -> String {
+    format!("TEST-{tag}-{}", std::process::id())
+}
+
 fn free_loopback_addr() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap()
@@ -176,9 +180,10 @@ async fn android_client_off_mode_is_zero_tcp_local_authority() {
     })
     .unwrap();
 
+    let off_serial = test_serial("OFF");
     let client = AndroidClient::with_backend(
         Arc::new(MockAndroidBackend::new()),
-        Some("R3CR409R71J".to_string()),
+        Some(off_serial),
         true,
         false,
         false,
@@ -245,9 +250,10 @@ async fn android_client_shadow_and_primary_live_server_wiring_e2e() {
         lease_contract: IluxLeaseWireContract::Main,
     })
     .unwrap();
+    let shadow_serial = test_serial("SHADOW");
     let shadow_client = AndroidClient::with_backend(
         Arc::new(MockAndroidBackend::new()),
-        Some("R3CR409R71J".to_string()),
+        Some(shadow_serial),
         true,
         false,
         false,
@@ -289,6 +295,7 @@ async fn android_client_shadow_and_primary_live_server_wiring_e2e() {
     // --- Primary mode: real purchase gates + persistent ADB fencing across restart ---
     let primary_dir_a = TempDir::new().unwrap();
     let primary_dir_b = TempDir::new().unwrap();
+    let primary_serial = test_serial("PRIMARY");
     let make_primary = |dir: &Path| {
         let rt = IluxRuntime::from_config(IluxRuntimeConfig {
             mode: IluxCutoverMode::Primary,
@@ -299,7 +306,7 @@ async fn android_client_shadow_and_primary_live_server_wiring_e2e() {
         .unwrap();
         AndroidClient::with_backend(
             Arc::new(MockAndroidBackend::new()),
-            Some("R3CR409R71J".to_string()),
+            Some(primary_serial.clone()),
             true,
             false,
             false,
@@ -426,4 +433,43 @@ async fn android_client_shadow_and_primary_live_server_wiring_e2e() {
     assert_eq!(rel_2.control_epoch, Some(2));
 
     server_v2.shutdown_cleanly();
+}
+
+#[tokio::test]
+async fn android_client_corrupt_ilux_lease_receipt_fails_closed() {
+    let rt_dir = TempDir::new().unwrap();
+    let control_dir = rt_dir.path().join("mock-control");
+    fs::create_dir_all(&control_dir).unwrap();
+    fs::write(control_dir.join("ilux_lease.json"), b"{corrupt json").unwrap();
+
+    let primary_rt = IluxRuntime::from_config(IluxRuntimeConfig {
+        mode: IluxCutoverMode::Primary,
+        addr: "127.0.0.1:18790".parse().unwrap(),
+        timeout: Duration::from_millis(500),
+        lease_contract: IluxLeaseWireContract::Main,
+    })
+    .unwrap();
+    let corrupt_serial = test_serial("CORRUPT");
+    let client = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        Some(corrupt_serial),
+        true,
+        false,
+        false,
+        None,
+        rt_dir.path().to_path_buf(),
+    )
+    .with_ilux_runtime(primary_rt);
+
+    let err_status = client
+        .control_lock_op("status", Some("sess-a"), None, None, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err_status.code(), "CORRUPT_ILUX_LEASE");
+
+    let err_release = client
+        .control_lock_op("release", Some("sess-a"), None, None, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err_release.code(), "CORRUPT_ILUX_LEASE");
 }
