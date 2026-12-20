@@ -185,6 +185,7 @@ pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
             A::mutating(false, true, false),
         ),
         "steering" => ("Inspect human steering queue", A::read_only(false)),
+        "ilux_purchase_gate" => ("Evaluate ilux 1-won purchase gate", A::read_only(false)),
         _ => ("Android tool", A::mutating(true, false, true)),
     }
 }
@@ -895,6 +896,16 @@ pub struct SteeringParams {
     pub session_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct IluxPurchaseGateParams {
+    /// Trusted PurchaseIntent JSON object (`order_key`, `buyer_id`, `product`, `option_color`, `quantity`, `random_address`, `safe_phone`, `target_amount_won`, optional `exact_amount_card_override`).
+    pub intent: Value,
+    /// Observed PurchaseProof JSON object (`buyer_id`, `product`, `option_color`, `quantity`, `address`, `safe_phone`, `button_amount_won`, `card`).
+    pub proof: Value,
+    /// Optional correlation ID (scrubbed before transmission and audit logging).
+    pub request_id: Option<String>,
+}
+
 fn schema_of<T: JsonSchema>(profile: SchemaProfile) -> Value {
     let raw = serde_json::to_value(schema_for!(T))
         .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
@@ -968,6 +979,7 @@ pub fn build_tool_definitions_for_profile(
         t("bench", "Run offline deterministic benchmark suites (`eval`, `corpus`, `safety`, `latency`, `all`; read-only).".into(), schema_of::<BenchParams>(profile)),
         t("estop", "Trigger Emergency Stop (`trigger`, pauses AI, releases control_lock & active inputs) or inspect status (`status`); `clear` is OPERATOR_ONLY and refused.".into(), schema_of::<EstopParams>(profile)),
         t("steering", "Inspect queued human-in-the-loop steering guidance (`action=\"peek\"`, read-only; `push` is OPERATOR_ONLY).".into(), schema_of::<SteeringParams>(profile)),
+        t("ilux_purchase_gate", "Evaluate checkout proof against trusted purchase intent using the exact 1-won ilux purchase gate (off|shadow|primary, read-only).".into(), schema_of::<IluxPurchaseGateParams>(profile)),
     ]
 }
 

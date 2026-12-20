@@ -24,6 +24,7 @@ pub const ENV_ILUX_CORE_LEASE_CONTRACT: &str = "ILUX_CORE_LEASE_CONTRACT";
 pub const DEFAULT_ILUX_CORE_PORT: u16 = 18790;
 pub const DEFAULT_ILUX_CORE_ADDR: &str = "127.0.0.1:18790";
 pub const DEFAULT_ILUX_CORE_TIMEOUT_MS: u64 = 2000;
+pub const MAX_ILUX_CORE_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeConfigError {
@@ -170,13 +171,13 @@ fn parse_strict_url(raw: &str) -> Result<SocketAddr, RuntimeConfigError> {
 }
 
 fn parse_strict_timeout_ms(raw: &str) -> Result<u64, RuntimeConfigError> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(RuntimeConfigError::InvalidTimeout);
     }
     let ms = raw
         .parse::<u64>()
         .map_err(|_| RuntimeConfigError::InvalidTimeout)?;
-    if ms == 0 {
+    if ms == 0 || ms > MAX_ILUX_CORE_TIMEOUT_MS {
         return Err(RuntimeConfigError::InvalidTimeout);
     }
     Ok(ms)

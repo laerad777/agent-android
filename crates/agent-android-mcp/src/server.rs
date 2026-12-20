@@ -1,5 +1,5 @@
 //! Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP `2025-11-25` server
-//! exposing all 40 `android_*` tools (never exposing `resume`, `estop_clear`, or
+//! exposing all 41 `android_*` tools (never exposing `resume`, `estop_clear`, or
 //! `quarantine_clear`), or the 5-tool `compact` profile, plus `ui://agent-android/live-mirror`
 //! MCP App resources.
 
@@ -12,11 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_android_core::{
     AndroidAction, AndroidClient, ApprovalPolicyMode, BenchCategory, CoreError, CoreResult,
     FillSecretRequest, FindVisualOptions, FlowRunOptions, InlineImageBlock, JunitFailure,
-    JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions, RegionCrop, ScriptRunOptions,
-    TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    check_latency_regression, compute_latency_stats, ensure_private_dir, escape_html, find_script,
-    format_latency_gate_json, is_daemon_unreachable, list_scripts, parse_flow_str_with_env,
-    render_junit_xml, run_script, validate_mcp_output_path, write_private_bytes,
+    JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions, PurchaseIntentInput,
+    PurchaseProofInput, RegionCrop, ScriptRunOptions, TaskEvalSpec, WaitAuthOptions,
+    WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc, check_latency_regression,
+    compute_latency_stats, ensure_private_dir, escape_html, find_script, format_latency_gate_json,
+    is_daemon_unreachable, list_scripts, parse_flow_str_with_env, render_junit_xml, run_script,
+    validate_mcp_output_path, write_private_bytes,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -43,7 +44,8 @@ use crate::schemas::{
     ClientElicitationCaps, ConnectParams, ControlLockParams, DevicesParams, DiagnoseParams,
     DndParams, DoctorParams, ElicitationError, ElicitationOutcome, ElicitationSchema,
     EmptySessionParams, EstopParams, EvalParams, FillSecretParams, FindParams, FlowParams,
-    LogcatParams, ManageWorkflowsParams, McpToolDefinition, ObserveParams, OtgParams, PauseParams,
+    IluxPurchaseGateParams, LogcatParams, ManageWorkflowsParams, McpToolDefinition, ObserveParams,
+    OtgParams, PauseParams,
     PullParams, PushParams, QaParams, RELATED_TASK_META_KEY, ReadParams, RecordParams,
     ScriptParams, SteeringParams, TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry,
     TaskSnapshot, ToolProfile, VdisplayParams, VisionDagParams, VisualAssertParams,
@@ -1709,10 +1711,13 @@ impl McpServer {
             return None;
         }
 
-        // Script execution, workflow management, flows, and benchmarks stay in-process so read-only
-        // MCP clients never escalate to a control-enabled daemon, workflows stay server-scoped,
-        // and JUnit / flow files honor local MCP confinement.
-        if matches!(base, "script" | "manage_workflows" | "flow" | "bench") {
+        // Script execution, workflow management, flows, benchmarks, and ilux purchase gate stay
+        // in-process so read-only MCP clients never escalate to a control-enabled daemon,
+        // workflows stay server-scoped, and JUnit / flow files honor local MCP confinement.
+        if matches!(
+            base,
+            "script" | "manage_workflows" | "flow" | "bench" | "ilux_purchase_gate"
+        ) {
             return None;
         }
         if base == "vdisplay"
@@ -3328,6 +3333,35 @@ impl McpServer {
                     .map_err(workflow_err)?;
                 Ok((status, None))
             }
+            "ilux_purchase_gate" => {
+                let p: IluxPurchaseGateParams = serde_json::from_value(args)?;
+                let intent: PurchaseIntentInput =
+                    serde_json::from_value(p.intent).map_err(|_| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "Invalid `intent` payload for ilux_purchase_gate.",
+                        )
+                    })?;
+                let proof: PurchaseProofInput = serde_json::from_value(p.proof).map_err(|_| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Invalid `proof` payload for ilux_purchase_gate.",
+                    )
+                })?;
+                let client = Arc::clone(&self.client);
+                let request_id = p.request_id;
+                let report = tokio::task::spawn_blocking(move || {
+                    client.evaluate_purchase_gate(&intent, &proof, request_id.as_deref())
+                })
+                .await
+                .map_err(|err| {
+                    CoreError::coded(
+                        "INTERNAL",
+                        format!("ilux_purchase_gate task join failed: {err}"),
+                    )
+                })??;
+                Ok((serde_json::to_value(report)?, None))
+            }
             other => Err(CoreError::coded(
                 "UNKNOWN_TOOL",
                 format!("Unhandled tool '{other}'"),
@@ -4363,12 +4397,60 @@ async fn serve_http_mcp_on_listener_with_deadline(
                 }
             };
 
-            let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-            let mut lines = header_text.lines();
-            let req_line = lines.next().unwrap_or("");
-            let mut parts = req_line.split_whitespace();
-            let method = parts.next().unwrap_or("").to_string();
-            let raw_target = parts.next().unwrap_or("");
+            let header_lines = match split_http_header_lines_strict(&buf[..header_end - 4]) {
+                Ok(lines) if !lines.is_empty() => lines,
+                _ => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": "INVALID_HTTP_REQUEST"}),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let req_line = header_lines[0];
+            let mut parts = req_line.split(' ');
+            let (Some(method_s), Some(raw_target), Some(http_version), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                let _ = write_http_response(
+                    &mut stream,
+                    400,
+                    &[],
+                    &json!({"error": "INVALID_REQUEST_LINE"}),
+                )
+                .await;
+                return;
+            };
+            if method_s.is_empty()
+                || !method_s.bytes().all(is_http_tchar)
+                || raw_target.is_empty()
+                || raw_target
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7F)
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    400,
+                    &[],
+                    &json!({"error": "INVALID_REQUEST_LINE"}),
+                )
+                .await;
+                return;
+            }
+            if http_version != "HTTP/1.1" && http_version != "HTTP/1.0" {
+                let (status, code) = if http_version.starts_with("HTTP/") {
+                    (505, "HTTP_VERSION_NOT_SUPPORTED")
+                } else {
+                    (400, "INVALID_REQUEST_LINE")
+                };
+                let _ = write_http_response(&mut stream, status, &[], &json!({"error": code}))
+                    .await;
+                return;
+            }
+            let method = method_s.to_string();
             let (path_s, query_s) = raw_target.split_once('?').unwrap_or((raw_target, ""));
             let path = path_s.to_string();
             let query = query_s.to_string();
@@ -4380,6 +4462,8 @@ async fn serve_http_mcp_on_listener_with_deadline(
             let mut seen_origin = false;
             let mut duplicate_origin = false;
             let mut auth_hdr = String::new();
+            let mut seen_auth = false;
+            let mut duplicate_auth = false;
             let mut content_type_hdr = String::new();
             let mut accept_hdr = String::new();
             let mut mcp_session_hdr: Option<String> = None;
@@ -4392,71 +4476,105 @@ async fn serve_http_mcp_on_listener_with_deadline(
             let mut has_chunked_te = false;
             let mut has_unsupported_te = false;
 
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    match k.trim().to_ascii_lowercase().as_str() {
-                        "host" => {
-                            if seen_host {
-                                duplicate_host = true;
-                            }
-                            seen_host = true;
-                            host_hdr = v.trim().to_string();
+            for &line in &header_lines[1..] {
+                let Some((k, v)) = line.split_once(':') else {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": "INVALID_HTTP_HEADER"}),
+                    )
+                    .await;
+                    return;
+                };
+                if k.is_empty() || !k.bytes().all(is_http_tchar) {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": "INVALID_HEADER_NAME"}),
+                    )
+                    .await;
+                    return;
+                }
+                if !is_valid_http_header_value(v) {
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": "INVALID_HEADER_VALUE"}),
+                    )
+                    .await;
+                    return;
+                }
+                match k.to_ascii_lowercase().as_str() {
+                    "host" => {
+                        if seen_host {
+                            duplicate_host = true;
                         }
-                        "origin" => {
-                            if seen_origin {
-                                duplicate_origin = true;
-                            }
-                            seen_origin = true;
-                            origin_hdr = Some(v.trim().to_string());
-                        }
-                        "authorization" => auth_hdr = v.trim().to_string(),
-                        "content-type" => content_type_hdr = v.trim().to_string(),
-                        "accept" => accept_hdr = v.trim().to_string(),
-                        "mcp-session-id" => {
-                            let val = v.trim();
-                            if !val.is_empty() {
-                                mcp_session_hdr = Some(val.to_string());
-                            }
-                        }
-                        "last-event-id" => last_event_id_hdr = v.trim().parse::<u64>().ok(),
-                        "mcp-protocol-version" => {
-                            let val = v.trim();
-                            if !val.is_empty() {
-                                mcp_protocol_version_hdr = Some(val.to_string());
-                            }
-                        }
-                        "x-mcp-consent-token" => {
-                            let val = v.trim();
-                            if !val.is_empty() {
-                                consent_hdr = Some(val.to_string());
-                            }
-                        }
-                        "transfer-encoding" => {
-                            let te = v.trim();
-                            if !te.is_empty() {
-                                if te.to_ascii_lowercase().contains("chunked") {
-                                    has_chunked_te = true;
-                                } else {
-                                    has_unsupported_te = true;
-                                }
-                            }
-                        }
-                        "content-length" => match v.trim().parse::<usize>() {
-                            Ok(n) => {
-                                if let Some(prev) = seen_content_len {
-                                    if prev != n {
-                                        invalid_content_len = true;
-                                    }
-                                }
-                                seen_content_len = Some(n);
-                                content_len = n;
-                            }
-                            Err(_) => {
-                                invalid_content_len = true;
-                            }
-                        },
-                        _ => {}
+                        seen_host = true;
+                        host_hdr = v.trim().to_string();
                     }
+                    "origin" => {
+                        if seen_origin {
+                            duplicate_origin = true;
+                        }
+                        seen_origin = true;
+                        origin_hdr = Some(v.trim().to_string());
+                    }
+                    "authorization" => {
+                        if seen_auth {
+                            duplicate_auth = true;
+                        }
+                        seen_auth = true;
+                        auth_hdr = v.trim().to_string();
+                    }
+                    "content-type" => content_type_hdr = v.trim().to_string(),
+                    "accept" => accept_hdr = v.trim().to_string(),
+                    "mcp-session-id" => {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            mcp_session_hdr = Some(val.to_string());
+                        }
+                    }
+                    "last-event-id" => last_event_id_hdr = v.trim().parse::<u64>().ok(),
+                    "mcp-protocol-version" => {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            mcp_protocol_version_hdr = Some(val.to_string());
+                        }
+                    }
+                    "x-mcp-consent-token" => {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            consent_hdr = Some(val.to_string());
+                        }
+                    }
+                    "transfer-encoding" => {
+                        let te = v.trim();
+                        if te.is_empty() {
+                            has_unsupported_te = true;
+                        } else if te.to_ascii_lowercase().contains("chunked") {
+                            has_chunked_te = true;
+                        } else {
+                            has_unsupported_te = true;
+                        }
+                    }
+                    "content-length" => match parse_strict_content_length(v.trim()) {
+                        Some(n) => {
+                            if let Some(prev) = seen_content_len {
+                                if prev != n {
+                                    invalid_content_len = true;
+                                }
+                            }
+                            seen_content_len = Some(n);
+                            content_len = n;
+                        }
+                        None => {
+                            invalid_content_len = true;
+                        }
+                    },
+                    _ => {}
                 }
             }
 
@@ -4472,6 +4590,16 @@ async fn serve_http_mcp_on_listener_with_deadline(
                     400,
                     &[],
                     &json!({"error": "DUPLICATE_ORIGIN"}),
+                )
+                .await;
+                return;
+            }
+            if duplicate_auth {
+                let _ = write_http_response(
+                    &mut stream,
+                    400,
+                    &[],
+                    &json!({"error": "DUPLICATE_AUTHORIZATION"}),
                 )
                 .await;
                 return;
@@ -4533,7 +4661,7 @@ async fn serve_http_mcp_on_listener_with_deadline(
                     return;
                 }
             }
-            // 3. 4 MiB body cap + bounded read timeout
+            // 3. 4 MiB body cap + bounded read timeout + reject pipelined extra bytes
             if content_len > MAX_HTTP_BODY_BYTES {
                 let _ = write_http_response(
                     &mut stream,
@@ -4544,10 +4672,32 @@ async fn serve_http_mcp_on_listener_with_deadline(
                 .await;
                 return;
             }
+            if buf.len() - header_end > content_len {
+                let _ = write_http_response(
+                    &mut stream,
+                    400,
+                    &[],
+                    &json!({"error": "PIPELINED_REQUEST_UNSUPPORTED"}),
+                )
+                .await;
+                return;
+            }
             while buf.len() - header_end < content_len {
                 match tokio::time::timeout_at(request_deadline, stream.read(&mut chunk)).await {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(Ok(n)) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() - header_end > content_len {
+                            let _ = write_http_response(
+                                &mut stream,
+                                400,
+                                &[],
+                                &json!({"error": "PIPELINED_REQUEST_UNSUPPORTED"}),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
                     Ok(Err(_)) => return,
                     Err(_) => {
                         let _ = write_http_response(
@@ -5386,6 +5536,66 @@ async fn write_http_empty(
     Ok(())
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_http_header_value(v: &str) -> bool {
+    v.bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+}
+
+fn parse_strict_content_length(raw: &str) -> Option<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+
+fn split_http_header_lines_strict(raw: &[u8]) -> Result<Vec<&str>, ()> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'\r' => {
+                if i + 1 >= raw.len() || raw[i + 1] != b'\n' {
+                    return Err(());
+                }
+                let line = std::str::from_utf8(&raw[start..i]).map_err(|_| ())?;
+                out.push(line);
+                i += 2;
+                start = i;
+            }
+            b'\n' => return Err(()),
+            _ => i += 1,
+        }
+    }
+    let last = std::str::from_utf8(&raw[start..]).map_err(|_| ())?;
+    out.push(last);
+    Ok(out)
+}
+
 async fn write_http_response(
     stream: &mut tokio::net::TcpStream,
     status: u16,
@@ -5408,6 +5618,7 @@ async fn write_http_response(
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
         _ => "Error",
     };
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
@@ -5476,7 +5687,7 @@ mod tests {
             Some(tmp.path()),
         ));
         let srv = McpServer::new(client, "android_", None, SchemaProfile::Gemini);
-        assert_eq!(srv.tools().len(), 40);
+        assert_eq!(srv.tools().len(), 41);
 
         let act_res = srv
             .call_tool("android_act", json!({ "action": "home" }))
@@ -5604,7 +5815,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(defs.len(), 40);
+            assert_eq!(defs.len(), 41);
             assert!(validate_catalog(&defs, profile).is_empty(), "{profile:?}");
         }
     }
@@ -5634,7 +5845,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 41);
         let mut read_only = Vec::new();
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -6349,7 +6560,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(defs.len(), 40);
+            assert_eq!(defs.len(), 41);
             assert!(defs.iter().all(|t| !t.name.ends_with("resume")));
             assert!(defs.iter().all(|t| !t.name.ends_with("estop_clear")));
             assert!(defs.iter().all(|t| !t.name.ends_with("quarantine_clear")));
@@ -6384,7 +6595,7 @@ mod tests {
     async fn tools_list_full_has_40_and_compact_has_5_and_validate_on_all_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         for schema in ALL_PROFILES {
-            for (profile, expected) in [(ToolProfile::Full, 40), (ToolProfile::Compact, 5)] {
+            for (profile, expected) in [(ToolProfile::Full, 41), (ToolProfile::Compact, 5)] {
                 let client = Arc::new(AndroidClient::mock(
                     false,
                     false,
@@ -6430,9 +6641,9 @@ mod tests {
                     assert!(names.contains(&"android_otg".to_string()));
                 }
             }
-            // Full-catalog builder: 40 tools, no `resume`/`estop_clear`/`quarantine_clear`, zero violations.
+            // Full-catalog builder: 41 tools, no `resume`/`estop_clear`/`quarantine_clear`, zero violations.
             let defs = build_tool_definitions_for_profile("android_", true, schema);
-            assert_eq!(defs.len(), 40);
+            assert_eq!(defs.len(), 41);
             assert!(!defs.iter().any(|t| t.name.ends_with("resume")));
             assert!(!defs.iter().any(|t| t.name.ends_with("estop_clear")));
             assert!(!defs.iter().any(|t| t.name.ends_with("quarantine_clear")));
@@ -9931,4 +10142,213 @@ mod tests {
         assert!(matches!(out, Err(ElicitationError::InvalidResponse(_))), "{out:?}");
     }
 
+    #[tokio::test]
+    async fn w5_strict_http_framing_and_ilux_purchase_gate_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = Arc::new(McpServer::new(
+            client,
+            "android_",
+            None,
+            SchemaProfile::Gemini,
+        ));
+
+        // 1. P1 #6: android_ilux_purchase_gate is listed (read-only) and executes offline
+        let list = srv
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        let gate_tool = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "android_ilux_purchase_gate")
+            .expect("android_ilux_purchase_gate must be exposed in tools/list");
+        assert_eq!(gate_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(gate_tool["annotations"]["destructiveHint"], false);
+
+        let valid_intent = json!({
+            "order_key": "ORD-W5-MCP-001",
+            "buyer_id": "reflexion",
+            "product": { "model_key": "SM-S931N", "name": "Galaxy S25" },
+            "option_color": "titanium black",
+            "quantity": 1,
+            "random_address": "Seoul Gangnam-gu Teheran-ro 123",
+            "safe_phone": "0507-1234-5678",
+            "target_amount_won": 100000
+        });
+        let valid_proof = json!({
+            "buyer_id": "reflexion",
+            "product": { "model_key": "SM-S931N", "name": "Galaxy S25" },
+            "option_color": "titanium black",
+            "quantity": 1,
+            "address": "Seoul Gangnam-gu Teheran-ro 123",
+            "safe_phone": "0507-1234-5678",
+            "button_amount_won": 100000,
+            "card": "naver_pay_line_friends_shinhan_9905"
+        });
+        let ok_call = srv
+            .call_tool(
+                "android_ilux_purchase_gate",
+                json!({ "intent": valid_intent, "proof": valid_proof }),
+            )
+            .await;
+        assert_eq!(ok_call["isError"], false, "{}", ok_call["content"][0]["text"]);
+        let ok_report: Value =
+            serde_json::from_str(ok_call["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_report["ok"], true, "{ok_report}");
+
+        // Exact +/-1 won mismatch must fail closed with AmountMismatch
+        let mismatch_proof = json!({
+            "buyer_id": "reflexion",
+            "product": { "model_key": "SM-S931N", "name": "Galaxy S25" },
+            "option_color": "titanium black",
+            "quantity": 1,
+            "address": "Seoul Gangnam-gu Teheran-ro 123",
+            "safe_phone": "0507-1234-5678",
+            "button_amount_won": 100001,
+            "card": "naver_pay_line_friends_shinhan_9905"
+        });
+        let blocked_call = srv
+            .call_tool(
+                "android_ilux_purchase_gate",
+                json!({ "intent": valid_intent, "proof": mismatch_proof }),
+            )
+            .await;
+        assert_eq!(
+            blocked_call["isError"], true,
+            "{}",
+            blocked_call["content"][0]["text"]
+        );
+        let blocked_report: Value =
+            serde_json::from_str(blocked_call["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(blocked_report["ok"], false, "{blocked_report}");
+        assert_eq!(blocked_report["block_reason"], "amount_mismatch", "{blocked_report}");
+
+        // Invalid intent fails closed without echoing raw PII
+        let bad_intent_call = srv
+            .call_tool(
+                "android_ilux_purchase_gate",
+                json!({ "intent": { "safe_phone": "010-9999-8888" }, "proof": valid_proof }),
+            )
+            .await;
+        assert_eq!(bad_intent_call["isError"], true);
+        let err_txt = bad_intent_call["content"][0]["text"].as_str().unwrap();
+        assert!(err_txt.contains("INVALID_PARAMS"), "{err_txt}");
+        assert!(!err_txt.contains("010-9999-8888"), "{err_txt}");
+
+        // 2. P1 #3: Strict HTTP/1.1 framing hardening on live loopback listener
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_bg = Arc::clone(&srv);
+        let handle = tokio::spawn(async move {
+            let _ = serve_http_mcp_on_listener(srv_bg, listener, "127.0.0.1", false).await;
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let bad_ver = send_raw_http(
+            port,
+            &format!("GET /health HTTP/9.9\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            bad_ver.starts_with("HTTP/1.1 505 HTTP Version Not Supported"),
+            "{bad_ver}"
+        );
+
+        let sp_before_colon = send_raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            sp_before_colon.starts_with("HTTP/1.1 400 Bad Request")
+                && sp_before_colon.contains("INVALID_HEADER_NAME"),
+            "{sp_before_colon}"
+        );
+
+        let plus_cl = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: +2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            plus_cl.starts_with("HTTP/1.1 400 Bad Request")
+                && plus_cl.contains("INVALID_CONTENT_LENGTH"),
+            "{plus_cl}"
+        );
+
+        let leading_zero_cl = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 02\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            leading_zero_cl.starts_with("HTTP/1.1 400 Bad Request")
+                && leading_zero_cl.contains("INVALID_CONTENT_LENGTH"),
+            "{leading_zero_cl}"
+        );
+
+        let nul_hdr = send_raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-A\0B: 1\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            nul_hdr.starts_with("HTTP/1.1 400 Bad Request")
+                && nul_hdr.contains("INVALID_HEADER_NAME"),
+            "{nul_hdr}"
+        );
+
+        let dup_auth = send_raw_http(
+            port,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            dup_auth.starts_with("HTTP/1.1 400 Bad Request")
+                && dup_auth.contains("DUPLICATE_AUTHORIZATION"),
+            "{dup_auth}"
+        );
+
+        let empty_te = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: \r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            empty_te.starts_with("HTTP/1.1 400 Bad Request")
+                && empty_te.contains("UNSUPPORTED_TRANSFER_ENCODING"),
+            "{empty_te}"
+        );
+
+        let pipelined = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            pipelined.starts_with("HTTP/1.1 400 Bad Request")
+                && pipelined.contains("PIPELINED_REQUEST_UNSUPPORTED"),
+            "{pipelined}"
+        );
+
+        handle.abort();
+    }
 }

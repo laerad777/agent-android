@@ -251,7 +251,7 @@ impl AndroidClient {
             let keys: Vec<String> = self
                 .last_seen_session_epochs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .keys()
                 .cloned()
                 .collect();
@@ -1041,6 +1041,9 @@ impl AndroidClient {
         let act = action.trim().to_ascii_lowercase();
         match act.as_str() {
             "start" => {
+                self.preflight_mutation_for_serial(serial, None, None)?;
+                self.enforce_control_enabled_and_not_paused("logcat_start")?;
+                self.effective_check_admitted(None)?;
                 let target = self.backend.resolve_serial(self.eff_serial(serial)).await?;
                 let out_path = match output_path {
                     Some(raw) => Some(if restrict_output {
@@ -1055,7 +1058,34 @@ impl AndroidClient {
                     .start(self.backend.adb_client(), &target, 5000, out_path)
                     .await?)
             }
-            "read" => Ok(self.logcat.read(filter)?),
+            "read" => {
+                let mut out = self.logcat.read(filter)?;
+                if crate::privacy::privacy_mode_env_enabled() {
+                    if let Some(entries) = out.get_mut("entries").and_then(Value::as_array_mut) {
+                        for entry in entries {
+                            if let Some(obj) = entry.as_object_mut() {
+                                for field in ["message", "tag"] {
+                                    if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                                        let (scrubbed, changed) = crate::privacy::redact_text(
+                                            text,
+                                            false,
+                                            crate::privacy::RedactionMode::Irreversible,
+                                            None,
+                                        );
+                                        if changed {
+                                            obj.insert(field.to_string(), Value::String(scrubbed));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("privacy_redacted".into(), Value::Bool(true));
+                    }
+                }
+                Ok(out)
+            }
             "stop" => Ok(self.logcat.stop().await),
             "status" | "" => Ok(self.logcat.status()),
             other => Err(CoreError::coded(
@@ -1684,7 +1714,7 @@ impl AndroidClient {
                 Err(_) => self
                     .last_obs
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
             };
@@ -2006,7 +2036,7 @@ impl AndroidClient {
                     Err(_) => self
                         .last_obs
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .as_ref()
                         .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
                 }
@@ -2224,7 +2254,7 @@ impl AndroidClient {
                     let eff_ser = target_opt.map(ToString::to_string);
                     let chords_owned = key_chords.clone();
                     let run_pooled = move || -> CoreResult<(u16, bool, Option<Value>)> {
-                        let mut map = pool_arc.lock().unwrap();
+                        let mut map = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
                         for p in map.values_mut() {
                             p.expire_idle();
                         }
@@ -2253,7 +2283,12 @@ impl AndroidClient {
                             );
                             map.insert(pool_key.clone(), pool);
                         }
-                        let pool = map.get_mut(&pool_key).expect("pool inserted above");
+                        let Some(pool) = map.get_mut(&pool_key) else {
+                            return Err(CoreError::unknown(
+                                "AOA_USB_ERROR",
+                                "OTG HID session pool entry unexpectedly absent.",
+                            ));
+                        };
                         let ver = pool.start_accessory_session()?;
                         let send_res = match act_owned.as_str() {
                             "abs_touch" | "tap" => {
@@ -2326,7 +2361,10 @@ impl AndroidClient {
                     }
                 } else {
                     let old_pool = if act_owned == "start_accessory" {
-                        self.aoa_pool.lock().unwrap().remove(&pool_key)
+                        self.aoa_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pool_key)
                     } else {
                         None
                     };
@@ -2428,7 +2466,7 @@ impl AndroidClient {
     pub async fn sleep_session(&self) -> Value {
         self.restore_keep_awake().await;
         let dnd_items: Vec<(String, String)> = {
-            let mut map = self.prior_zen.lock().unwrap();
+            let mut map = self.prior_zen.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().collect()
         };
         let mut dnd_restored: Vec<String> = Vec::new();
@@ -2443,7 +2481,12 @@ impl AndroidClient {
         let _ = self.recover_orphaned_settings().await;
         let _ = self.logcat.stop().await;
         let _ = self.recorder.stop(true).await;
-        let pools: Vec<_> = self.aoa_pool.lock().unwrap().drain().collect();
+        let pools: Vec<_> = self
+            .aoa_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
         if !pools.is_empty() {
             if self.is_mock() {
                 for (_, mut pool) in pools {

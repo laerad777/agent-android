@@ -1908,3 +1908,97 @@ fn w4_purchase_gate_validation_ordering_parity() {
         }
     }
 }
+
+#[test]
+fn w5_redaction_r4_r5_parity_and_runtime_timeout_cap() {
+    // 1. Wave 5 Redactor R4/R5 full vector matrix: 0 leaks + 100% idempotence
+    let leak_vectors: &[(&str, &str)] = &[
+        ("api_key\u{ff1d}FWEQ9999", "FWEQ9999"),
+        ("api_key\u{ff1a}FWCOL9999", "FWCOL9999"),
+        ("\u{ff21}\u{ff30}\u{ff29}_\u{ff2b}\u{ff25}\u{ff39}=FWUPPER9999", "FWUPPER9999"),
+        (
+            r#"\\\\\\\"api_key\\\\\\\":\\\\\\\"QUAD7BS9999\\\\\\\""#,
+            "QUAD7BS9999",
+        ),
+        (
+            r#"\\\\\\\\"api_key\\\\\\\\":\\\\\\\\"QUAD8BS9999\\\\\\\\""#,
+            "QUAD8BS9999",
+        ),
+        (
+            r#"\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"QUAD15BS9999\\\\\\\\\\\\\\\""#,
+            "QUAD15BS9999",
+        ),
+        (r#"{"api_key"\u003a"UESC9999"}"#, "UESC9999"),
+        (r#"api_key\u003dUESCEQ9999"#, "UESCEQ9999"),
+        (
+            "https://shop.local/?api_key%253DDBL9999%2526token%253ATOK9999%2523frag",
+            "DBL9999",
+        ),
+        (
+            "https://shop.local/?api_key%253DDBL9999%2526token%253ATOK9999%2523frag",
+            "TOK9999",
+        ),
+        (
+            "B\u{0435}arer eyJhbGciOiJIUzI1NiJ9.CYRBEARER999.sig",
+            "CYRBEARER999",
+        ),
+        (
+            "\u{0392}earer eyJhbGciOiJIUzI1NiJ9.GRKBEARER999.sig",
+            "GRKBEARER999",
+        ),
+        ("B\u{0430}sic dXNlcjpwYXNzQ1lS", "dXNlcjpwYXNzQ1lS"),
+        (
+            "Bea\u{200b}rer eyJhbGciOiJIUzI1NiJ9.ZWSPBEARER999.sig",
+            "ZWSPBEARER999",
+        ),
+        ("t\u{0585}ken=ARM9999", "ARM9999"),
+        ("\u{1d41a}\u{1d429}\u{1d422}_key=MATH9999", "MATH9999"),
+        ("api\u{034f}_key=CGJ9999", "CGJ9999"),
+        (
+            "\u{0660}\u{0661}\u{0660}-\u{0661}\u{0662}\u{0663}\u{0664}-\u{0665}\u{0666}\u{0667}\u{0668}",
+            "\u{0665}\u{0666}\u{0667}\u{0668}",
+        ),
+        (
+            "\u{1d7ce}\u{1d7cf}\u{1d7ce}-\u{1d7cf}\u{1d7d0}\u{1d7d1}\u{1d7d2}-\u{1d7d3}\u{1d7d4}\u{1d7d5}\u{1d7d6}",
+            "\u{1d7d3}\u{1d7d4}\u{1d7d5}\u{1d7d6}",
+        ),
+    ];
+
+    for (raw, needle) in leak_vectors {
+        let once = redact(raw);
+        let twice = redact(&once);
+        assert!(
+            !once.contains(needle),
+            "W5 redaction leaked {needle:?} in raw={raw:?} -> once={once:?}"
+        );
+        assert_eq!(twice, once, "W5 redaction not idempotent on raw={raw:?}");
+    }
+
+    // Preservation invariants
+    assert_eq!(redact(WAYBILL), WAYBILL);
+    assert_eq!(redact("Basic auth failed"), "Basic auth failed");
+    assert_eq!(redact("fencing_token=12345"), "fencing_token=12345");
+
+    // 2. #415 P2-2: ILUX_CORE_TIMEOUT_MS upper bound <= 60_000 ms
+    assert_eq!(
+        android_ilux_cutover::runtime::MAX_ILUX_CORE_TIMEOUT_MS,
+        60_000
+    );
+    let ok_cfg = IluxRuntimeConfig::from_lookup(|k| match k {
+        "ILUX_CORE_TIMEOUT_MS" => Some("60000".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(ok_cfg.timeout, Duration::from_millis(60_000));
+
+    for bad_timeout in ["60001", "999999999999", "0", "+1000", "01000"] {
+        let err = IluxRuntimeConfig::from_lookup(|k| match k {
+            "ILUX_CORE_TIMEOUT_MS" => Some(bad_timeout.to_string()),
+            _ => None,
+        });
+        assert!(
+            err.is_err(),
+            "expected ILUX_CORE_TIMEOUT_MS={bad_timeout} to be rejected"
+        );
+    }
+}

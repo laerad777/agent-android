@@ -34,9 +34,10 @@ pub fn is_valid_pkce_verifier(verifier: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
-/// Validate a numeric TCP port string in `1..=65535`.
+/// Validate a numeric TCP port string in `1..=65535` (no leading zeros).
 fn is_valid_port_str(port_str: &str) -> bool {
     !port_str.is_empty()
+        && !port_str.starts_with('0')
         && port_str.bytes().all(|b| b.is_ascii_digit())
         && port_str.parse::<u16>().ok().is_some_and(|p| p >= 1)
 }
@@ -1307,13 +1308,14 @@ mod tests {
             "127.0.0.1:65535",
             "[::1]",
             "[::1]:8443",
-            "localhost:080",
         ] {
             assert!(is_valid_loopback_authority(good), "good: {good}");
         }
         for bad in [
             "",
             "localhost:0",
+            "localhost:080",
+            "127.0.0.1:00080",
             "localhost:65536",
             "localhost:",
             "localhost:80:90",
@@ -1350,6 +1352,8 @@ mod tests {
             "http://127.0.0.1%09@evil.example/",
             "https://user:pw@localhost/cb",
             "http://localhost:0/cb",
+            "http://localhost:080/cb",
+            "http://127.0.0.1:00080/cb",
             "http://localhost:99999/cb",
             "javascript:alert(1)",
         ] {

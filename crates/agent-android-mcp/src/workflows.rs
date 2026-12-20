@@ -117,6 +117,7 @@ impl WorkflowGroup {
                 "wait_auth",
                 "wait_ready",
                 "fill_secret",
+                "ilux_purchase_gate",
             ],
             Self::Diagnostics => &["doctor", "logcat", "diagnose"],
             Self::FlowEval => &["qa", "eval", "flow", "bench"],

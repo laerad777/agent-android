@@ -931,7 +931,7 @@ impl AndroidClient {
             if let Some(sk) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
                 self.last_seen_session_epochs
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(sk.to_string(), epoch);
             }
         }
@@ -943,7 +943,10 @@ impl AndroidClient {
         released_epoch: Option<u64>,
     ) {
         if let Some(sk) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut map = self.last_seen_session_epochs.lock().unwrap();
+            let mut map = self
+                .last_seen_session_epochs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let should_clear = match (map.get(sk).copied(), released_epoch) {
                 (Some(prev), Some(rel)) => prev == rel,
                 (Some(_), None) => true,
@@ -967,7 +970,7 @@ impl AndroidClient {
             if let Some(ep) = self
                 .last_seen_session_epochs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(sk)
                 .copied()
             {
