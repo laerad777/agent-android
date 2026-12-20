@@ -257,16 +257,16 @@ pub fn local_evaluate_purchase_gate(
     }
     check_attestation_text(intent.random_address, proof.address)?;
     check_attestation_text(intent.safe_phone, proof.safe_phone)?;
-    if looks_like_real_mobile(intent.safe_phone) {
+    if !is_valid_safe_phone(intent.safe_phone) {
         return Err(PurchaseBlock::AttestationMismatch);
     }
 
     let card = proof
         .card
-        .filter(|text| has_visible_content(text))
+        .filter(|text| is_valid_text(text))
         .ok_or(PurchaseBlock::MissingAttestation)?;
     if let Some(expected) = intent.exact_amount_card_override {
-        if !has_visible_content(expected) || card != expected {
+        if !is_valid_text(expected) || card != expected {
             return Err(PurchaseBlock::WrongCard);
         }
     } else if intent.buyer_id != "jiyoung_c" && card != DEFAULT_PURCHASE_CARD {
@@ -275,42 +275,46 @@ pub fn local_evaluate_purchase_gate(
     Ok(())
 }
 
+/// Matches `ilux` `core-phone-purchase::purchase_gate::is_disallowed_invisible`.
+fn is_disallowed_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00ad
+                | 0x034f
+                | 0x061c
+                | 0x115f
+                | 0x1160
+                | 0x17b4..=0x17b5
+                | 0x180e
+                | 0x200b..=0x200f
+                | 0x2028..=0x202e
+                | 0x2060..=0x206f
+                | 0x2800
+                | 0x3164
+                | 0xfe00..=0xfe0f
+                | 0xfeff
+                | 0xffa0
+                | 0x000e_0000..=0x000e_007f
+        )
+}
+
 /// Matches `ilux` `commerce-kernel/src/identifiers.rs::is_invisible`.
 fn is_invisible(c: char) -> bool {
-    c.is_whitespace()
-        || c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
+    c.is_whitespace() || is_disallowed_invisible(c)
 }
 
 fn is_valid_identifier_key(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(is_invisible)
 }
 
-fn has_visible_content(text: &str) -> bool {
-    text.chars().any(|c| !is_invisible(c))
+fn is_valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(is_disallowed_invisible)
 }
 
 fn check_attestation_text(expected: &str, observed: Option<&str>) -> PurchaseDecision {
     let observed = observed
-        .filter(|text| has_visible_content(text))
+        .filter(|text| is_valid_text(text))
         .ok_or(PurchaseBlock::MissingAttestation)?;
     if observed != expected {
         return Err(PurchaseBlock::AttestationMismatch);
@@ -318,68 +322,31 @@ fn check_attestation_text(expected: &str, observed: Option<&str>) -> PurchaseDec
     Ok(())
 }
 
-fn unicode_decimal_digit(ch: char) -> Option<char> {
-    let cp = ch as u32;
-    let d = match cp {
-        0x0030..=0x0039 => cp - 0x0030,
-        0xff10..=0xff19 => cp - 0xff10,
-        0x0660..=0x0669 => cp - 0x0660,
-        0x06f0..=0x06f9 => cp - 0x06f0,
-        // Mathematical bold / double-struck / sans-serif / monospace digits (U+1D7CE..=U+1D7FF)
-        0x1d7ce..=0x1d7ff => (cp - 0x1d7ce) % 10,
-        _ => return None,
-    };
-    Some(char::from(b'0' + d as u8))
-}
-
-fn digits_look_like_real_mobile(digits: &str) -> bool {
-    let national = if let Some(rest) = digits
-        .strip_prefix("0070082")
-        .or_else(|| digits.strip_prefix("00182"))
-        .or_else(|| digits.strip_prefix("00282"))
-        .or_else(|| digits.strip_prefix("0082"))
-        .or_else(|| digits.strip_prefix("82"))
-    {
-        if rest.starts_with('0') {
-            rest
-        } else if matches!(rest.get(..2), Some("10" | "11" | "16" | "17" | "18" | "19"))
-            && rest.len() >= 9
-        {
-            return true;
-        } else {
-            digits
-        }
-    } else {
-        digits
-    };
-    matches!(
-        national.get(..3),
-        Some("010" | "011" | "016" | "017" | "018" | "019")
-    )
-}
-
-fn looks_like_real_mobile(text: &str) -> bool {
-    let mut all_digits = String::new();
-    let mut normalized = String::with_capacity(text.len());
+/// Matches `ilux` `core-phone-purchase::purchase_gate::is_valid_safe_phone` (`a40574857419`):
+/// strictly Korean `050*` virtual safe-number format (11..=12 ASCII digits starting with `050`,
+/// optional single `-` or space separators). Rejects real mobile numbers (`010..019`), landlines
+/// (`02`, `031..`), international prefixes (`+82`, `0082`, `001-82`, `002-82`, `00700-82`),
+/// dual-number smuggling, and Unicode digits.
+fn is_valid_safe_phone(text: &str) -> bool {
+    if !is_valid_text(text) || text != text.trim() {
+        return false;
+    }
+    let mut digits = String::with_capacity(12);
+    let mut prev_sep = true;
     for ch in text.chars() {
-        if let Some(d) = unicode_decimal_digit(ch) {
-            all_digits.push(d);
-            normalized.push(d);
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            prev_sep = false;
+        } else if matches!(ch, '-' | ' ') && !prev_sep {
+            prev_sep = true;
         } else {
-            normalized.push(ch);
+            return false;
         }
     }
-    if digits_look_like_real_mobile(&all_digits) {
-        return true;
+    if prev_sep {
+        return false;
     }
-    // Check delimited sub-tokens (e.g. `"0507-0000-1234 / 010-1234-5678"`, `"1) 010-1234-5678"`).
-    for segment in normalized.split(['/', ',', ';', ')', '|', '\n']) {
-        let seg_digits: String = segment.chars().filter(char::is_ascii_digit).collect();
-        if seg_digits.len() >= 9 && digits_look_like_real_mobile(&seg_digits) {
-            return true;
-        }
-    }
-    crate::redaction::redact(&normalized).contains("[REDACTED:PHONE]")
+    digits.starts_with("050") && (11..=12).contains(&digits.len())
 }
 
 fn exact_boundary(intent: &PurchaseIntent<'_>, proof: &PurchaseProof<'_>) -> PurchaseDecision {
@@ -444,12 +411,19 @@ fn require_true(value: &Value<'_>, key: &str) -> Result<(), ClientError> {
 /// ilux main and the legacy cutover lease contract share the v1 header but not the payload.
 ///
 /// Canonical `ilux-core-server` v1 speaks [`LeaseWireContract::Main`] only; [`Self::Specified`]
-/// is retained strictly for legacy mock compatibility.
+/// is retained strictly for legacy mock compatibility and is rejected by env-driven runtime setup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseWireContract {
     #[default]
     Main,
     Specified,
+}
+
+impl LeaseWireContract {
+    /// Returns `true` iff this wire dialect matches canonical `ilux-core-server` v1.
+    pub const fn is_v1_canonical(self) -> bool {
+        matches!(self, Self::Main)
+    }
 }
 
 #[derive(Clone, Copy)]

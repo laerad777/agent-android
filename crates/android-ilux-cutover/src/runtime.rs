@@ -57,7 +57,7 @@ impl fmt::Display for RuntimeConfigError {
             ),
             Self::InvalidLeaseContract => write!(
                 f,
-                "{ENV_ILUX_CORE_LEASE_CONTRACT} must be exact lowercase: main or specified"
+                "{ENV_ILUX_CORE_LEASE_CONTRACT} must be exact lowercase \"main\" (canonical ilux v1)"
             ),
             Self::Client(err) => fmt::Display::fmt(err, f),
         }
@@ -185,7 +185,8 @@ fn parse_strict_timeout_ms(raw: &str) -> Result<u64, RuntimeConfigError> {
 fn parse_lease_contract(raw: &str) -> Result<LeaseWireContract, RuntimeConfigError> {
     match raw {
         "main" => Ok(LeaseWireContract::Main),
-        "specified" => Ok(LeaseWireContract::Specified),
+        // Fail closed on legacy `"specified"` in env-driven runtime configs because canonical
+        // `ilux-core-server` v1 only speaks the `Main` lease wire contract (#206 #12).
         _ => Err(RuntimeConfigError::InvalidLeaseContract),
     }
 }

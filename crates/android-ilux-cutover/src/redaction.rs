@@ -176,12 +176,10 @@ fn redact_once(input: &str) -> Cow<'_, str> {
                 if let Some((end, mask)) = number(rest) {
                     if let Some(mask) = mask {
                         replace(&mut out, input, &mut copied, cursor, cursor + end, mask);
-                        cursor += end;
-                        last_redacted = Some((cursor, b']'));
-                        in_scheme_run = false;
-                        continue;
+                        last_redacted = Some((cursor + end, b']'));
                     }
                     cursor += end;
+                    in_scheme_run = false;
                     continue;
                 }
             }
