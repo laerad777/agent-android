@@ -11,35 +11,53 @@ use crate::{
 };
 
 const MAX_HEAD: usize = 8 * 1024;
+/// Intentionally tighter than the server's 1 MiB ceiling so Android cutover RPCs stay bounded.
 const MAX_BODY: usize = 64 * 1024;
 const MAX_REQUEST_ID: usize = 512;
 const RPC_ID: &str = "1";
 
-/// Only scrubbed, single-line correlation text can enter the wire header or audit log.
+/// Only scrubbed, single-line, visible-ASCII correlation tokens can enter the wire header or
+/// audit log. Matches `ilux` `core-server` `sanitize_request_id` (`[A-Za-z0-9._:/\-\[\]]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestId(String);
 
 impl RequestId {
     pub fn new(input: &str) -> Result<Self, ClientError> {
-        let valid = |text: &str| {
+        let valid_raw = |text: &str| {
             text.len() <= MAX_REQUEST_ID
                 && !text
                     .chars()
                     .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
         };
-        if !valid(input) {
+        if !valid_raw(input) {
             return Err(ClientError::InvalidRequestId);
         }
         let scrubbed = redact(input.trim_matches(' '));
-        if !valid(&scrubbed) {
+        if !valid_raw(&scrubbed) {
             return Err(ClientError::InvalidRequestId);
         }
-        Ok(Self(scrubbed.into_owned()))
+        let sanitized = sanitize_request_id(&scrubbed);
+        if sanitized.len() > MAX_REQUEST_ID {
+            return Err(ClientError::InvalidRequestId);
+        }
+        Ok(Self(sanitized))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn sanitize_request_id(redacted: &str) -> String {
+    let mut out = String::with_capacity(redacted.len());
+    for ch in redacted.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
 }
 
 /// Recognized RPC codes only. Arbitrary server text is never available to an audit sink.
@@ -134,7 +152,7 @@ impl IluxClient {
     }
 
     pub fn health(&self, request_id: Option<&RequestId>) -> Result<(), ClientError> {
-        let body = self.exchange("GET /healthz", None, request_id)?;
+        let (body, _schema) = self.exchange("GET /healthz", None, request_id)?;
         let reply = parse(&body)?;
         if reply.get("schema_version").and_then(Value::unsigned) != Some(1) {
             return match reply.get("schema_version").and_then(Value::unsigned) {
@@ -164,8 +182,11 @@ impl IluxClient {
             r#"{{"id":"{RPC_ID}","method":"{method}","params":{params}}}"#
         )
         .map_err(|_| ClientError::RequestTooLarge)?;
-        let body = self.exchange("POST /rpc", Some(&body.0), request_id)?;
+        let (body, schema) = self.exchange("POST /rpc", Some(&body.0), request_id)?;
         let reply = parse(&body)?;
+        if schema != Some(true) {
+            return Err(ClientError::SchemaConflict);
+        }
         if reply.get("id").and_then(Value::text) != Some(RPC_ID) {
             return Err(ClientError::Protocol);
         }
@@ -199,7 +220,7 @@ impl IluxClient {
         request_line: &str,
         body: Option<&str>,
         request_id: Option<&RequestId>,
-    ) -> Result<Vec<u8>, ClientError> {
+    ) -> Result<(Vec<u8>, Option<bool>), ClientError> {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or(ClientError::InvalidTimeout)?;
@@ -208,11 +229,16 @@ impl IluxClient {
             self.endpoint
         );
         if let Some(id) = request_id {
-            write!(head, "X-Request-Id: {}\r\n", id.as_str()).expect("writing to a string");
+            head.push_str("X-Request-Id: ");
+            head.push_str(id.as_str());
+            head.push_str("\r\n");
         }
         if let Some(body) = body {
-            write!(head, "Content-Type: application/json\r\nX-Ilux-Schema-Version: 1\r\nContent-Length: {}\r\n", body.len())
-                .expect("writing to a string");
+            head.push_str(
+                "Content-Type: application/json\r\nX-Ilux-Schema-Version: 1\r\nContent-Length: ",
+            );
+            head.push_str(&body.len().to_string());
+            head.push_str("\r\n");
         }
         head.push_str("\r\n");
         let stream = TcpStream::connect_timeout(&self.endpoint, remaining(deadline)?)?;
@@ -222,7 +248,7 @@ impl IluxClient {
             stream.write_all(body.as_bytes())?;
         }
         let mut input = BufReader::new(stream);
-        let length = response_head(&mut input)?;
+        let (length, schema) = response_head(&mut input)?;
         let mut body = vec![0; length];
         input.read_exact(&mut body)?;
         if !input.buffer().is_empty() {
@@ -232,14 +258,17 @@ impl IluxClient {
         // without delaying normal servers that keep the socket open briefly until client closes.
         input.get_mut().stream.set_nonblocking(true)?;
         let mut trailing = [0u8; 1];
-        match input.get_mut().stream.read(&mut trailing) {
-            Ok(0) => {}
-            Ok(_) => return Err(ClientError::Protocol),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            Err(err) => return Err(err.into()),
+        loop {
+            match input.get_mut().stream.read(&mut trailing) {
+                Ok(0) => break,
+                Ok(_) => return Err(ClientError::Protocol),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
         }
         remaining(deadline)?;
-        Ok(body)
+        Ok((body, schema))
     }
 }
 
@@ -247,7 +276,7 @@ struct BoundedBody(String);
 
 impl fmt::Write for BoundedBody {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if text.len() > MAX_BODY - self.0.len() {
+        if text.len() > MAX_BODY.saturating_sub(self.0.len()) {
             return Err(fmt::Error);
         }
         self.0.push_str(text);
@@ -262,7 +291,7 @@ fn parse(body: &[u8]) -> Result<Value<'_>, ClientError> {
         .ok_or(ClientError::Protocol)
 }
 
-fn response_head(input: &mut impl BufRead) -> Result<usize, ClientError> {
+fn response_head(input: &mut impl BufRead) -> Result<(usize, Option<bool>), ClientError> {
     let mut budget = MAX_HEAD;
     let mut line = Vec::new();
     read_line(input, &mut line, &mut budget)?;
@@ -288,7 +317,10 @@ fn response_head(input: &mut impl BufRead) -> Result<usize, ClientError> {
         {
             return Err(ClientError::Protocol);
         }
-        let value = value[1..].trim_ascii();
+        let value = value
+            .strip_prefix(b":")
+            .ok_or(ClientError::Protocol)?
+            .trim_ascii();
         if name.eq_ignore_ascii_case(b"transfer-encoding") {
             return Err(ClientError::Protocol);
         } else if name.eq_ignore_ascii_case(b"content-length") {
@@ -330,7 +362,8 @@ fn response_head(input: &mut impl BufRead) -> Result<usize, ClientError> {
     if json != Some(true) {
         return Err(ClientError::Protocol);
     }
-    length.ok_or(ClientError::Protocol)
+    let length = length.ok_or(ClientError::Protocol)?;
+    Ok((length, schema))
 }
 
 fn status_code(line: &[u8]) -> Result<u16, ClientError> {
@@ -360,13 +393,13 @@ fn read_line(
         let newline = bytes.iter().position(|b| *b == b'\n');
         let count = newline.map_or(bytes.len(), |n| n + 1);
         *budget = budget.checked_sub(count).ok_or(ClientError::Protocol)?;
-        line.extend_from_slice(&bytes[..count]);
+        line.extend_from_slice(bytes.get(..count).ok_or(ClientError::Protocol)?);
         input.consume(count);
         if newline.is_some() {
             if !line.ends_with(b"\r\n") {
                 return Err(ClientError::Protocol);
             }
-            line.truncate(line.len() - 2);
+            line.truncate(line.len().saturating_sub(2));
             return Ok(());
         }
     }
@@ -386,20 +419,37 @@ struct TimedStream {
 
 impl Read for TimedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.read(buf)
+        loop {
+            self.stream
+                .set_read_timeout(Some(remaining(self.deadline)?))?;
+            match self.stream.read(buf) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
     }
 }
 
 impl Write for TimedStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.write(buf)
+        loop {
+            self.stream
+                .set_write_timeout(Some(remaining(self.deadline)?))?;
+            match self.stream.write(buf) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        loop {
+            self.stream
+                .set_write_timeout(Some(remaining(self.deadline)?))?;
+            match self.stream.flush() {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
     }
 }

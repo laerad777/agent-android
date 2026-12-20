@@ -421,12 +421,24 @@ fn http_content_length_does_not_require_eof() {
 
 #[test]
 fn http_header_names_are_case_insensitive_and_allow_ows() {
-    let raw = format!("HTTP/1.1 200 OK\r\ncOnTeNt-TyPe:\tApplication/JSON; charset=utf-8\r\ncontent-LENGTH: {} \r\n\r\n{PASS}", PASS.len());
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\ncOnTeNt-TyPe:\tApplication/JSON; charset=utf-8\r\nx-IlUx-ScHeMa-VeRsIoN:\t1 \r\ncontent-LENGTH: {} \r\n\r\n{PASS}",
+        PASS.len()
+    );
     let (client, server) = serve_on(bind(), move |socket| {
         socket.write_all(raw.as_bytes()).unwrap()
     });
     assert_eq!(primary(&client).decision, Ok(()));
     server.join().unwrap();
+}
+
+#[test]
+fn http_missing_schema_header_rejected_on_rpc() {
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{PASS}",
+        PASS.len()
+    );
+    protocol_wire((raw.as_bytes(), ClientError::SchemaConflict));
 }
 
 fn purchase_bad_json(body: &str) {
@@ -825,10 +837,32 @@ gates!(shadow;
     shadow_invalid_rpc_not_policy_drift: ("200 OK", "{}", Ok(()), ShadowObservation::Unavailable(ClientError::Protocol)),
 );
 
+fn expected_safe_header(redacted: &str) -> String {
+    redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn audit_redaction((input, expected): (&str, &str)) {
+    assert_eq!(redact(input), expected, "raw redaction mismatch");
+    assert_eq!(redact(expected), expected, "not idempotent");
+
+    let expected_header = expected_safe_header(expected);
     let (client, server) = respond("200 OK", PASS);
     let (intent, proof) = checkout(100);
     let id = RequestId::new(input).unwrap();
+    assert!(id
+        .as_str()
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']')));
     let audits = Cell::new(0);
     let outcome = PurchaseCutoverRouter::new(CutoverMode::Primary, &client).evaluate(
         &intent,
@@ -837,17 +871,22 @@ fn audit_redaction((input, expected): (&str, &str)) {
         no_local,
         |audit| {
             audits.set(audits.get() + 1);
-            assert_eq!(audit.request_id.unwrap().as_str(), expected);
+            assert_eq!(audit.request_id.unwrap().as_str(), expected_header);
             let line = audit.to_string();
-            assert!(line.ends_with(&format!(" request_id={expected}")), "{line}");
+            assert!(
+                line.ends_with(&format!(" request_id={expected_header}")),
+                "{line}"
+            );
             assert!(!line.contains("private-address") && !line.contains("010-2345-6789"));
         },
     );
     assert_eq!(outcome.decision, Ok(()));
     assert_eq!(audits.get(), 1);
     let request = server.join().unwrap();
-    assert_eq!(request.header("X-Request-Id"), Some(expected));
-    assert_eq!(redact(expected), expected, "not idempotent");
+    assert_eq!(
+        request.header("X-Request-Id"),
+        Some(expected_header.as_str())
+    );
 }
 
 fn rrn(separator: &str) {
@@ -1031,12 +1070,12 @@ fn adb_specified_acquire_and_release_exact_wire_contract() {
     let lease = specified(&client)
         .acquire(lease_request(), Some(&id), &mut NoLocal, |audit| {
             assert_eq!(audit.outcome, AuditOutcome::Acquire(Ok(())));
-            assert!(audit.to_string().ends_with("request_id=api_key=[REDACTED]"));
+            assert!(audit.to_string().ends_with("request_id=api_key_[REDACTED]"));
         })
         .unwrap();
     let request = server.join().unwrap();
     request.rpc("storage.acquire_lease");
-    assert_eq!(request.header("X-Request-Id"), Some("api_key=[REDACTED]"));
+    assert_eq!(request.header("X-Request-Id"), Some("api_key_[REDACTED]"));
     assert_eq!(
         request.body,
         r#"{"id":"1","method":"storage.acquire_lease","params":{"lease_key":"adb:R3CR409R71J","owner":"pid-123","now_ms":1000,"ttl_ms":30000}}"#
