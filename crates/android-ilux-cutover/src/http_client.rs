@@ -36,9 +36,13 @@ impl RequestId {
         if !valid_raw(&scrubbed) {
             return Err(ClientError::InvalidRequestId);
         }
-        // Sanitize to safe visible ASCII tokens, then re-redact so replacing punctuation
-        // with `_` can never reassemble a PII pattern such as `900101!1234567 -> 900101_1234567`.
-        let sanitized = sanitize_request_id(&scrubbed);
+        // Pass 1 normalization keeps `=` intact so chained payloads like
+        // `900101!1234567api_key=TopSecret999` become `900101_1234567api_key=TopSecret999`
+        // and re-redaction masks BOTH the reassembled RRN AND the adjacent `api_key=...` secret
+        // before `=` is finally normalized to `_`.
+        let pre_sanitized = sanitize_request_id_preserving_eq(&scrubbed);
+        let re_scrubbed = redact(&pre_sanitized);
+        let sanitized = sanitize_request_id(&re_scrubbed);
         let final_id = redact(&sanitized);
         if final_id.len() > MAX_REQUEST_ID {
             return Err(ClientError::InvalidRequestId);
@@ -49,6 +53,19 @@ impl RequestId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn sanitize_request_id_preserving_eq(redacted: &str) -> String {
+    let mut out = String::with_capacity(redacted.len());
+    for ch in redacted.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']' | '=')
+        {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
 }
 
 fn sanitize_request_id(redacted: &str) -> String {

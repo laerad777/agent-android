@@ -838,7 +838,20 @@ gates!(shadow;
 );
 
 fn expected_safe_header(redacted: &str) -> String {
-    let sanitized: String = redacted
+    let pre_sanitized: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric()
+                || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']' | '=')
+            {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let re_scrubbed = redact(&pre_sanitized);
+    let sanitized: String = re_scrubbed
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']') {

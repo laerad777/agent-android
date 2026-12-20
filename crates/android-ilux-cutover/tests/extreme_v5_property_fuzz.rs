@@ -506,6 +506,11 @@ fn redaction_ilux_edb802f93995_and_gap1_gap8_parity_matrix() {
             "//admin:SecretProtoRel@internal.local/api",
             "//[REDACTED]@internal.local/api",
         ),
+        // #257 P3: non-PII mixed ASCII+fullwidth digit run before URL must reset `in_scheme_run`
+        (
+            "a0１２３４https://user:pass@host/api",
+            "a0１２３４https://[REDACTED]@host/api",
+        ),
     ];
 
     for (input, expected) in cases {
@@ -524,13 +529,17 @@ fn redaction_ilux_edb802f93995_and_gap1_gap8_parity_matrix() {
     );
     assert_eq!(redact(&long_redacted), long_redacted);
 
-    // #207 #4 & #200 #3: RequestId::new never leaks #113 secrets/PII or reassembles RRN via `_`
+    // #207 #4, #200 #3, & #251 P3: RequestId::new never leaks #113 secrets/PII, reassembled RRN,
+    // or chained `900101!1234567api_key=TopSecret999`
     for (raw, forbidden) in [
         ("api_key%3DAND_SECRET_1", "AND_SECRET_1"),
         ("secretkey=AND_SECRET_2", "AND_SECRET_2"),
         ("(010) 1234-5678", "1234"),
         ("//admin:AND_SECRET_4@internal.local/api", "AND_SECRET_4"),
         ("900101!1234567", "1234567"),
+        ("900101!1234567api_key=TopSecret999", "TopSecret999"),
+        ("900101!1234567api_key=TopSecret999", "1234567"),
+        ("900101?1234567db_password=SecretChain88", "SecretChain88"),
     ] {
         let id = RequestId::new(raw).unwrap();
         assert!(
@@ -703,13 +712,15 @@ fn wave2_hardening_runtime_env_keys_phones_invisible_and_shadow_invalid_params()
             "bad_timeout={bad_timeout:?}"
         );
     }
-    for bad_contract in ["", "   ", "MAIN", " main "] {
+    for bad_contract in ["", "   ", "MAIN", " main ", "specified"] {
         assert_eq!(
             IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_LEASE_CONTRACT, bad_contract)])),
             Err(RuntimeConfigError::InvalidLeaseContract),
             "bad_contract={bad_contract:?}"
         );
     }
+    assert!(LeaseWireContract::Main.is_v1_canonical());
+    assert!(!LeaseWireContract::Specified.is_v1_canonical());
 
     // #206 #7: ILUX_CORE_URL support alongside ILUX_CORE_ADDR
     let cfg_v4 =
@@ -828,7 +839,7 @@ fn wave2_hardening_runtime_env_keys_phones_invisible_and_shadow_invalid_params()
         );
     }
 
-    // Real-mobile bypass vectors blocked as AttestationMismatch
+    // Real-mobile & non-050* bypass vectors blocked as AttestationMismatch (matching ilux a40574857419)
     for bypass_phone in [
         "0507-0000-1234 / 010-1234-5678",
         "1) 010-1234-5678",
@@ -837,6 +848,13 @@ fn wave2_hardening_runtime_env_keys_phones_invisible_and_shadow_invalid_params()
         "00700-82-10-1234-5678",
         "𝟎𝟏𝟎-𝟏𝟐𝟑𝟒-𝟓𝟔𝟕𝟖",
         "٠١٠-١٢٣٤-٥٦٧٨",
+        "02-555-1234",
+        "070-1234-5678",
+        "1588-1234",
+        "not-a-phone",
+        "0507-123-456",
+        "0507-1234-56789",
+        "０５０７-１２３４-５６７８",
     ] {
         let (mut intent, mut proof) = make_valid();
         intent.safe_phone = bypass_phone;
