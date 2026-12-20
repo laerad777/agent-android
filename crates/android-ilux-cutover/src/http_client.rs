@@ -36,11 +36,14 @@ impl RequestId {
         if !valid_raw(&scrubbed) {
             return Err(ClientError::InvalidRequestId);
         }
+        // Sanitize to safe visible ASCII tokens, then re-redact so replacing punctuation
+        // with `_` can never reassemble a PII pattern such as `900101!1234567 -> 900101_1234567`.
         let sanitized = sanitize_request_id(&scrubbed);
-        if sanitized.len() > MAX_REQUEST_ID {
+        let final_id = redact(&sanitized);
+        if final_id.len() > MAX_REQUEST_ID {
             return Err(ClientError::InvalidRequestId);
         }
-        Ok(Self(sanitized))
+        Ok(Self(final_id.into_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -152,8 +155,11 @@ impl IluxClient {
     }
 
     pub fn health(&self, request_id: Option<&RequestId>) -> Result<(), ClientError> {
-        let (body, _schema) = self.exchange("GET /healthz", None, request_id)?;
+        let (body, schema) = self.exchange("GET /healthz", None, request_id)?;
         let reply = parse(&body)?;
+        if schema != Some(true) {
+            return Err(ClientError::SchemaConflict);
+        }
         if reply.get("schema_version").and_then(Value::unsigned) != Some(1) {
             return match reply.get("schema_version").and_then(Value::unsigned) {
                 Some(_) => Err(ClientError::SchemaConflict),

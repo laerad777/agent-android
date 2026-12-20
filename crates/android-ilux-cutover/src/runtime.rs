@@ -17,6 +17,7 @@ use crate::{
 
 pub const ENV_ILUX_CORE_MODE: &str = "ILUX_CORE_MODE";
 pub const ENV_ILUX_CORE_ADDR: &str = "ILUX_CORE_ADDR";
+pub const ENV_ILUX_CORE_URL: &str = "ILUX_CORE_URL";
 pub const ENV_ILUX_CORE_TIMEOUT_MS: &str = "ILUX_CORE_TIMEOUT_MS";
 pub const ENV_ILUX_CORE_LEASE_CONTRACT: &str = "ILUX_CORE_LEASE_CONTRACT";
 
@@ -44,11 +45,11 @@ impl fmt::Display for RuntimeConfigError {
         match self {
             Self::InvalidMode => write!(
                 f,
-                "{ENV_ILUX_CORE_MODE} must be one of: off, shadow, primary"
+                "{ENV_ILUX_CORE_MODE} must be exact lowercase: off, shadow, or primary"
             ),
             Self::InvalidAddr => write!(
                 f,
-                "{ENV_ILUX_CORE_ADDR} must be a numeric loopback socket address (host:port)"
+                "{ENV_ILUX_CORE_ADDR} (host:port) or {ENV_ILUX_CORE_URL} (http://host:port) must be a numeric loopback socket address"
             ),
             Self::InvalidTimeout => write!(
                 f,
@@ -56,7 +57,7 @@ impl fmt::Display for RuntimeConfigError {
             ),
             Self::InvalidLeaseContract => write!(
                 f,
-                "{ENV_ILUX_CORE_LEASE_CONTRACT} must be one of: main, specified"
+                "{ENV_ILUX_CORE_LEASE_CONTRACT} must be exact lowercase: main or specified"
             ),
             Self::Client(err) => fmt::Display::fmt(err, f),
         }
@@ -96,35 +97,24 @@ impl IluxRuntimeConfig {
             None => CutoverMode::Off,
             Some(raw) => parse_mode(&raw)?,
         };
-        let addr = match lookup(ENV_ILUX_CORE_ADDR) {
-            None => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_ILUX_CORE_PORT),
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_ILUX_CORE_PORT)
-                } else {
-                    trimmed
-                        .parse::<SocketAddr>()
-                        .map_err(|_| RuntimeConfigError::InvalidAddr)?
+        let addr = match (lookup(ENV_ILUX_CORE_ADDR), lookup(ENV_ILUX_CORE_URL)) {
+            (None, None) => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_ILUX_CORE_PORT)
+            }
+            (Some(raw_addr), None) => parse_strict_addr(&raw_addr)?,
+            (None, Some(raw_url)) => parse_strict_url(&raw_url)?,
+            (Some(raw_addr), Some(raw_url)) => {
+                let parsed_addr = parse_strict_addr(&raw_addr)?;
+                let parsed_url = parse_strict_url(&raw_url)?;
+                if parsed_addr != parsed_url {
+                    return Err(RuntimeConfigError::InvalidAddr);
                 }
+                parsed_addr
             }
         };
         let timeout_ms = match lookup(ENV_ILUX_CORE_TIMEOUT_MS) {
             None => DEFAULT_ILUX_CORE_TIMEOUT_MS,
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    DEFAULT_ILUX_CORE_TIMEOUT_MS
-                } else {
-                    let ms = trimmed
-                        .parse::<u64>()
-                        .map_err(|_| RuntimeConfigError::InvalidTimeout)?;
-                    if ms == 0 {
-                        return Err(RuntimeConfigError::InvalidTimeout);
-                    }
-                    ms
-                }
-            }
+            Some(raw) => parse_strict_timeout_ms(&raw)?,
         };
         let lease_contract = match lookup(ENV_ILUX_CORE_LEASE_CONTRACT) {
             None => LeaseWireContract::Main,
@@ -143,26 +133,60 @@ impl IluxRuntimeConfig {
 }
 
 fn parse_mode(raw: &str) -> Result<CutoverMode, RuntimeConfigError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
-        Ok(CutoverMode::Off)
-    } else if trimmed.eq_ignore_ascii_case("shadow") {
-        Ok(CutoverMode::Shadow)
-    } else if trimmed.eq_ignore_ascii_case("primary") {
-        Ok(CutoverMode::Primary)
-    } else {
-        Err(RuntimeConfigError::InvalidMode)
+    match raw {
+        "off" => Ok(CutoverMode::Off),
+        "shadow" => Ok(CutoverMode::Shadow),
+        "primary" => Ok(CutoverMode::Primary),
+        _ => Err(RuntimeConfigError::InvalidMode),
     }
 }
 
+fn parse_strict_addr(raw: &str) -> Result<SocketAddr, RuntimeConfigError> {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace() || b < b' ') {
+        return Err(RuntimeConfigError::InvalidAddr);
+    }
+    raw.parse::<SocketAddr>()
+        .map_err(|_| RuntimeConfigError::InvalidAddr)
+}
+
+fn parse_strict_url(raw: &str) -> Result<SocketAddr, RuntimeConfigError> {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace() || b < b' ') {
+        return Err(RuntimeConfigError::InvalidAddr);
+    }
+    let rest = raw
+        .strip_prefix("http://")
+        .ok_or(RuntimeConfigError::InvalidAddr)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return Err(RuntimeConfigError::InvalidAddr);
+    }
+    authority
+        .parse::<SocketAddr>()
+        .map_err(|_| RuntimeConfigError::InvalidAddr)
+}
+
+fn parse_strict_timeout_ms(raw: &str) -> Result<u64, RuntimeConfigError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RuntimeConfigError::InvalidTimeout);
+    }
+    let ms = raw
+        .parse::<u64>()
+        .map_err(|_| RuntimeConfigError::InvalidTimeout)?;
+    if ms == 0 {
+        return Err(RuntimeConfigError::InvalidTimeout);
+    }
+    Ok(ms)
+}
+
 fn parse_lease_contract(raw: &str) -> Result<LeaseWireContract, RuntimeConfigError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("main") {
-        Ok(LeaseWireContract::Main)
-    } else if trimmed.eq_ignore_ascii_case("specified") {
-        Ok(LeaseWireContract::Specified)
-    } else {
-        Err(RuntimeConfigError::InvalidLeaseContract)
+    match raw {
+        "main" => Ok(LeaseWireContract::Main),
+        "specified" => Ok(LeaseWireContract::Specified),
+        _ => Err(RuntimeConfigError::InvalidLeaseContract),
     }
 }
 
