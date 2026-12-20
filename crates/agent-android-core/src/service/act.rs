@@ -875,7 +875,7 @@ impl AndroidClient {
                 crate::approval::approval_action_digest(&binding, expected_pkg);
             let current_epoch = req
                 .control_epoch
-                .unwrap_or_else(|| self.control_lock.current_epoch().unwrap_or(0));
+                .unwrap_or_else(|| self.effective_current_epoch().unwrap_or(0));
             if let Err(e) = crate::policy::evaluate_risky_action_gate(
                 self.policy.approval_mode,
                 req.confirm_risky,
@@ -2042,7 +2042,7 @@ impl AndroidClient {
                 json!({ "reason": self.policy.pause_reason() }),
             ));
         }
-        self.control_lock.assert_owner(req.session_key.as_deref())?;
+        self.effective_assert_owner(req.session_key.as_deref())?;
         let alias = validate_secret_alias(&req.alias)?.to_string();
 
         let has_ref = req
@@ -2305,7 +2305,7 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         if let Some(ep) = control_epoch {
             if self.policy.allow_control {
-                self.control_lock.validate_epoch(ep, session_key)?;
+                self.effective_validate_epoch(ep, session_key)?;
             }
         }
         let mut results = Vec::with_capacity(steps.len());

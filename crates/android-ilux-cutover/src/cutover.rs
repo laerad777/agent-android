@@ -201,22 +201,16 @@ pub const DEFAULT_PURCHASE_CARD: &str = "naver_pay_line_friends_shinhan_9905";
 ///
 /// Mirrors `ilux-core-server` `phone_purchase.evaluate_gate` (`core-phone-purchase`) rules
 /// with zero floats, zero tolerance, and exact evaluation order:
-/// 1. Buyer allowlist and `proof.buyer_id == intent.buyer_id`
-/// 2. Exact 1-won amount (`target > 0`, `button == target`, `button > 0`)
-/// 3. Non-blank attestation matching for product, option_color, quantity, address, safe_phone
-/// 4. Real-mobile (`010`..`019` / `+82`) rejection on `safe_phone`
-/// 5. Card rule (`exact_amount_card_override`, `jiyoung_c` any non-empty card, else default card)
+/// 1. Identifier key validation (`intent.order_key`, `intent.product.model_key`, `proof.product.model_key`)
+/// 2. Buyer allowlist and `proof.buyer_id == intent.buyer_id`
+/// 3. Exact 1-won amount (`target > 0`, `button == target`, `button > 0`)
+/// 4. Non-blank attestation matching for product, option_color, quantity, address, safe_phone
+/// 5. Real-mobile (`010`..`019` / `+82`) rejection on `safe_phone`
+/// 6. Card rule (`exact_amount_card_override`, `jiyoung_c` any non-empty card, else default card)
 pub fn local_evaluate_purchase_gate(
     intent: &PurchaseIntent<'_>,
     proof: &PurchaseProof<'_>,
 ) -> PurchaseDecision {
-    if !matches!(
-        intent.buyer_id,
-        "reflexion" | "reflex777" | "lgdirect" | "jiyoung_c"
-    ) {
-        return Err(PurchaseBlock::UnassignedBuyer);
-    }
-
     if !is_valid_identifier_key(intent.order_key)
         || !is_valid_identifier_key(intent.product.model_key)
         || proof
@@ -226,6 +220,13 @@ pub fn local_evaluate_purchase_gate(
         return Err(PurchaseBlock::Unavailable(ClientError::Remote(
             RemoteCode::InvalidParams,
         )));
+    }
+
+    if !matches!(
+        intent.buyer_id,
+        "reflexion" | "reflex777" | "lgdirect" | "jiyoung_c"
+    ) {
+        return Err(PurchaseBlock::UnassignedBuyer);
     }
 
     if proof.buyer_id != intent.buyer_id {
@@ -300,7 +301,7 @@ fn is_disallowed_invisible(c: char) -> bool {
 }
 
 /// Matches `ilux` `commerce-kernel/src/identifiers.rs::is_invisible`.
-fn is_invisible(c: char) -> bool {
+pub fn is_invisible(c: char) -> bool {
     c.is_whitespace() || is_disallowed_invisible(c)
 }
 

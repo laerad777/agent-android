@@ -58,7 +58,8 @@ impl RequestId {
 fn sanitize_request_id_preserving_eq(redacted: &str) -> String {
     let mut out = String::with_capacity(redacted.len());
     for ch in redacted.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']' | '=')
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']' | '=' | ' ')
         {
             out.push(ch);
         } else {

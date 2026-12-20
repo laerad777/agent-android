@@ -842,7 +842,7 @@ fn expected_safe_header(redacted: &str) -> String {
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric()
-                || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']' | '=')
+                || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']' | '=' | ' ')
             {
                 ch
             } else {

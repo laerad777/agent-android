@@ -124,7 +124,22 @@ impl AndroidClient {
             .trigger(reason.as_deref().unwrap_or(""), triggered_by)?;
         self.policy.pause(Some(format!("E-STOP: {}", rec.reason)));
         let takeover_gen = self.takeover_guard.increment()?;
-        let control_epoch = self.control_lock.force_release_on_estop()?;
+        let primary_epoch = if let Ok(ilux_rt) = self.ilux_runtime() {
+            if ilux_rt.mode() == crate::ilux_cutover::IluxCutoverMode::Primary {
+                crate::ilux_cutover::force_release_primary_on_estop(
+                    ilux_rt,
+                    self.control_lock.directory(),
+                )
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let control_epoch = self
+            .control_lock
+            .force_release_on_estop()?
+            .max(primary_epoch);
         self.clear_observed_epoch(None, None);
         let release_res = self
             .backend
@@ -232,7 +247,7 @@ impl AndroidClient {
             self.quarantine.assert_not_quarantined("default")?;
         }
         self.taint.assert_clean()?;
-        if self.control_lock.has_active_lease().unwrap_or(false) {
+        if self.effective_has_active_lease()? {
             let keys: Vec<String> = self
                 .last_seen_session_epochs
                 .lock()
@@ -242,9 +257,9 @@ impl AndroidClient {
                 .collect();
             let admitted = keys
                 .iter()
-                .any(|k| self.control_lock.check_admitted(Some(k)).is_ok());
+                .any(|k| self.effective_check_admitted(Some(k)).is_ok());
             if !admitted {
-                self.control_lock.check_admitted(None)?;
+                self.effective_check_admitted(None)?;
             }
         }
         let sent = self
@@ -278,41 +293,11 @@ impl AndroidClient {
         if ilux_rt.mode() == crate::ilux_cutover::IluxCutoverMode::Primary {
             let mut resp = match op.as_str() {
                 "status" | "" => {
-                    let lease = crate::ilux_cutover::read_persisted_primary_lease(
+                    let pub_lease = crate::ilux_cutover::primary_lease_status(
                         self.control_lock.directory(),
+                        session_key,
                     )?;
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .and_then(|d| u64::try_from(d.as_millis()).ok())
-                        .unwrap_or(0);
-                    let active = lease.filter(|l| l.expires_at_ms > now_ms);
-                    let caller_hash = session_key
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| {
-                            use sha2::{Digest, Sha256};
-                            let mut h = Sha256::new();
-                            h.update(s.as_bytes());
-                            format!("{:x}", h.finalize())
-                        });
-                    let (pub_lease, ep) = match active {
-                        Some(l) => {
-                            let mine = caller_hash.as_deref() == Some(l.owner_hash.as_str());
-                            let ep = l.fencing_token;
-                            (
-                                Some(ControlLock::public_lease_from_ms(
-                                    l.owner,
-                                    l.reason,
-                                    l.expires_at_ms,
-                                    mine,
-                                    ep,
-                                )),
-                                Some(ep),
-                            )
-                        }
-                        None => (None, None),
-                    };
+                    let ep = pub_lease.as_ref().map(|l| l.epoch);
                     ControlLockResponse {
                         ok: true,
                         control_lock: pub_lease,
@@ -404,7 +389,12 @@ impl AndroidClient {
                         .record_keep_awake(&serial, orig_stay, orig_to);
                     let _ = self
                         .backend
-                        .put_setting_verified("global", "stay_on_while_plugged_in", "7", Some(&serial))
+                        .put_setting_verified(
+                            "global",
+                            "stay_on_while_plugged_in",
+                            "7",
+                            Some(&serial),
+                        )
                         .await;
                 }
                 resp.keep_awake_active = Some(self.keep_awake.is_active());
@@ -470,6 +460,145 @@ impl AndroidClient {
     ) -> CoreResult<ControlLockWaitResponse> {
         if opts.auto_acquire {
             self.enforce_control_enabled_and_not_paused("control_lock:wait")?;
+        }
+        if self.is_ilux_primary()? {
+            let timeout_s = opts
+                .timeout
+                .unwrap_or(crate::control_lock::DEFAULT_WAIT_TIMEOUT);
+            if !timeout_s.is_finite()
+                || timeout_s <= 0.0
+                || timeout_s > crate::control_lock::MAX_WAIT_TIMEOUT
+            {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!(
+                        "timeout must be in (0, {}], got {timeout_s}",
+                        crate::control_lock::MAX_WAIT_TIMEOUT
+                    ),
+                ));
+            }
+            let interval_s = opts
+                .interval
+                .unwrap_or(crate::control_lock::DEFAULT_WAIT_INTERVAL);
+            if !interval_s.is_finite() || !(0.05..=60.0).contains(&interval_s) {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!("interval must be in [0.05, 60.0], got {interval_s}"),
+                ));
+            }
+            let start = Instant::now();
+            let mut saw_other_lock = false;
+            let mut previous_lock = None;
+            loop {
+                let lease = crate::ilux_cutover::primary_lease_status(
+                    self.control_lock.directory(),
+                    opts.session_key.as_deref(),
+                )?;
+                let elapsed = start.elapsed().as_secs_f64();
+                if let Some(existing) = lease {
+                    if existing.mine {
+                        let ep = existing.epoch;
+                        self.record_observed_epoch(opts.session_key.as_deref(), ep);
+                        return Ok(ControlLockWaitResponse {
+                            ok: true,
+                            waited_s: (elapsed * 1000.0).round() / 1000.0,
+                            timed_out: false,
+                            acquired: false,
+                            already_mine: Some(true),
+                            release_reason: Some("already_mine".into()),
+                            previous_lock,
+                            control_lock: Some(existing),
+                            control_epoch: Some(ep),
+                            keep_awake_active: None,
+                            error: None,
+                            message: None,
+                        });
+                    }
+                    saw_other_lock = true;
+                    previous_lock = Some(existing);
+                } else {
+                    let release_reason = if !saw_other_lock {
+                        "already_free"
+                    } else {
+                        "released"
+                    };
+                    if opts.auto_acquire {
+                        match self
+                            .control_lock_op(
+                                "acquire",
+                                opts.session_key.as_deref(),
+                                opts.owner.as_deref(),
+                                opts.reason.as_deref(),
+                                opts.ttl,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                return Ok(ControlLockWaitResponse {
+                                    ok: true,
+                                    waited_s: (elapsed * 1000.0).round() / 1000.0,
+                                    timed_out: false,
+                                    acquired: true,
+                                    already_mine: Some(false),
+                                    release_reason: Some(release_reason.into()),
+                                    previous_lock,
+                                    control_lock: res.control_lock,
+                                    control_epoch: res.control_epoch,
+                                    keep_awake_active: res.keep_awake_active,
+                                    error: None,
+                                    message: None,
+                                });
+                            }
+                            Err(err) if matches!(err.code(), "CONTROL_LOCKED" | "CONTROL_BUSY") => {
+                                saw_other_lock = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        return Ok(ControlLockWaitResponse {
+                            ok: true,
+                            waited_s: (elapsed * 1000.0).round() / 1000.0,
+                            timed_out: false,
+                            acquired: false,
+                            already_mine: Some(false),
+                            release_reason: Some(release_reason.into()),
+                            previous_lock,
+                            control_lock: None,
+                            control_epoch: Some(0),
+                            keep_awake_active: None,
+                            error: None,
+                            message: None,
+                        });
+                    }
+                }
+                let remaining = timeout_s - start.elapsed().as_secs_f64();
+                if remaining <= 0.0 {
+                    let cur_lock = crate::ilux_cutover::primary_lease_status(
+                        self.control_lock.directory(),
+                        opts.session_key.as_deref(),
+                    )?;
+                    let cur_ep = cur_lock.as_ref().map(|l| l.epoch).unwrap_or(0);
+                    return Ok(ControlLockWaitResponse {
+                        ok: false,
+                        waited_s: (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+                        timed_out: true,
+                        acquired: false,
+                        already_mine: None,
+                        release_reason: None,
+                        previous_lock,
+                        control_lock: cur_lock,
+                        control_epoch: Some(cur_ep),
+                        keep_awake_active: None,
+                        error: Some("LOCK_WAIT_TIMEOUT".into()),
+                        message: Some(format!(
+                            "Timed out after {timeout_s:.1}s waiting for ilux primary control lock."
+                        )),
+                    });
+                }
+                let wait_s = interval_s.min(remaining).max(0.01);
+                tokio::time::sleep(Duration::from_secs_f64(wait_s)).await;
+            }
         }
         let resp = self.control_lock.wait(opts).await?;
         if resp.acquired
@@ -767,7 +896,7 @@ impl AndroidClient {
         let started = Instant::now();
         let res = async {
             self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
-            self.control_lock.check_admitted(session_key)?;
+            self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("vdisplay")?;
             let mut fg_pkgs = self
                 .backend
@@ -974,7 +1103,7 @@ impl AndroidClient {
                 let started = Instant::now();
                 let res = async {
                     self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
-                    self.control_lock.check_admitted(session_key)?;
+                    self.effective_check_admitted(session_key)?;
                     // P0-CO-03: `record start` enforces allow_control, !is_paused(), and non-bypassable
                     // live foreground + overlay sensitive-app gating (`stop`/`status` remain read-only).
                     let eff_ser = self.eff_serial(serial);
@@ -1094,7 +1223,7 @@ impl AndroidClient {
         let res = async {
             self.preflight_mutation(control_epoch, session_key)?;
             self.enforce_control_enabled_and_not_paused("pair_wifi")?;
-            self.control_lock.check_admitted(session_key)?;
+            self.effective_check_admitted(session_key)?;
             if self.is_mock() {
                 return Ok(json!({
                     "ok": true,
@@ -1186,7 +1315,7 @@ impl AndroidClient {
         let res = async {
             self.preflight_mutation(control_epoch, session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("connect:{op}"))?;
-            self.control_lock.check_admitted(session_key)?;
+            self.effective_check_admitted(session_key)?;
 
             let mut records: Vec<WifiDeviceRecord> = load_wifi_device_records(&saved_path);
             let save_records = |recs: &[WifiDeviceRecord]| -> CoreResult<()> {
@@ -1530,7 +1659,7 @@ impl AndroidClient {
         let target_opt = self.eff_serial(serial);
         let res = async {
             self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
-            self.control_lock.check_admitted(session_key)?;
+            self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("send_input_fast")?;
             let mut fg_pkgs = self
                 .backend
@@ -1817,7 +1946,7 @@ impl AndroidClient {
         let target_opt = self.eff_serial(serial);
         let res = async {
             self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
-            self.control_lock.check_admitted(session_key)?;
+            self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("otg:{act}"))?;
             let mut fg_pkgs = self
                 .backend
