@@ -136,6 +136,7 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "active_agent_pids.json",
     "control_lock.json",
     "lease.json",
+    "ilux_lease.json",
     "control_epoch.seq",
     "session_epochs.json",
     "mcp_http.token",

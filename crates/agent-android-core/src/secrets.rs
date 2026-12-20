@@ -8,10 +8,77 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Read as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::{Duration, Instant};
+
+const DEFAULT_SECRET_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SECRET_CMD_STDOUT_BYTES: usize = 64 * 1024;
+
+/// Run a host secret-provider subprocess (`security` / `secret-tool` / vault CLI) with a
+/// bounded wall-clock timeout and bounded stdout buffer so a hung prompt/vault can never
+/// stall the async runtime indefinitely.
+fn run_secret_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> CoreResult<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            CoreError::policy("SECRET_NOT_FOUND", format!("{label} failed to spawn: {err}"))
+        })?;
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let mut limited = pipe.take(MAX_SECRET_CMD_STDOUT_BYTES as u64);
+            let _ = limited.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let mut out_bytes = reader.join().unwrap_or_default();
+    let Some(exit_status) = status else {
+        scrub_byte_buffer(&mut out_bytes);
+        return Err(CoreError::policy(
+            "SECRET_TIMEOUT",
+            format!("{label} timed out after {}s.", timeout.as_secs()),
+        ));
+    };
+    if !exit_status.success() {
+        scrub_byte_buffer(&mut out_bytes);
+        return Err(CoreError::policy(
+            "SECRET_NOT_FOUND",
+            format!("{label} exited with non-zero status."),
+        ));
+    }
+    Ok(out_bytes)
+}
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -629,21 +696,25 @@ impl SecretProvider for OsKeychainSecretProvider {
         validate_non_flag_token(&self.service, "keychain service")?;
 
         #[cfg(target_os = "macos")]
-        let output = Command::new("security")
-            .args([
+        let cmd = {
+            let mut c = Command::new("security");
+            c.args([
                 "find-generic-password",
                 "-s",
                 self.service.trim(),
                 "-a",
                 clean,
                 "-w",
-            ])
-            .output();
+            ]);
+            c
+        };
 
         #[cfg(target_os = "linux")]
-        let output = Command::new("secret-tool")
-            .args(["lookup", "service", self.service.trim(), "account", clean])
-            .output();
+        let cmd = {
+            let mut c = Command::new("secret-tool");
+            c.args(["lookup", "service", self.service.trim(), "account", clean]);
+            c
+        };
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -656,21 +727,23 @@ impl SecretProvider for OsKeychainSecretProvider {
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            let mut out = output.map_err(|err| {
-                CoreError::policy(
-                    "SECRET_NOT_FOUND",
-                    format!("Keychain lookup failed to spawn: {err}"),
-                )
+            let stdout = run_secret_command_with_timeout(
+                cmd,
+                DEFAULT_SECRET_CMD_TIMEOUT,
+                "Keychain lookup",
+            )
+            .map_err(|err| {
+                if err.code() == "SECRET_TIMEOUT" {
+                    err
+                } else {
+                    CoreError::policy(
+                        "SECRET_NOT_FOUND",
+                        format!("Secret alias '{clean}' not found in OS keychain."),
+                    )
+                }
             })?;
-            if !out.status.success() {
-                scrub_byte_buffer(&mut out.stdout);
-                return Err(CoreError::policy(
-                    "SECRET_NOT_FOUND",
-                    format!("Secret alias '{clean}' not found in OS keychain."),
-                ));
-            }
             consume_secret_stdout(
-                out.stdout,
+                stdout,
                 "OS keychain returned non-UTF-8 secret.",
                 format!("Secret alias '{clean}' in OS keychain is empty."),
             )
@@ -790,24 +863,25 @@ impl SecretProvider for CliVaultSecretProvider {
         let base = self.validated_command_basename()?;
         let args = self.build_args(base, clean)?;
 
-        let mut out = Command::new(self.command.trim())
-            .args(&args)
-            .output()
-            .map_err(|err| {
+        let mut cmd = Command::new(self.command.trim());
+        cmd.args(&args);
+        let stdout = run_secret_command_with_timeout(
+            cmd,
+            DEFAULT_SECRET_CMD_TIMEOUT,
+            &format!("Vault CLI '{base}'"),
+        )
+        .map_err(|err| {
+            if err.code() == "SECRET_TIMEOUT" {
+                err
+            } else {
                 CoreError::policy(
                     "SECRET_NOT_FOUND",
-                    format!("Vault CLI '{base}' failed to spawn: {err}"),
+                    format!("Secret alias '{clean}' not found in vault CLI '{base}'."),
                 )
-            })?;
-        if !out.status.success() {
-            scrub_byte_buffer(&mut out.stdout);
-            return Err(CoreError::policy(
-                "SECRET_NOT_FOUND",
-                format!("Secret alias '{clean}' not found in vault CLI '{base}'."),
-            ));
-        }
+            }
+        })?;
         consume_secret_stdout(
-            out.stdout,
+            stdout,
             "Vault CLI returned non-UTF-8 secret.",
             format!("Secret alias '{clean}' from vault CLI '{base}' is empty."),
         )
@@ -1186,5 +1260,25 @@ mod tests {
             consume_secret_stdout(vec![0xff, 0xfe, b'\n'], "non-utf8", "empty".into()).unwrap_err();
         assert_eq!(utf8_err.code(), "SECRET_DENIED");
         assert_eq!(utf8_err.exit_code(), EXIT_POLICY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w5_p2_7_secret_subprocess_timeout_terminates_hung_command() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        let start = Instant::now();
+        let err = run_secret_command_with_timeout(
+            cmd,
+            Duration::from_millis(150),
+            "test-sleep",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "SECRET_TIMEOUT", "got: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hung secret command did not terminate promptly: {:?}",
+            start.elapsed()
+        );
     }
 }

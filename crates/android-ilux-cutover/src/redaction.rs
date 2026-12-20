@@ -63,7 +63,9 @@ fn redact_once(input: &str) -> Cow<'_, str> {
     let has_kv = input
         .as_bytes()
         .iter()
-        .any(|&b| matches!(b, b':' | b'=' | b'%'));
+        .any(|&b| matches!(b, b':' | b'=' | b'%' | b'\\'))
+        || input.contains('\u{ff1d}')
+        || input.contains('\u{ff1a}');
 
     while cursor < input.len() {
         let prev_replaced = just_replaced;
@@ -85,14 +87,17 @@ fn redact_once(input: &str) -> Cow<'_, str> {
         let check_url = has_scheme && !in_scheme_run && ch.is_ascii_alphabetic();
         in_scheme_run =
             has_scheme && (check_url || (in_scheme_run && ch.is_ascii() && scheme_byte(ch as u8)));
-        let escaped_prefix = rest.starts_with("\\\\\\\"")
-            || rest.starts_with("\\\"")
-            || starts_unicode_quote(rest).is_some();
-        let preceded_by_encoded_delim = cursor >= 3
+        let escaped_prefix =
+            starts_escaped_quote(rest).is_some() || starts_unicode_quote(rest).is_some();
+        let preceded_by_encoded_delim = (cursor >= 3
             && input
                 .as_bytes()
                 .get(cursor - 3..cursor)
-                .is_some_and(|b| b.eq_ignore_ascii_case(b"%26") || b.eq_ignore_ascii_case(b"%3f"));
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"%26") || b.eq_ignore_ascii_case(b"%3f")))
+            || (cursor >= 5
+                && input.as_bytes().get(cursor - 5..cursor).is_some_and(|b| {
+                    b.eq_ignore_ascii_case(b"%2526") || b.eq_ignore_ascii_case(b"%253f")
+                }));
         let quoted_start = matches!(ch, '"' | '\'');
         let prev_is_key_char = input
             .get(..cursor)
@@ -243,6 +248,7 @@ fn confusable_key_byte(ch: char) -> Option<u8> {
         '\u{ff3f}' | '\u{ff0d}' => Some(b'_'),
         // Cyrillic homoglyphs
         '\u{0430}' | '\u{0410}' => Some(b'a'),
+        '\u{0412}' => Some(b'b'),
         '\u{0441}' | '\u{0421}' => Some(b'c'),
         '\u{0501}' => Some(b'd'),
         '\u{0435}' | '\u{0415}' => Some(b'e'),
@@ -260,7 +266,9 @@ fn confusable_key_byte(ch: char) -> Option<u8> {
         '\u{051d}' => Some(b'w'),
         // Greek homoglyphs
         '\u{03b1}' | '\u{0391}' => Some(b'a'),
+        '\u{0392}' => Some(b'b'),
         '\u{03b5}' | '\u{0395}' => Some(b'e'),
+        '\u{0396}' => Some(b'z'),
         '\u{0397}' => Some(b'h'),
         '\u{03b7}' | '\u{03bd}' | '\u{039d}' => Some(b'n'),
         '\u{03b9}' | '\u{0399}' => Some(b'i'),
@@ -272,6 +280,27 @@ fn confusable_key_byte(ch: char) -> Option<u8> {
         '\u{03c4}' | '\u{03a4}' => Some(b't'),
         '\u{03c5}' | '\u{03a5}' => Some(b'y'),
         '\u{03c7}' | '\u{03a7}' => Some(b'x'),
+        // Armenian homoglyphs (e.g. `tօken=`)
+        '\u{0561}' => Some(b'a'),
+        '\u{0565}' => Some(b'e'),
+        '\u{0570}' => Some(b'h'),
+        '\u{056b}' => Some(b'i'),
+        '\u{0574}' => Some(b'm'),
+        '\u{0578}' => Some(b'n'),
+        '\u{0585}' | '\u{0555}' => Some(b'o'),
+        '\u{057a}' => Some(b'p'),
+        '\u{0580}' => Some(b'r'),
+        '\u{057d}' | '\u{054d}' => Some(b's'),
+        '\u{057f}' => Some(b't'),
+        '\u{0576}' => Some(b'u'),
+        // Mathematical Alphanumeric Symbols Latin (Bold, Italic, Bold Italic, Sans-Serif, Monospace)
+        '\u{1d400}'..='\u{1d433}' => Some(b'a' + ((ch as u32 - 0x1d400) % 26) as u8),
+        '\u{1d434}'..='\u{1d467}' => Some(b'a' + ((ch as u32 - 0x1d434) % 26) as u8),
+        '\u{1d468}'..='\u{1d49b}' => Some(b'a' + ((ch as u32 - 0x1d468) % 26) as u8),
+        '\u{1d5a0}'..='\u{1d5d3}' => Some(b'a' + ((ch as u32 - 0x1d5a0) % 26) as u8),
+        '\u{1d5d4}'..='\u{1d607}' => Some(b'a' + ((ch as u32 - 0x1d5d4) % 26) as u8),
+        '\u{1d670}'..='\u{1d6a3}' => Some(b'a' + ((ch as u32 - 0x1d670) % 26) as u8),
+        '\u{1d7ce}'..='\u{1d7ff}' => Some(b'0' + ((ch as u32 - 0x1d7ce) % 10) as u8),
         _ => None,
     }
 }
@@ -290,8 +319,42 @@ enum QuoteKind {
     Double,
     EscapedDouble,
     TripleEscapedDouble,
+    Quad7EscapedDouble,
+    Quad8EscapedDouble,
+    Quad15EscapedDouble,
     UnicodeEscapedDouble,
     DoubleUnicodeEscapedDouble,
+}
+
+fn starts_escaped_quote(input: &str) -> Option<(QuoteKind, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'\\') {
+        return None;
+    }
+    let bs = bytes.iter().take_while(|&&b| b == b'\\').count();
+    if bytes.get(bs) != Some(&b'"') {
+        return None;
+    }
+    let kind = match bs {
+        1 => QuoteKind::EscapedDouble,
+        3 => QuoteKind::TripleEscapedDouble,
+        7 => QuoteKind::Quad7EscapedDouble,
+        8 => QuoteKind::Quad8EscapedDouble,
+        15 => QuoteKind::Quad15EscapedDouble,
+        _ => return None,
+    };
+    Some((kind, bs + 1))
+}
+
+fn escaped_quote_bs_count(quote: QuoteKind) -> Option<usize> {
+    match quote {
+        QuoteKind::EscapedDouble => Some(1),
+        QuoteKind::TripleEscapedDouble => Some(3),
+        QuoteKind::Quad7EscapedDouble => Some(7),
+        QuoteKind::Quad8EscapedDouble => Some(8),
+        QuoteKind::Quad15EscapedDouble => Some(15),
+        _ => None,
+    }
 }
 
 fn starts_unicode_quote(input: &str) -> Option<(QuoteKind, usize)> {
@@ -329,15 +392,46 @@ fn is_auth_scheme(word: &str) -> bool {
         .any(|scheme| word.eq_ignore_ascii_case(scheme))
 }
 
+fn match_confusable_auth_scheme(input: &str) -> Option<(&'static str, usize)> {
+    let mut norm = [0_u8; 8];
+    let mut norm_len = 0usize;
+    let mut byte_pos = 0usize;
+    for ch in input.chars() {
+        if is_key_obfuscator(ch) {
+            if norm_len == 0 {
+                return None;
+            }
+            byte_pos += ch.len_utf8();
+            continue;
+        }
+        let Some(b) = confusable_key_byte(ch) else {
+            break;
+        };
+        if !b.is_ascii_alphabetic() {
+            break;
+        }
+        if norm_len >= norm.len() {
+            return None;
+        }
+        if let Some(slot) = norm.get_mut(norm_len) {
+            *slot = b.to_ascii_lowercase();
+            norm_len += 1;
+        }
+        byte_pos += ch.len_utf8();
+    }
+    let word = norm.get(..norm_len)?;
+    let canonical = match word {
+        b"bearer" => "bearer",
+        b"basic" => "basic",
+        b"token" => "token",
+        b"oauth" => "oauth",
+        _ => return None,
+    };
+    Some((canonical, byte_pos))
+}
+
 fn standalone_auth_scheme(input: &str) -> Option<(usize, usize)> {
-    let scheme_len = ["Bearer", "Basic", "Token", "OAuth"]
-        .into_iter()
-        .find_map(|scheme| {
-            input
-                .get(..scheme.len())
-                .filter(|head| head.eq_ignore_ascii_case(scheme))
-                .map(|_| scheme.len())
-        })?;
+    let (scheme, scheme_len) = match_confusable_auth_scheme(input)?;
     let after = input.get(scheme_len..)?;
     let trimmed = trim_horizontal(after);
     if trimmed.len() == after.len() || trimmed.is_empty() {
@@ -361,17 +455,14 @@ fn standalone_auth_scheme(input: &str) -> Option<(usize, usize)> {
     if token == MASK || token.starts_with("[REDACTED") {
         return None;
     }
-    let scheme = input.get(..scheme_len)?;
     // Avoid masking ordinary prose after "Basic " / "Token " / "OAuth ".
-    if scheme.eq_ignore_ascii_case("basic") && !looks_like_basic_credential(token) {
+    if scheme == "basic" && !looks_like_basic_credential(token) {
         return None;
     }
-    if (scheme.eq_ignore_ascii_case("token") || scheme.eq_ignore_ascii_case("oauth"))
-        && !looks_like_standalone_token(token)
-    {
+    if (scheme == "token" || scheme == "oauth") && !looks_like_standalone_token(token) {
         return None;
     }
-    if scheme.eq_ignore_ascii_case("bearer") && !token.bytes().all(is_auth_token_byte) {
+    if scheme == "bearer" && !token.bytes().all(is_auth_token_byte) {
         return None;
     }
     Some((start, start + token_end))
@@ -413,38 +504,77 @@ fn is_auth_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b':')
 }
 
+fn parse_separator(separator: &str, quote: QuoteKind) -> Option<(u8, usize, bool)> {
+    let bytes = separator.as_bytes();
+    if let Some(&b @ (b':' | b'=')) = bytes.first() {
+        return Some((b, 1, false));
+    }
+    if let Some(ch) = first(separator) {
+        if ch == '\u{ff1a}' {
+            return Some((b':', ch.len_utf8(), false));
+        }
+        if ch == '\u{ff1d}' {
+            return Some((b'=', ch.len_utf8(), false));
+        }
+    }
+    if bytes.first() == Some(&b'%') && quote == QuoteKind::None {
+        let decoded = hex_byte(bytes.get(1..3)?)?;
+        if matches!(decoded, b':' | b'=') {
+            return Some((decoded, 3, true));
+        }
+        if decoded == b'%' {
+            if let Some(inner) = bytes.get(3..5).and_then(hex_byte) {
+                if matches!(inner, b':' | b'=') {
+                    return Some((inner, 5, true));
+                }
+            }
+        }
+    }
+    if bytes
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"\\u003a"))
+    {
+        return Some((b':', 6, false));
+    }
+    if bytes
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"\\u003d"))
+    {
+        return Some((b'=', 6, false));
+    }
+    if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"\\\\u003a"))
+    {
+        return Some((b':', 7, false));
+    }
+    if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"\\\\u003d"))
+    {
+        return Some((b'=', 7, false));
+    }
+    None
+}
+
 fn secret(input: &str, query: bool) -> Option<(usize, usize, &'static str)> {
     let (key, key_end, quote) = recognize_key(input)?;
     let after_key = input.get(key_end..)?;
-    let separator = if matches!(
-        quote,
-        QuoteKind::Double | QuoteKind::EscapedDouble | QuoteKind::TripleEscapedDouble
-    ) {
+    let separator = if matches!(quote, QuoteKind::Double) || escaped_quote_bs_count(quote).is_some()
+    {
         after_key.trim_start_matches(char::is_whitespace)
     } else {
         trim_horizontal(after_key)
     };
-    let (delimiter, delim_len, encoded_delim) = match separator.as_bytes().first().copied()? {
-        b @ (b':' | b'=') => (b, 1, false),
-        b'%' if quote == QuoteKind::None => {
-            let decoded = hex_byte(separator.as_bytes().get(1..3)?)?;
-            if matches!(decoded, b':' | b'=') {
-                (decoded, 3, true)
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
+    let (delimiter, delim_len, encoded_delim) = parse_separator(separator, quote)?;
     let after_separator = separator.get(delim_len..)?;
-    let escaped_json = quote == QuoteKind::EscapedDouble && delimiter == b':';
-    let triple_escaped_json = quote == QuoteKind::TripleEscapedDouble && delimiter == b':';
+    let escaped_bs = escaped_quote_bs_count(quote).filter(|_| delimiter == b':');
     let unicode_escaped_json = matches!(
         quote,
         QuoteKind::UnicodeEscapedDouble | QuoteKind::DoubleUnicodeEscapedDouble
     ) && delimiter == b':';
     let json = quote == QuoteKind::Double && delimiter == b':';
-    let value = if json || escaped_json || triple_escaped_json || unicode_escaped_json {
+    let value = if json || escaped_bs.is_some() || unicode_escaped_json {
         after_separator.trim_start_matches(char::is_whitespace)
     } else {
         trim_horizontal(after_separator)
@@ -455,29 +585,65 @@ fn secret(input: &str, query: bool) -> Option<(usize, usize, &'static str)> {
     let end = if quote == QuoteKind::None && !matches!(key, Key::Credential) && !effective_query {
         let header_slice = obs_fold_header_slice(value);
         header_end(key, header_slice)
-    } else if triple_escaped_json {
-        triple_escaped_json_end(value, line)
-    } else if escaped_json {
-        escaped_json_end(value, line)
+    } else if let Some(bs) = escaped_bs {
+        if bs == 1 {
+            escaped_json_end(value, line)
+        } else if bs == 3 {
+            triple_escaped_json_end(value, line)
+        } else {
+            multi_escaped_json_end(value, line, bs)
+        }
     } else if unicode_escaped_json {
         unicode_escaped_json_end(value, line, quote)
     } else {
         credential_end(value, line, json, effective_query, encoded_delim)
     };
-    let mask = if triple_escaped_json {
-        "\\\\\\\"[REDACTED]\\\\\\\""
-    } else if escaped_json {
-        "\\\"[REDACTED]\\\""
-    } else if quote == QuoteKind::UnicodeEscapedDouble && delimiter == b':' {
-        "\\u0022[REDACTED]\\u0022"
-    } else if quote == QuoteKind::DoubleUnicodeEscapedDouble && delimiter == b':' {
-        "\\\\u0022[REDACTED]\\\\u0022"
-    } else if json {
-        "\"[REDACTED]\""
-    } else {
-        MASK
+    let mask = match escaped_bs {
+        Some(1) => "\\\"[REDACTED]\\\"",
+        Some(3) => "\\\\\\\"[REDACTED]\\\\\\\"",
+        Some(7) => "\\\\\\\\\\\\\\\"[REDACTED]\\\\\\\\\\\\\\\"",
+        Some(8) => "\\\\\\\\\\\\\\\\\"[REDACTED]\\\\\\\\\\\\\\\\\"",
+        Some(15) => "\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"[REDACTED]\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"",
+        _ if quote == QuoteKind::UnicodeEscapedDouble && delimiter == b':' => {
+            "\\u0022[REDACTED]\\u0022"
+        }
+        _ if quote == QuoteKind::DoubleUnicodeEscapedDouble && delimiter == b':' => {
+            "\\\\u0022[REDACTED]\\\\u0022"
+        }
+        _ if json => "\"[REDACTED]\"",
+        _ => MASK,
     };
     Some((start, start + end, mask))
+}
+
+fn matches_bs_quote(bytes: &[u8], pos: usize, bs: usize) -> bool {
+    let Some(slice) = bytes.get(pos..pos + bs + 1) else {
+        return false;
+    };
+    slice
+        .get(..bs)
+        .is_some_and(|s| s.iter().all(|&b| b == b'\\'))
+        && slice.get(bs) == Some(&b'"')
+}
+
+fn multi_escaped_json_end(value: &str, line: &str, bs: usize) -> usize {
+    let bytes = value.as_bytes();
+    if matches_bs_quote(bytes, 0, bs) {
+        let mut idx = bs + 1;
+        while idx < bytes.len() {
+            if matches_bs_quote(bytes, idx, bs) {
+                return idx + bs + 1;
+            }
+            if bytes.get(idx) == Some(&b'\\') && idx + 1 < bytes.len() {
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+        }
+        return value.len();
+    }
+    line.find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '"'))
+        .unwrap_or(line.len())
 }
 
 fn triple_escaped_json_end(value: &str, line: &str) -> usize {
@@ -599,10 +765,8 @@ fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
     let bytes = input.as_bytes();
     let (quote, mut index) = if let Some((kind, width)) = starts_unicode_quote(input) {
         (kind, width)
-    } else if bytes.starts_with(b"\\\\\\\"") {
-        (QuoteKind::TripleEscapedDouble, 4)
-    } else if bytes.starts_with(b"\\\"") {
-        (QuoteKind::EscapedDouble, 2)
+    } else if let Some((kind, width)) = starts_escaped_quote(input) {
+        (kind, width)
     } else if bytes.first() == Some(&b'"') {
         (QuoteKind::Double, 1)
     } else if bytes.first() == Some(&b'\'') {
@@ -637,16 +801,27 @@ fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
             QuoteKind::TripleEscapedDouble if bytes.get(index..index + 4) == Some(b"\\\\\\\"") => {
                 break;
             }
+            QuoteKind::Quad7EscapedDouble if matches_bs_quote(bytes, index, 7) => break,
+            QuoteKind::Quad8EscapedDouble if matches_bs_quote(bytes, index, 8) => break,
+            QuoteKind::Quad15EscapedDouble if matches_bs_quote(bytes, index, 15) => break,
             QuoteKind::EscapedDouble if bytes.get(index..index + 2) == Some(b"\\\"") => break,
             QuoteKind::Double if byte == b'"' => break,
             QuoteKind::Single if byte == b'\'' => break,
             QuoteKind::None if confusable_key_byte(ch).is_none() => break,
             _ => (),
         }
-        // Stop before URL-encoded `=` (`%3D`) or `:` (`%3A`) delimiters in unquoted keys.
+        // Stop before URL-encoded (`%3D`/`%3A`) or double-URL-encoded (`%253D`/`%253A`) delimiters in unquoted keys.
         if byte == b'%' && quote == QuoteKind::None {
             let decoded = hex_byte(bytes.get(index + 1..index + 3)?)?;
             if matches!(decoded, b'=' | b':') {
+                break;
+            }
+            if decoded == b'%'
+                && bytes
+                    .get(index + 3..index + 5)
+                    .and_then(hex_byte)
+                    .is_some_and(|inner| matches!(inner, b'=' | b':'))
+            {
                 break;
             }
         }
@@ -728,6 +903,24 @@ fn recognize_key(input: &str) -> Option<(Key, usize, QuoteKind)> {
                 return None;
             }
             index += 4;
+        }
+        QuoteKind::Quad7EscapedDouble => {
+            if !matches_bs_quote(bytes, index, 7) {
+                return None;
+            }
+            index += 8;
+        }
+        QuoteKind::Quad8EscapedDouble => {
+            if !matches_bs_quote(bytes, index, 8) {
+                return None;
+            }
+            index += 9;
+        }
+        QuoteKind::Quad15EscapedDouble => {
+            if !matches_bs_quote(bytes, index, 15) {
+                return None;
+            }
+            index += 16;
         }
         QuoteKind::EscapedDouble => {
             if bytes.get(index..index + 2) != Some(b"\\\"") {
@@ -1076,6 +1269,14 @@ fn find_encoded_query_stop(segment: &str) -> Option<usize> {
                 if matches!(decoded, b'&' | b'#') {
                     return Some(i);
                 }
+                if decoded == b'%'
+                    && bytes
+                        .get(i + 3..i + 5)
+                        .and_then(hex_byte)
+                        .is_some_and(|inner| matches!(inner, b'&' | b'#'))
+                {
+                    return Some(i);
+                }
             }
         }
         i += 1;
@@ -1167,6 +1368,9 @@ fn digit_value(c: char) -> Option<u8> {
     match c {
         '0'..='9' => Some(c as u8 - b'0'),
         '\u{ff10}'..='\u{ff19}' => Some((c as u32 - 0xff10) as u8),
+        '\u{0660}'..='\u{0669}' => Some((c as u32 - 0x0660) as u8),
+        '\u{06f0}'..='\u{06f9}' => Some((c as u32 - 0x06f0) as u8),
+        '\u{1d7ce}'..='\u{1d7ff}' => Some(((c as u32 - 0x1d7ce) % 10) as u8),
         _ => None,
     }
 }

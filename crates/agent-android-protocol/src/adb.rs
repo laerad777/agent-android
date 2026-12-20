@@ -44,6 +44,9 @@ pub const DEFAULT_ADB_SERVER_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
 /// Maximum smart-socket request length (4 hex digits).
 pub const ADB_MAX_FRAME_LEN: usize = 0xFFFF;
+/// Upper bound on bytes buffered from a single ADB smart-socket stream (`shell`, `exec`, `abb_exec`).
+/// Large enough for 4K raw RGBA screencaps (~33 MiB) while defending against runaway OOM streams.
+pub const MAX_ADB_STREAM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PUSH_BYTES: u64 = 512 * 1024 * 1024;
 pub const SAFE_REMOTE_PREFIXES: &[&str] = &[
     "/data/local/tmp/",
@@ -1147,6 +1150,31 @@ impl AdbServerRpc {
             .collect())
     }
 
+    async fn read_to_end_bounded<R: AsyncRead + Unpin>(
+        stream: &mut R,
+        max_bytes: usize,
+        op: &str,
+    ) -> ProtocolResult<Vec<u8>> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| stream_error(e.into(), op))?;
+            if n == 0 {
+                return Ok(raw);
+            }
+            if raw.len().saturating_add(n) > max_bytes {
+                return Err(ProtocolError::coded(
+                    "ADB_OUTPUT_TOO_LARGE",
+                    format!("ADB {op} stream exceeded {max_bytes}-byte safety ceiling."),
+                ));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+    }
+
     /// Execute a command via `shell,v2,raw:<cmd>` over TCP 5037 (zero subprocess fork, exact
     /// exit code). Sends `CLOSE_STDIN` immediately so stdin-reading commands never hang, and
     /// fails with `ADB_STREAM_TRUNCATED` when no well-formed exit packet arrives.
@@ -1160,17 +1188,16 @@ impl AdbServerRpc {
             let mut stream = self
                 .open_device_stream(serial, &format!("shell,v2,raw:{cmd}"), timeout)
                 .await?;
-            let raw = async {
-                stream
-                    .write_all(&encode_shell_v2_packet(SHELL_V2_ID_CLOSE_STDIN, &[]))
-                    .await?;
-                stream.flush().await?;
-                let mut raw = Vec::new();
-                stream.read_to_end(&mut raw).await?;
-                Ok::<Vec<u8>, ProtocolError>(raw)
-            }
-            .await
-            .map_err(|e| stream_error(e, "shell,v2"))?;
+            stream
+                .write_all(&encode_shell_v2_packet(SHELL_V2_ID_CLOSE_STDIN, &[]))
+                .await
+                .map_err(|e| stream_error(e.into(), "shell,v2"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| stream_error(e.into(), "shell,v2"))?;
+            let raw =
+                Self::read_to_end_bounded(&mut stream, MAX_ADB_STREAM_BYTES, "shell,v2").await?;
             try_decode_shell_v2_stream(&raw)
         };
         self.within(fut, timeout, "ADB shell_v2 timed out.").await
@@ -1192,11 +1219,8 @@ impl AdbServerRpc {
                     timeout,
                 )
                 .await?;
-            let mut raw = Vec::new();
-            stream
-                .read_to_end(&mut raw)
-                .await
-                .map_err(|e| stream_error(e.into(), "shell"))?;
+            let raw =
+                Self::read_to_end_bounded(&mut stream, MAX_ADB_STREAM_BYTES, "shell").await?;
             let (stdout, rc) = parse_shell_v1_rc(&raw);
             let Some(rc) = rc else {
                 return Err(ProtocolError::with_hint(
@@ -1227,12 +1251,7 @@ impl AdbServerRpc {
             let mut stream = self
                 .open_device_stream(serial, &format!("exec:{cmd}"), timeout)
                 .await?;
-            let mut raw = Vec::new();
-            stream
-                .read_to_end(&mut raw)
-                .await
-                .map_err(|e| stream_error(e.into(), "exec"))?;
-            Ok::<Vec<u8>, ProtocolError>(raw)
+            Self::read_to_end_bounded(&mut stream, MAX_ADB_STREAM_BYTES, "exec").await
         };
         self.within(fut, timeout, "ADB exec_raw timed out.").await
     }
@@ -1248,12 +1267,7 @@ impl AdbServerRpc {
             let mut stream = self
                 .open_device_stream(serial, &format!("abb_exec:{}", args.join("\0")), timeout)
                 .await?;
-            let mut raw = Vec::new();
-            stream
-                .read_to_end(&mut raw)
-                .await
-                .map_err(|e| stream_error(e.into(), "abb_exec"))?;
-            Ok::<Vec<u8>, ProtocolError>(raw)
+            Self::read_to_end_bounded(&mut stream, MAX_ADB_STREAM_BYTES, "abb_exec").await
         };
         self.within(fut, timeout, "ADB abb_exec timed out.").await
     }
@@ -4640,5 +4654,21 @@ mod tests {
         assert!(conn.is_closed(), "pooled direct conn must be closed");
         assert!(client.direct_conns.lock().await.is_empty());
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn w5_read_to_end_bounded_enforces_byte_cap() {
+        assert_eq!(MAX_ADB_STREAM_BYTES, 64 * 1024 * 1024);
+        let mut ok_stream: &[u8] = b"hello-adb-stream";
+        let got = AdbServerRpc::read_to_end_bounded(&mut ok_stream, 16, "test")
+            .await
+            .unwrap();
+        assert_eq!(got, b"hello-adb-stream");
+
+        let mut oversized: &[u8] = b"12345678901234567";
+        let err = AdbServerRpc::read_to_end_bounded(&mut oversized, 16, "test")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "ADB_OUTPUT_TOO_LARGE");
     }
 }

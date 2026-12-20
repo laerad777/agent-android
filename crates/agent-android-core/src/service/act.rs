@@ -2157,7 +2157,7 @@ impl AndroidClient {
                         json!({}),
                     ));
                 }
-                if has_ref && let Some(tg) = obs_takeover_gen {
+                if let Some(tg) = obs_takeover_gen {
                     self.takeover_guard.validate_observation_generation(tg)?;
                 }
             }
@@ -2171,14 +2171,28 @@ impl AndroidClient {
             }
         }
 
-        // Host-side resolution into a zeroizing buffer; the value never leaves this function
-        // except via the on-device typing path.
-        let secret: ZeroizingSecret = match req.provider.as_deref() {
-            Some(name) if !name.trim().is_empty() => {
-                self.secret_provider.resolve_via(&alias, name)?
-            }
-            _ => self.secret_provider.resolve(&alias)?,
-        };
+        // Host-side resolution into a zeroizing buffer via `spawn_blocking` so OS keychain /
+        // vault CLI subprocesses never block tokio runtime worker threads; the value never
+        // leaves this function except via the on-device typing path.
+        let secret_provider = Arc::clone(&self.secret_provider);
+        let alias_for_resolve = alias.clone();
+        let provider_opt = req
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToString::to_string);
+        let secret: ZeroizingSecret = tokio::task::spawn_blocking(move || match provider_opt {
+            Some(name) => secret_provider.resolve_via(&alias_for_resolve, &name),
+            None => secret_provider.resolve(&alias_for_resolve),
+        })
+        .await
+        .map_err(|_| {
+            CoreError::policy(
+                "SECRET_DENIED",
+                "Host secret resolution task failed to complete.",
+            )
+        })??;
         let provider_name = req
             .provider
             .as_deref()

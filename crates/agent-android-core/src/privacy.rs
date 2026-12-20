@@ -139,6 +139,21 @@ pub fn privacy_mode_env_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Detect Korean 5-4-4 parcel waybill numbers (e.g. `60249-9434-7809`) that are not cards.
+fn is_korean_waybill_5_4_4(raw: &str) -> bool {
+    let mut parts = raw.split('-');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if a.len() == 5
+                && b.len() == 4
+                && c.len() == 4
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    )
+}
+
 /// Validate a credit/debit card digit string with Luhn mod-10.
 pub fn luhn_valid(digits: &str) -> bool {
     let bytes: Vec<u32> = digits.chars().filter_map(|c| c.to_digit(10)).collect();
@@ -487,7 +502,9 @@ pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan>
         }
     }
     for m in card_re().find_iter(&norm) {
-        if has_negative_card_cue_near(&norm, m.start(), m.end()) {
+        if has_negative_card_cue_near(&norm, m.start(), m.end())
+            || is_korean_waybill_5_4_4(m.as_str())
+        {
             continue;
         }
         let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
@@ -703,6 +720,39 @@ fn encode_base36_5(mut n: u32) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
+/// Apply canonical `android_ilux_cutover::redaction::redact` as a complementary scrub pass
+/// while preserving negative-cue-suppressed order/tracking numbers (e.g. `주문번호 4532015112830366`).
+fn apply_canonical_ilux_redaction(input: &str) -> String {
+    let mut protected: Vec<(usize, usize, String)> = Vec::new();
+    for m in card_re().find_iter(input) {
+        if has_negative_card_cue_near(input, m.start(), m.end()) {
+            protected.push((m.start(), m.end(), m.as_str().to_string()));
+        }
+    }
+    if protected.is_empty() {
+        return android_ilux_cutover::redaction::redact(input).into_owned();
+    }
+    let mut masked_in = String::with_capacity(input.len());
+    let mut last = 0usize;
+    let mut tokens: Vec<(String, String)> = Vec::with_capacity(protected.len());
+    for (idx, (start, end, orig)) in protected.into_iter().enumerate() {
+        if start < last {
+            continue;
+        }
+        masked_in.push_str(&input[last..start]);
+        let tok = format!("__ILUX_ORDER_REF_{idx}__");
+        masked_in.push_str(&tok);
+        tokens.push((tok, orig));
+        last = end;
+    }
+    masked_in.push_str(&input[last..]);
+    let mut scrubbed = android_ilux_cutover::redaction::redact(&masked_in).into_owned();
+    for (tok, orig) in tokens {
+        scrubbed = scrubbed.replace(&tok, &orig);
+    }
+    scrubbed
+}
+
 /// Redact PII in `text`, returning `(redacted_text, changed)`.
 pub fn redact_text(
     text: &str,
@@ -711,22 +761,27 @@ pub fn redact_text(
     mut store: Option<&mut PseudonymStore>,
 ) -> (String, bool) {
     let spans = detect_pii_spans(text, structural_credential);
-    if spans.is_empty() {
-        return (text.to_string(), false);
+    let mut out = if spans.is_empty() {
+        text.to_string()
+    } else {
+        let mut buf = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for s in spans {
+            buf.push_str(&text[last..s.start]);
+            let orig = &text[s.start..s.end];
+            let replacement = match (mode, store.as_deref_mut()) {
+                (RedactionMode::Pseudonymized, Some(st)) => st.placeholder_for(s.category, orig),
+                _ => format!("[REDACTED:{}]", s.category.token()),
+            };
+            buf.push_str(&replacement);
+            last = s.end;
+        }
+        buf.push_str(&text[last..]);
+        buf
+    };
+    if !structural_credential && mode == RedactionMode::Irreversible {
+        out = apply_canonical_ilux_redaction(&out);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
-    for s in spans {
-        out.push_str(&text[last..s.start]);
-        let orig = &text[s.start..s.end];
-        let replacement = match (mode, store.as_deref_mut()) {
-            (RedactionMode::Pseudonymized, Some(st)) => st.placeholder_for(s.category, orig),
-            _ => format!("[REDACTED:{}]", s.category.token()),
-        };
-        out.push_str(&replacement);
-        last = s.end;
-    }
-    out.push_str(&text[last..]);
     let changed = out != text;
     (out, changed)
 }

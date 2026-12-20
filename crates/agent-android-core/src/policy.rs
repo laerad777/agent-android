@@ -75,9 +75,13 @@ pub const DEFAULT_BLOCKED_URI_SCHEMES: &[&str] = &[
     "ethereum",
 ];
 
-/// Maximum label length considered a button/control name for risky-label matching
-/// (prevents false positives on long chat previews or announcement body text).
-const RISKY_LABEL_MAX_CHARS: usize = 40;
+/// Maximum label length considered a button/control name for general risky-label matching
+/// (prevents false positives on long chat previews or announcement body text, while still
+/// covering multi-token Korean/English checkout buttons like card + amount + "결제하기").
+const RISKY_LABEL_MAX_CHARS: usize = 160;
+/// Higher ceiling for high-severity financial & irreversible-destructive labels so long
+/// checkout or factory-reset confirmation buttons never bypass safety gates.
+const HIGH_SEVERITY_LABEL_MAX_CHARS: usize = 200;
 /// Maximum fraction of screen area for a clickable container whose children are inspected for tap risk.
 const TAP_SCOPE_MAX_AREA_RATIO: f64 = 0.15;
 
@@ -177,7 +181,7 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
     let norm = normalize_for_matching(raw);
     let trimmed = norm.trim();
     if trimmed.is_empty()
-        || trimmed.chars().count() > RISKY_LABEL_MAX_CHARS
+        || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
     {
         return None;
@@ -213,7 +217,7 @@ pub fn match_financial_action_label(raw: &str) -> Option<String> {
     let norm = normalize_for_matching(raw);
     let trimmed = norm.trim();
     if trimmed.is_empty()
-        || trimmed.chars().count() > RISKY_LABEL_MAX_CHARS
+        || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
     {
         return None;
@@ -280,7 +284,7 @@ fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
     let norm = normalize_for_matching(raw);
     let trimmed = norm.trim();
     if trimmed.is_empty()
-        || trimmed.chars().count() > RISKY_LABEL_MAX_CHARS
+        || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
     {
         return None;
