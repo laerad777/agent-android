@@ -17,13 +17,19 @@ use std::{
 
 use android_ilux_cutover::{
     cutover::{
-        local_evaluate_purchase_gate, CutoverMode, Product, PurchaseBlock, PurchaseCutoverRouter,
-        PurchaseIntent, PurchaseProof, ShadowObservation, DEFAULT_PURCHASE_CARD,
+        local_evaluate_purchase_gate, AdbLease, AdbLeaseCutoverRouter, AdbLeaseRequest,
+        CutoverMode, LeaseError, LeaseGrant, LeaseWireContract, LocalAdbLeases, Product,
+        PurchaseBlock, PurchaseCutoverRouter, PurchaseIntent, PurchaseProof, ShadowObservation,
+        DEFAULT_PURCHASE_CARD,
     },
-    http_client::{ClientError, IluxClient, RequestId},
+    http_client::{ClientError, IluxClient, RemoteCode, RequestId},
     json,
     redaction::redact,
-    runtime::{IluxRuntime, IluxRuntimeConfig},
+    runtime::{
+        IluxRuntime, IluxRuntimeConfig, RuntimeConfigError, ENV_ILUX_CORE_ADDR,
+        ENV_ILUX_CORE_LEASE_CONTRACT, ENV_ILUX_CORE_MODE, ENV_ILUX_CORE_TIMEOUT_MS,
+        ENV_ILUX_CORE_URL,
+    },
 };
 
 const DEFAULT_SERVER_BIN: &str = "/Users/jerome/.local/bin/ilux-core-server";
@@ -481,6 +487,25 @@ fn redaction_ilux_edb802f93995_and_gap1_gap8_parity_matrix() {
             "123-45-67891110-123456789110-123456789",
             "[REDACTED:ACCOUNT]",
         ),
+        // #113 Red-Team parity vectors (ilux 9381408348b7)
+        ("api_key%3DSecretUrlEq1%26ok=1", "api_key%3D[REDACTED]%26ok=1"),
+        ("token%3ASecretUrlCol2", "token%3A[REDACTED]"),
+        (
+            "secretkey=Sec1 accesstoken=Sec2 refreshtoken=Sec3 privatekey=Sec4 clientsecret=Sec5",
+            "secretkey=[REDACTED] accesstoken=[REDACTED] refreshtoken=[REDACTED] privatekey=[REDACTED] clientsecret=[REDACTED]",
+        ),
+        (
+            "Authorization: Bearer\r\n eyJhbGciOiJIUzI1NiJ9.SecretObs.sig\r\nstatus=ok",
+            "Authorization: [REDACTED]\r\nstatus=ok",
+        ),
+        ("주민 900101_1234567 확인", "주민 [REDACTED:RRN] 확인"),
+        ("주민 900101\u{00ad}1234567 확인", "주민 [REDACTED:RRN] 확인"),
+        ("연락처 (010) 1234-5678 끝", "연락처 [REDACTED:PHONE] 끝"),
+        ("연락처 （０１０） １２３４-５６７８ 끝", "연락처 [REDACTED:PHONE] 끝"),
+        (
+            "//admin:SecretProtoRel@internal.local/api",
+            "//[REDACTED]@internal.local/api",
+        ),
     ];
 
     for (input, expected) in cases {
@@ -488,6 +513,32 @@ fn redaction_ilux_edb802f93995_and_gap1_gap8_parity_matrix() {
         assert_eq!(once, *expected, "mismatch for input={input:?}");
         let twice = redact(&once);
         assert_eq!(twice, once, "non-idempotent for input={input:?}");
+    }
+
+    // >64-byte prefixed key buffer sliding window
+    let long_key = format!("{}_api_key=SecretLongKey99", "a".repeat(60));
+    let long_redacted = redact(&long_key);
+    assert!(
+        !long_redacted.contains("SecretLongKey99"),
+        "{long_redacted}"
+    );
+    assert_eq!(redact(&long_redacted), long_redacted);
+
+    // #207 #4 & #200 #3: RequestId::new never leaks #113 secrets/PII or reassembles RRN via `_`
+    for (raw, forbidden) in [
+        ("api_key%3DAND_SECRET_1", "AND_SECRET_1"),
+        ("secretkey=AND_SECRET_2", "AND_SECRET_2"),
+        ("(010) 1234-5678", "1234"),
+        ("//admin:AND_SECRET_4@internal.local/api", "AND_SECRET_4"),
+        ("900101!1234567", "1234567"),
+    ] {
+        let id = RequestId::new(raw).unwrap();
+        assert!(
+            !id.as_str().contains(forbidden),
+            "RequestId leaked {forbidden:?} from {raw:?} -> {:?}",
+            id.as_str()
+        );
+        assert_eq!(RequestId::new(id.as_str()).unwrap(), id);
     }
 }
 
@@ -597,6 +648,288 @@ fn wire_contract_gap9_gap12_parity_gate() {
     assert_eq!(
         outcome.decision,
         Err(PurchaseBlock::Unavailable(ClientError::SchemaConflict))
+    );
+    handle.join().unwrap();
+
+    // #193 #2 / #207 #15: Missing X-Ilux-Schema-Version on 200 /healthz is also rejected with SchemaConflict.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drain_http_request(&mut stream);
+        let body = r#"{"ok":true,"schema_version":1,"status":"healthy"}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(raw.as_bytes());
+    });
+    let client = IluxClient::new(addr, Duration::from_secs(1)).unwrap();
+    assert_eq!(client.health(None), Err(ClientError::SchemaConflict));
+    handle.join().unwrap();
+}
+
+#[test]
+fn wave2_hardening_runtime_env_keys_phones_invisible_and_shadow_invalid_params() {
+    use std::{collections::BTreeMap, num::NonZeroU64};
+
+    let lookup = |pairs: &[(&str, &str)]| {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    };
+
+    // #207 #8 & #9: strict fail-closed env parsing (no silent downgrade on empty/whitespace/uppercase)
+    for bad_mode in ["", "   ", "\t\n", "OFF", "  off  ", "PRIMARY", "Shadow\n"] {
+        assert_eq!(
+            IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_MODE, bad_mode)])),
+            Err(RuntimeConfigError::InvalidMode),
+            "bad_mode={bad_mode:?}"
+        );
+    }
+    for bad_addr in ["", "   ", " 127.0.0.1:18790 ", "127.0.0.1:18790\n"] {
+        assert_eq!(
+            IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_ADDR, bad_addr)])),
+            Err(RuntimeConfigError::InvalidAddr),
+            "bad_addr={bad_addr:?}"
+        );
+    }
+    for bad_timeout in ["", "   ", " 2000 ", "+2000", "0", "-5"] {
+        assert_eq!(
+            IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_TIMEOUT_MS, bad_timeout)])),
+            Err(RuntimeConfigError::InvalidTimeout),
+            "bad_timeout={bad_timeout:?}"
+        );
+    }
+    for bad_contract in ["", "   ", "MAIN", " main "] {
+        assert_eq!(
+            IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_LEASE_CONTRACT, bad_contract)])),
+            Err(RuntimeConfigError::InvalidLeaseContract),
+            "bad_contract={bad_contract:?}"
+        );
+    }
+
+    // #206 #7: ILUX_CORE_URL support alongside ILUX_CORE_ADDR
+    let cfg_v4 =
+        IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_URL, "http://127.0.0.1:18791")]))
+            .unwrap();
+    assert_eq!(cfg_v4.addr, "127.0.0.1:18791".parse().unwrap());
+    let cfg_v4_slash =
+        IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_URL, "http://127.0.0.1:18792/")]))
+            .unwrap();
+    assert_eq!(cfg_v4_slash.addr, "127.0.0.1:18792".parse().unwrap());
+    let cfg_v6 =
+        IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_URL, "http://[::1]:18793")]))
+            .unwrap();
+    assert_eq!(cfg_v6.addr, "[::1]:18793".parse().unwrap());
+    let cfg_both_match = IluxRuntimeConfig::from_lookup(lookup(&[
+        (ENV_ILUX_CORE_ADDR, "127.0.0.1:18794"),
+        (ENV_ILUX_CORE_URL, "http://127.0.0.1:18794"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg_both_match.addr, "127.0.0.1:18794".parse().unwrap());
+    assert_eq!(
+        IluxRuntimeConfig::from_lookup(lookup(&[
+            (ENV_ILUX_CORE_ADDR, "127.0.0.1:18794"),
+            (ENV_ILUX_CORE_URL, "http://127.0.0.1:18795"),
+        ])),
+        Err(RuntimeConfigError::InvalidAddr)
+    );
+    for bad_url in [
+        "",
+        "   ",
+        "http://localhost:18790",
+        "https://127.0.0.1:18790",
+        "http://127.0.0.1:18790/rpc",
+        "http://user@127.0.0.1:18790",
+    ] {
+        assert_eq!(
+            IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_URL, bad_url)])),
+            Err(RuntimeConfigError::InvalidAddr),
+            "bad_url={bad_url:?}"
+        );
+    }
+    assert_eq!(
+        IluxRuntimeConfig::from_lookup(lookup(&[(ENV_ILUX_CORE_URL, "http://10.0.0.1:18790")])),
+        Err(RuntimeConfigError::Client(ClientError::NonLoopback))
+    );
+
+    // #199 #1 & #180: invalid order_key/model_key, invisible Unicode, and real-mobile bypasses
+    let base_prod = Product {
+        model_key: "SM-S931N",
+        name: "갤럭시 S25",
+    };
+    let make_valid = || {
+        (
+            PurchaseIntent {
+                order_key: "ORD-1",
+                buyer_id: "jiyoung_c",
+                product: base_prod,
+                option_color: "black",
+                quantity: NonZeroU32::MIN,
+                random_address: "서울 강남구",
+                safe_phone: "0507-1234-5678",
+                target_amount_won: 100_000,
+                exact_amount_card_override: None,
+            },
+            PurchaseProof {
+                buyer_id: "jiyoung_c",
+                product: Some(base_prod),
+                option_color: Some("black"),
+                quantity: Some(NonZeroU32::MIN),
+                address: Some("서울 강남구"),
+                safe_phone: Some("0507-1234-5678"),
+                button_amount_won: Some(100_000),
+                card: Some("kb_alt_card"),
+            },
+        )
+    };
+
+    for bad_key in [
+        "",
+        " ",
+        "ORD 1",
+        "ORD\u{200b}1",
+        "ORD\u{2800}1",
+        "ORD\u{feff}1",
+    ] {
+        let (mut intent, proof) = make_valid();
+        intent.order_key = bad_key;
+        assert_eq!(
+            local_evaluate_purchase_gate(&intent, &proof),
+            Err(PurchaseBlock::Unavailable(ClientError::Remote(
+                RemoteCode::InvalidParams
+            ))),
+            "bad_order_key={bad_key:?}"
+        );
+
+        let (mut intent2, mut proof2) = make_valid();
+        intent2.product.model_key = bad_key;
+        proof2.product = Some(intent2.product);
+        assert_eq!(
+            local_evaluate_purchase_gate(&intent2, &proof2),
+            Err(PurchaseBlock::Unavailable(ClientError::Remote(
+                RemoteCode::InvalidParams
+            ))),
+            "bad_model_key={bad_key:?}"
+        );
+    }
+
+    // Invisible-only card / text rejected as MissingAttestation even for jiyoung_c
+    for invis in ["\u{200b}", "\u{feff}", "\u{3164}", "\u{00ad}", "\u{2800}"] {
+        let (intent, mut proof) = make_valid();
+        proof.card = Some(invis);
+        assert_eq!(
+            local_evaluate_purchase_gate(&intent, &proof),
+            Err(PurchaseBlock::MissingAttestation),
+            "invis_card={invis:?}"
+        );
+    }
+
+    // Real-mobile bypass vectors blocked as AttestationMismatch
+    for bypass_phone in [
+        "0507-0000-1234 / 010-1234-5678",
+        "1) 010-1234-5678",
+        "001-82-10-1234-5678",
+        "002-82-10-1234-5678",
+        "00700-82-10-1234-5678",
+        "𝟎𝟏𝟎-𝟏𝟐𝟑𝟒-𝟓𝟔𝟕𝟖",
+        "٠١٠-١٢٣٤-٥٦٧٨",
+    ] {
+        let (mut intent, mut proof) = make_valid();
+        intent.safe_phone = bypass_phone;
+        proof.safe_phone = Some(bypass_phone);
+        assert_eq!(
+            local_evaluate_purchase_gate(&intent, &proof),
+            Err(PurchaseBlock::AttestationMismatch),
+            "bypass_phone={bypass_phone:?}"
+        );
+    }
+
+    // #199 #3: ADB serial/owner rejects invisible Unicode
+    struct DummyLeases;
+    impl LocalAdbLeases for DummyLeases {
+        fn acquire(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: NonZeroU64,
+        ) -> Result<LeaseGrant, LeaseError> {
+            panic!("invalid serial/owner must fail before acquire");
+        }
+        fn release(&mut self, _: &str, _: &str, _: NonZeroU64, _: u64) -> Result<(), LeaseError> {
+            Ok(())
+        }
+    }
+    let dummy_client =
+        IluxClient::new("127.0.0.1:18790".parse().unwrap(), Duration::from_secs(1)).unwrap();
+    let lease_router = AdbLeaseCutoverRouter::new(CutoverMode::Off, &dummy_client);
+    for bad_serial in [
+        "R3CR\u{200b}409",
+        "R3CR\u{feff}409",
+        "R3CR\u{2800}409",
+        "R3CR\u{fe0f}409",
+    ] {
+        let err = lease_router
+            .acquire(
+                AdbLeaseRequest {
+                    serial: bad_serial,
+                    owner: "worker-1",
+                    now_ms: 1000,
+                    ttl_ms: NonZeroU64::new(5000).unwrap(),
+                },
+                None,
+                &mut DummyLeases,
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(err, LeaseError::InvalidInput, "bad_serial={bad_serial:?}");
+        assert!(AdbLease::from_persisted_primary(
+            bad_serial,
+            "worker-1",
+            LeaseGrant {
+                fencing_token: NonZeroU64::new(1).unwrap(),
+                expires_at_ms: 6000,
+            },
+            "127.0.0.1:18790".parse().unwrap(),
+            LeaseWireContract::Main,
+        )
+        .is_err());
+    }
+
+    // #199 #2: Shadow mode reports Remote(InvalidParams) mismatch as Drift (not Unavailable)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drain_http_request(&mut stream);
+        let body = r#"{"id":"1","ok":false,"error":{"code":"invalid_params","message":"bad key"}}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Ilux-Schema-Version: 1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(raw.as_bytes());
+    });
+    let shadow_client = IluxClient::new(addr, Duration::from_secs(1)).unwrap();
+    let (intent, proof) = make_valid();
+    let shadow_outcome = PurchaseCutoverRouter::new(CutoverMode::Shadow, &shadow_client).evaluate(
+        &intent,
+        &proof,
+        None,
+        |_, _| Ok(()),
+        |_| {},
+    );
+    assert_eq!(
+        shadow_outcome.shadow,
+        Some(ShadowObservation::Drift {
+            local: Ok(()),
+            remote: Err(PurchaseBlock::Unavailable(ClientError::Remote(
+                RemoteCode::InvalidParams
+            ))),
+        })
     );
     handle.join().unwrap();
 }

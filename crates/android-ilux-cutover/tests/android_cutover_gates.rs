@@ -838,7 +838,7 @@ gates!(shadow;
 );
 
 fn expected_safe_header(redacted: &str) -> String {
-    redacted
+    let sanitized: String = redacted
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '/' | '-' | '[' | ']') {
@@ -847,7 +847,8 @@ fn expected_safe_header(redacted: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    redact(&sanitized).into_owned()
 }
 
 fn audit_redaction((input, expected): (&str, &str)) {

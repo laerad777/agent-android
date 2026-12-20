@@ -119,8 +119,14 @@ impl<'a> PurchaseCutoverRouter<'a> {
             CutoverMode::Shadow => {
                 let decision = local(intent, proof);
                 let shadow = match self.remote(intent, proof, request_id) {
-                    Err(PurchaseBlock::Unavailable(error)) => ShadowObservation::Unavailable(error),
                     remote if remote == decision => ShadowObservation::Agreed,
+                    remote @ Err(PurchaseBlock::Unavailable(ClientError::Remote(
+                        RemoteCode::InvalidParams,
+                    ))) => ShadowObservation::Drift {
+                        local: decision,
+                        remote,
+                    },
+                    Err(PurchaseBlock::Unavailable(error)) => ShadowObservation::Unavailable(error),
                     remote => ShadowObservation::Drift {
                         local: decision,
                         remote,
@@ -207,8 +213,22 @@ pub fn local_evaluate_purchase_gate(
     if !matches!(
         intent.buyer_id,
         "reflexion" | "reflex777" | "lgdirect" | "jiyoung_c"
-    ) || proof.buyer_id != intent.buyer_id
+    ) {
+        return Err(PurchaseBlock::UnassignedBuyer);
+    }
+
+    if !is_valid_identifier_key(intent.order_key)
+        || !is_valid_identifier_key(intent.product.model_key)
+        || proof
+            .product
+            .is_some_and(|p| !is_valid_identifier_key(p.model_key))
     {
+        return Err(PurchaseBlock::Unavailable(ClientError::Remote(
+            RemoteCode::InvalidParams,
+        )));
+    }
+
+    if proof.buyer_id != intent.buyer_id {
         return Err(PurchaseBlock::UnassignedBuyer);
     }
 
@@ -243,10 +263,10 @@ pub fn local_evaluate_purchase_gate(
 
     let card = proof
         .card
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| has_visible_content(text))
         .ok_or(PurchaseBlock::MissingAttestation)?;
     if let Some(expected) = intent.exact_amount_card_override {
-        if expected.trim().is_empty() || card != expected {
+        if !has_visible_content(expected) || card != expected {
             return Err(PurchaseBlock::WrongCard);
         }
     } else if intent.buyer_id != "jiyoung_c" && card != DEFAULT_PURCHASE_CARD {
@@ -255,9 +275,42 @@ pub fn local_evaluate_purchase_gate(
     Ok(())
 }
 
+/// Matches `ilux` `commerce-kernel/src/identifiers.rs::is_invisible`.
+fn is_invisible(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+fn is_valid_identifier_key(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(is_invisible)
+}
+
+fn has_visible_content(text: &str) -> bool {
+    text.chars().any(|c| !is_invisible(c))
+}
+
 fn check_attestation_text(expected: &str, observed: Option<&str>) -> PurchaseDecision {
     let observed = observed
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| has_visible_content(text))
         .ok_or(PurchaseBlock::MissingAttestation)?;
     if observed != expected {
         return Err(PurchaseBlock::AttestationMismatch);
@@ -265,17 +318,26 @@ fn check_attestation_text(expected: &str, observed: Option<&str>) -> PurchaseDec
     Ok(())
 }
 
-fn looks_like_real_mobile(text: &str) -> bool {
-    let mut digits = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else if ('\u{ff10}'..='\u{ff19}').contains(&ch) {
-            digits.push(char::from(b'0' + (ch as u32 - 0xff10) as u8));
-        }
-    }
+fn unicode_decimal_digit(ch: char) -> Option<char> {
+    let cp = ch as u32;
+    let d = match cp {
+        0x0030..=0x0039 => cp - 0x0030,
+        0xff10..=0xff19 => cp - 0xff10,
+        0x0660..=0x0669 => cp - 0x0660,
+        0x06f0..=0x06f9 => cp - 0x06f0,
+        // Mathematical bold / double-struck / sans-serif / monospace digits (U+1D7CE..=U+1D7FF)
+        0x1d7ce..=0x1d7ff => (cp - 0x1d7ce) % 10,
+        _ => return None,
+    };
+    Some(char::from(b'0' + d as u8))
+}
+
+fn digits_look_like_real_mobile(digits: &str) -> bool {
     let national = if let Some(rest) = digits
-        .strip_prefix("0082")
+        .strip_prefix("0070082")
+        .or_else(|| digits.strip_prefix("00182"))
+        .or_else(|| digits.strip_prefix("00282"))
+        .or_else(|| digits.strip_prefix("0082"))
         .or_else(|| digits.strip_prefix("82"))
     {
         if rest.starts_with('0') {
@@ -285,15 +347,39 @@ fn looks_like_real_mobile(text: &str) -> bool {
         {
             return true;
         } else {
-            digits.as_str()
+            digits
         }
     } else {
-        digits.as_str()
+        digits
     };
     matches!(
         national.get(..3),
         Some("010" | "011" | "016" | "017" | "018" | "019")
     )
+}
+
+fn looks_like_real_mobile(text: &str) -> bool {
+    let mut all_digits = String::new();
+    let mut normalized = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if let Some(d) = unicode_decimal_digit(ch) {
+            all_digits.push(d);
+            normalized.push(d);
+        } else {
+            normalized.push(ch);
+        }
+    }
+    if digits_look_like_real_mobile(&all_digits) {
+        return true;
+    }
+    // Check delimited sub-tokens (e.g. `"0507-0000-1234 / 010-1234-5678"`, `"1) 010-1234-5678"`).
+    for segment in normalized.split(['/', ',', ';', ')', '|', '\n']) {
+        let seg_digits: String = segment.chars().filter(char::is_ascii_digit).collect();
+        if seg_digits.len() >= 9 && digits_look_like_real_mobile(&seg_digits) {
+            return true;
+        }
+    }
+    crate::redaction::redact(&normalized).contains("[REDACTED:PHONE]")
 }
 
 fn exact_boundary(intent: &PurchaseIntent<'_>, proof: &PurchaseProof<'_>) -> PurchaseDecision {
@@ -355,7 +441,10 @@ fn require_true(value: &Value<'_>, key: &str) -> Result<(), ClientError> {
         .ok_or(ClientError::Protocol)
 }
 
-/// ilux main and the requested cutover lease contract share the v1 header but not the payload.
+/// ilux main and the legacy cutover lease contract share the v1 header but not the payload.
+///
+/// Canonical `ilux-core-server` v1 speaks [`LeaseWireContract::Main`] only; [`Self::Specified`]
+/// is retained strictly for legacy mock compatibility.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseWireContract {
     #[default]
@@ -465,11 +554,7 @@ impl AdbLease {
         endpoint: SocketAddr,
         wire: LeaseWireContract,
     ) -> Result<Self, LeaseError> {
-        let valid = |text: &str| {
-            !text.is_empty()
-                && text.len() <= 255
-                && !text.chars().any(|c| c.is_whitespace() || c.is_control())
-        };
+        let valid = |text: &str| text.len() <= 255 && is_valid_identifier_key(text);
         if !valid(serial)
             || !valid(owner)
             || !endpoint.ip().is_loopback()
@@ -542,11 +627,7 @@ impl<'a> AdbLeaseCutoverRouter<'a> {
             now_ms,
             ttl_ms,
         } = request;
-        let valid = |text: &str| {
-            !text.is_empty()
-                && text.len() <= 255
-                && !text.chars().any(|c| c.is_whitespace() || c.is_control())
-        };
+        let valid = |text: &str| text.len() <= 255 && is_valid_identifier_key(text);
         if !valid(serial) || !valid(owner) {
             return Err(LeaseError::InvalidInput);
         }
