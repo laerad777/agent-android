@@ -148,7 +148,7 @@ fn sample_inputs(amount: i64) -> (PurchaseIntentInput, PurchaseProofInput) {
         option_color: "black".to_string(),
         quantity: NonZeroU32::MIN,
         random_address: "서울시 송파구 올림픽로 300".to_string(),
-        safe_phone: "010-2345-6789".to_string(),
+        safe_phone: "0507-0000-1234".to_string(),
         target_amount_won: amount,
         exact_amount_card_override: None,
     };
@@ -158,7 +158,7 @@ fn sample_inputs(amount: i64) -> (PurchaseIntentInput, PurchaseProofInput) {
         option_color: Some("black".to_string()),
         quantity: Some(NonZeroU32::MIN),
         address: Some("서울시 송파구 올림픽로 300".to_string()),
-        safe_phone: Some("010-2345-6789".to_string()),
+        safe_phone: Some("0507-0000-1234".to_string()),
         button_amount_won: Some(amount),
         card: Some(DEFAULT_PURCHASE_CARD.to_string()),
     };

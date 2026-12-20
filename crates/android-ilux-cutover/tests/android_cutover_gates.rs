@@ -177,7 +177,7 @@ fn checkout(amount: i64) -> (PurchaseIntent<'static>, PurchaseProof<'static>) {
         option_color: "black",
         quantity,
         random_address: "private-address",
-        safe_phone: "010-2345-6789",
+        safe_phone: "0507-0000-1234",
         target_amount_won: amount,
         exact_amount_card_override: None,
     };
@@ -187,7 +187,7 @@ fn checkout(amount: i64) -> (PurchaseIntent<'static>, PurchaseProof<'static>) {
         option_color: Some("black"),
         quantity: Some(quantity),
         address: Some("private-address"),
-        safe_phone: Some("010-2345-6789"),
+        safe_phone: Some("0507-0000-1234"),
         button_amount_won: Some(amount),
         card: Some(CARD),
     };
@@ -240,8 +240,8 @@ fn primary_exact_wire_contract_for_purchase() {
         request.body,
         concat!(
             r#"{"id":"1","method":"phone_purchase.evaluate_gate","params":{"intent":{"order_key":"order-1","buyer_id":"reflexion","product":{"model_key":"S21+","name":"갤럭시"},"#,
-            r#""option_color":"black","quantity":1,"random_address":"private-address","safe_phone":"010-2345-6789","target_amount_won":100},"proof":{"buyer_id":"reflexion","#,
-            r#""product":{"model_key":"S21+","name":"갤럭시"},"option_color":"black","quantity":1,"address":"private-address","safe_phone":"010-2345-6789","#,
+            r#""option_color":"black","quantity":1,"random_address":"private-address","safe_phone":"0507-0000-1234","target_amount_won":100},"proof":{"buyer_id":"reflexion","#,
+            r#""product":{"model_key":"S21+","name":"갤럭시"},"option_color":"black","quantity":1,"address":"private-address","safe_phone":"0507-0000-1234","#,
             r#""button_amount_won":100,"card":"naver_pay_line_friends_shinhan_9905"}}}"#,
         )
     );

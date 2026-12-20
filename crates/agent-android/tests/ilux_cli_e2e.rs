@@ -193,7 +193,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
         "option_color": "black",
         "quantity": 1,
         "random_address": "서울시 강남구 역삼동 1-1",
-        "safe_phone": "010-2345-6789",
+        "safe_phone": "0507-0000-1234",
         "target_amount_won": 120000
     });
     let proof_ok = json!({
@@ -202,7 +202,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
         "option_color": "black",
         "quantity": 1,
         "address": "서울시 강남구 역삼동 1-1",
-        "safe_phone": "010-2345-6789",
+        "safe_phone": "0507-0000-1234",
         "button_amount_won": 120000,
         "card": "naver_pay_line_friends_shinhan_9905"
     });
@@ -212,7 +212,7 @@ fn cli_e2e_live_server_off_shadow_and_primary_lock_restart() {
         "option_color": "black",
         "quantity": 1,
         "address": "서울시 강남구 역삼동 1-1",
-        "safe_phone": "010-2345-6789",
+        "safe_phone": "0507-0000-1234",
         "button_amount_won": 120001,
         "card": "naver_pay_line_friends_shinhan_9905"
     });
