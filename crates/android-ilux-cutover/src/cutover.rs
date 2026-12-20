@@ -225,6 +225,7 @@ pub fn local_evaluate_purchase_gate(
         || quantity != intent.quantity
         || address != intent.random_address
         || safe_phone != intent.safe_phone
+        || looks_like_real_mobile(intent.safe_phone)
     {
         return Err(PurchaseBlock::AttestationMismatch);
     }
@@ -238,6 +239,37 @@ pub fn local_evaluate_purchase_gate(
         return Err(PurchaseBlock::WrongCard);
     }
     Ok(())
+}
+
+fn looks_like_real_mobile(text: &str) -> bool {
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if ('\u{ff10}'..='\u{ff19}').contains(&ch) {
+            digits.push(char::from(b'0' + (ch as u32 - 0xff10) as u8));
+        }
+    }
+    let national = if let Some(rest) = digits
+        .strip_prefix("0082")
+        .or_else(|| digits.strip_prefix("82"))
+    {
+        if rest.starts_with('0') {
+            rest
+        } else if matches!(rest.get(..2), Some("10" | "11" | "16" | "17" | "18" | "19"))
+            && rest.len() >= 9
+        {
+            return true;
+        } else {
+            digits.as_str()
+        }
+    } else {
+        digits.as_str()
+    };
+    matches!(
+        national.get(..3),
+        Some("010" | "011" | "016" | "017" | "018" | "019")
+    )
 }
 
 fn exact_boundary(intent: &PurchaseIntent<'_>, proof: &PurchaseProof<'_>) -> PurchaseDecision {

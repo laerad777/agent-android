@@ -198,7 +198,7 @@ fn sample_checkout(amount: i64) -> (PurchaseIntent<'static>, PurchaseProof<'stat
         option_color: "black",
         quantity,
         random_address: "서울시 강남구 테헤란로 999",
-        safe_phone: "010-2345-6789",
+        safe_phone: "0507-0000-1234",
         target_amount_won: amount,
         exact_amount_card_override: None,
     };
@@ -208,7 +208,7 @@ fn sample_checkout(amount: i64) -> (PurchaseIntent<'static>, PurchaseProof<'stat
         option_color: Some("black"),
         quantity: Some(quantity),
         address: Some("서울시 강남구 테헤란로 999"),
-        safe_phone: Some("010-2345-6789"),
+        safe_phone: Some("0507-0000-1234"),
         button_amount_won: Some(amount),
         card: Some(DEFAULT_PURCHASE_CARD),
     };

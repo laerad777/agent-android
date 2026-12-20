@@ -253,7 +253,7 @@ fn sample_checkout(amount: i64) -> (PurchaseIntent<'static>, PurchaseProof<'stat
         option_color: "black",
         quantity,
         random_address: "서울시 강남구 테헤란로 123",
-        safe_phone: "010-2345-6789",
+        safe_phone: "0507-0000-1234",
         target_amount_won: amount,
         exact_amount_card_override: None,
     };
@@ -263,7 +263,7 @@ fn sample_checkout(amount: i64) -> (PurchaseIntent<'static>, PurchaseProof<'stat
         option_color: Some("black"),
         quantity: Some(quantity),
         address: Some("서울시 강남구 테헤란로 123"),
-        safe_phone: Some("010-2345-6789"),
+        safe_phone: Some("0507-0000-1234"),
         button_amount_won: Some(amount),
         card: Some(DEFAULT_PURCHASE_CARD),
     };
@@ -554,6 +554,25 @@ fn e2e_live_server_primary_purchase_and_persistent_fencing_across_restart() {
         allow,
         PurchaseOutcome {
             decision: Ok(()),
+            shadow: None,
+        }
+    );
+
+    // 1b. Real personal mobile number as safe_phone is blocked (AttestationMismatch) by live server & local gate
+    let mut mobile_intent = intent;
+    let mut mobile_proof = proof;
+    mobile_intent.safe_phone = "010-2345-6789";
+    mobile_proof.safe_phone = Some("010-2345-6789");
+    assert_eq!(
+        local_evaluate_purchase_gate(&mobile_intent, &mobile_proof),
+        Err(PurchaseBlock::AttestationMismatch)
+    );
+    let mobile_block =
+        runtime.evaluate_purchase(&mobile_intent, &mobile_proof, None, no_local, |_| {});
+    assert_eq!(
+        mobile_block,
+        PurchaseOutcome {
+            decision: Err(PurchaseBlock::AttestationMismatch),
             shadow: None,
         }
     );
