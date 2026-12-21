@@ -1,0 +1,13 @@
+[package]
+name = "android-core-platform"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+publish = false
+description = "Std-only foundational safety primitives: fail-closed screen policy, canonical PII/secret redaction, monotonic types, and bounded redacted audit ring."
+
+[dependencies]
+
+[lints]
+workspace = true
