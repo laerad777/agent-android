@@ -83,10 +83,11 @@ fn mux_lease_gates_control_and_routes_distinct_devices_and_primary_fail_closed()
     let denied_val: Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(denied_val["error"], "CONTROL_DISABLED");
 
-    // 2. Distinct devices acquire independently with --allow-control --mock
+    // 2. Distinct devices acquire independently with --allow-control --mock and session ownership
     for serial in ["SYNTH-A", "SYNTH-B"] {
         let acq = Command::new(cli_bin())
             .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+            .env("AGENT_ANDROID_SESSION", "sess-worker-1")
             .env("ILUX_CORE_MODE", "off")
             .args([
                 "--allow-control",
@@ -109,6 +110,88 @@ fn mux_lease_gates_control_and_routes_distinct_devices_and_primary_fail_closed()
         assert_eq!(v["serial"], serial);
     }
 
+    // 2b. Cross-invocation renew & release succeed with same session, fail with wrong session (even same --owner label)
+    let wrong_rel = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("AGENT_ANDROID_SESSION", "sess-attacker")
+        .env("ILUX_CORE_MODE", "off")
+        .args([
+            "--allow-control",
+            "--mock",
+            "mux",
+            "lease",
+            "release",
+            "--serial",
+            "SYNTH-A",
+            "--owner",
+            "worker-1",
+            "--lease-dir",
+            lease_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_rel.status.success());
+
+    let renew = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("AGENT_ANDROID_SESSION", "sess-worker-1")
+        .env("ILUX_CORE_MODE", "off")
+        .args([
+            "--allow-control",
+            "--mock",
+            "mux",
+            "lease",
+            "renew",
+            "--serial",
+            "SYNTH-A",
+            "--lease-dir",
+            lease_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(renew.status.success(), "renew: {}", String::from_utf8_lossy(&renew.stdout));
+
+    let rel = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("AGENT_ANDROID_SESSION", "sess-worker-1")
+        .env("ILUX_CORE_MODE", "off")
+        .args([
+            "--allow-control",
+            "--mock",
+            "mux",
+            "lease",
+            "release",
+            "--serial",
+            "SYNTH-A",
+            "--lease-dir",
+            lease_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(rel.status.success(), "release: {}", String::from_utf8_lossy(&rel.stdout));
+
+    // 2c. Missing session key fails closed
+    let no_sess = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env_remove("AGENT_ANDROID_SESSION")
+        .env("ILUX_CORE_MODE", "off")
+        .args([
+            "--allow-control",
+            "--mock",
+            "mux",
+            "lease",
+            "acquire",
+            "--serial",
+            "SYNTH-NO-SESS",
+            "--lease-dir",
+            lease_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_sess.status.success());
+    let no_sess_val: Value = serde_json::from_slice(&no_sess.stdout).unwrap();
+    assert_eq!(no_sess_val["error"], "SESSION_KEY_REQUIRED");
+
     // 3. Same-device concurrent acquire is denied while a live process holds the lease
     let mgr = agent_android_adb_mux::AdbLeaseManager::new(
         &lease_dir,
@@ -117,6 +200,7 @@ fn mux_lease_gates_control_and_routes_distinct_devices_and_primary_fail_closed()
     let _held = mgr.acquire("SYNTH-BUSY").unwrap();
     let busy = Command::new(cli_bin())
         .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("AGENT_ANDROID_SESSION", "sess-worker-1")
         .env("ILUX_CORE_MODE", "off")
         .args([
             "--allow-control",
@@ -166,4 +250,69 @@ fn mux_lease_gates_control_and_routes_distinct_devices_and_primary_fail_closed()
         .output()
         .unwrap();
     assert_eq!(brk_denied.status.code(), Some(3));
+
+    // 6. Pause and E-STOP deny mux lease mutations while read-only status stays allowed
+    let pause_cmd = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args(["pause", "--reason", "human takeover"])
+        .output()
+        .unwrap();
+    assert!(pause_cmd.status.success());
+
+    let paused_acq = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("AGENT_ANDROID_SESSION", "sess-worker-1")
+        .env("ILUX_CORE_MODE", "off")
+        .args([
+            "--allow-control",
+            "--mock",
+            "mux",
+            "lease",
+            "acquire",
+            "--serial",
+            "SYNTH-PAUSED",
+            "--lease-dir",
+            lease_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(paused_acq.status.code(), Some(3));
+    let paused_val: Value = serde_json::from_slice(&paused_acq.stdout).unwrap();
+    assert_eq!(paused_val["error"], "PAUSED_BY_HUMAN");
+
+    let status_while_paused = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("ILUX_CORE_MODE", "off")
+        .args([
+            "--mock",
+            "mux",
+            "lease",
+            "status",
+            "--serial",
+            "SYNTH-B",
+            "--lease-dir",
+            lease_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(status_while_paused.status.success());
+
+    // 7. --audit and --lease-dir path traversal outside runtime_dir are rejected
+    let bad_audit = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args([
+            "mux",
+            "simulate",
+            "--devices",
+            "SYNTH-A",
+            "--tasks",
+            "5",
+            "--audit",
+            "../escape.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_audit.status.code(), Some(3));
+    let bad_audit_val: Value = serde_json::from_slice(&bad_audit.stdout).unwrap();
+    assert_eq!(bad_audit_val["error"], "UNSAFE_OUTPUT_PATH");
 }

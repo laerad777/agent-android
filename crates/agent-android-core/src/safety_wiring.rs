@@ -26,6 +26,7 @@ use android_execution_kernel::replay::{
 use android_ilux_cutover::cutover::CutoverMode;
 use android_ilux_cutover::runtime::IluxRuntime;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 
 use crate::error::{CoreError, CoreResult};
@@ -63,6 +64,7 @@ pub struct MuxLeaseRequest<'a> {
     pub ttl_ms: u64,
     pub lease_dir: Option<&'a Path>,
     pub runtime_dir: &'a Path,
+    pub control_dir: Option<&'a Path>,
     pub session_key: Option<&'a str>,
     pub mock: bool,
     pub restrict_paths: bool,
@@ -112,6 +114,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
     };
 
     if runtime.mode() == CutoverMode::Primary {
+        let primary_dir = req.control_dir.unwrap_or(req.runtime_dir);
         if let Some(dir) = req.lease_dir
             && req.restrict_paths
         {
@@ -122,7 +125,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
         }
         return match op.as_str() {
             "status" => {
-                let status = primary_lease_status(req.runtime_dir, req.session_key)?;
+                let status = primary_lease_status(primary_dir, req.session_key)?;
                 let (owner, fencing_token, expires_at_ms, detail) = match status {
                     Some(l) => (
                         Some(redactor.redact(&l.owner)),
@@ -149,7 +152,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 let ttl_secs = req.ttl_ms.div_ceil(1000).max(1);
                 let persisted = acquire_primary_adb_lease(
                     &runtime,
-                    req.runtime_dir,
+                    primary_dir,
                     PrimaryLeaseAcquireParams {
                         serial,
                         session_key: req.session_key,
@@ -175,7 +178,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
             "release" => {
                 let token = release_primary_adb_lease(
                     &runtime,
-                    req.runtime_dir,
+                    primary_dir,
                     req.session_key,
                     None,
                 )?;
@@ -202,45 +205,80 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
 
     let effective_dir =
         resolve_mux_lease_dir(req.lease_dir, req.runtime_dir, req.mock, req.restrict_paths)?;
-    let mgr = AdbLeaseManager::new(&effective_dir, Duration::from_millis(req.ttl_ms));
-    let pid = std::process::id();
+    let meta_path = mux_lease_session_meta_path(&effective_dir, serial);
+    let meta_path_for_probe = meta_path.clone();
+    let mgr = AdbLeaseManager::new(&effective_dir, Duration::from_millis(req.ttl_ms))
+        .with_pid_probe(move |pid| {
+            if (pid & 0x8000_0000) != 0 {
+                if let Ok(Some(bytes)) = read_private_bytes(&meta_path_for_probe)
+                    && let Ok(meta) = serde_json::from_slice::<MuxLeaseSessionMeta>(&bytes)
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    return meta.owner_id == pid && meta.expires_at_ms > now_ms;
+                }
+                false
+            } else {
+                agent_android_adb_mux::default_pid_alive(pid)
+            }
+        });
+
+    if op == "status" {
+        let info = mgr
+            .inspect(serial)
+            .map_err(|e| CoreError::coded(e.code(), redactor.redact(&e.to_string())))?;
+        return match info {
+            Some(i) => Ok(MuxLeaseReport {
+                ok: true,
+                authority: "local_mux_lease".to_string(),
+                mode: mode_str.to_string(),
+                operation: op,
+                serial: i.serial.clone(),
+                owner: Some(if (i.pid & 0x8000_0000) != 0 {
+                    format!("session:{:08x}", i.pid & 0x7FFF_FFFF)
+                } else {
+                    format!("pid:{}", i.pid)
+                }),
+                fencing_token: Some(u64::from(i.pid)),
+                expires_at_ms: Some(i.expires_at_ms),
+                lease_dir: Some(effective_dir.display().to_string()),
+                detail: if i.is_expired_at(mgr.now_ms()) {
+                    "expired local mux lease".to_string()
+                } else {
+                    "active local mux lease".to_string()
+                },
+            }),
+            None => Ok(MuxLeaseReport {
+                ok: true,
+                authority: "local_mux_lease".to_string(),
+                mode: mode_str.to_string(),
+                operation: op,
+                serial: serial.to_string(),
+                owner: None,
+                fencing_token: None,
+                expires_at_ms: None,
+                lease_dir: Some(effective_dir.display().to_string()),
+                detail: "no active local mux lease".to_string(),
+            }),
+        };
+    }
+
+    let raw_session_key = req
+        .session_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::coded(
+                "SESSION_KEY_REQUIRED",
+                "Provide --session or set AGENT_ANDROID_SESSION for local mux lease mutations.",
+            )
+        })?;
+    let owner_hash = hash_mux_session_key(raw_session_key);
+    let session_oid = session_owner_id(&owner_hash);
 
     match op.as_str() {
-        "status" => {
-            let info = mgr
-                .inspect(serial)
-                .map_err(|e| CoreError::coded(e.code(), redactor.redact(&e.to_string())))?;
-            match info {
-                Some(i) => Ok(MuxLeaseReport {
-                    ok: true,
-                    authority: "local_mux_lease".to_string(),
-                    mode: mode_str.to_string(),
-                    operation: op,
-                    serial: i.serial.clone(),
-                    owner: Some(format!("pid:{}", i.pid)),
-                    fencing_token: Some(u64::from(i.pid)),
-                    expires_at_ms: Some(i.expires_at_ms),
-                    lease_dir: Some(effective_dir.display().to_string()),
-                    detail: if i.is_expired_at(mgr.now_ms()) {
-                        "expired local mux lease".to_string()
-                    } else {
-                        "active local mux lease".to_string()
-                    },
-                }),
-                None => Ok(MuxLeaseReport {
-                    ok: true,
-                    authority: "local_mux_lease".to_string(),
-                    mode: mode_str.to_string(),
-                    operation: op,
-                    serial: serial.to_string(),
-                    owner: None,
-                    fencing_token: None,
-                    expires_at_ms: None,
-                    lease_dir: Some(effective_dir.display().to_string()),
-                    detail: "no active local mux lease".to_string(),
-                }),
-            }
-        }
         "acquire" => {
             let owner_raw = req
                 .owner
@@ -248,11 +286,18 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("agent-android-mux");
             let lease = mgr
-                .acquire_with_pid(serial, pid)
+                .acquire_with_pid(serial, session_oid)
                 .map_err(|e| CoreError::coded(e.code(), redactor.redact(&e.to_string())))?;
             let info = lease.info();
             let expires_at_ms = info.expires_at_ms;
             let owner_redacted = redactor.redact(owner_raw);
+            let meta = MuxLeaseSessionMeta {
+                owner_hash,
+                owner_id: session_oid,
+                expires_at_ms,
+            };
+            let meta_bytes = serde_json::to_vec(&meta)?;
+            write_private_bytes(&meta_path, &meta_bytes)?;
             // Keep the lock file persisted for CLI/MCP lifecycle; release is explicit.
             std::mem::forget(lease);
             Ok(MuxLeaseReport {
@@ -262,7 +307,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 operation: op,
                 serial: serial.to_string(),
                 owner: Some(owner_redacted),
-                fencing_token: Some(u64::from(pid)),
+                fencing_token: Some(u64::from(session_oid)),
                 expires_at_ms: Some(expires_at_ms),
                 lease_dir: Some(effective_dir.display().to_string()),
                 detail: "acquired local mux lease".to_string(),
@@ -274,8 +319,28 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("agent-android-mux");
-            mgr.release_for_pid(serial, pid)
+            let meta_bytes = read_private_bytes(&meta_path)?.ok_or_else(|| {
+                if matches!(mgr.inspect(serial), Ok(Some(_))) {
+                    CoreError::coded(
+                        "UNAUTHORIZED_RELEASE",
+                        format!("Lease for {serial:?} is not owned by this session."),
+                    )
+                } else {
+                    CoreError::coded("NOT_HELD", format!("No local mux lease held for {serial:?}."))
+                }
+            })?;
+            let meta: MuxLeaseSessionMeta = serde_json::from_slice(&meta_bytes).map_err(|_| {
+                CoreError::coded("CORRUPT_LEASE", "Corrupt local mux lease session metadata.")
+            })?;
+            if meta.owner_hash != owner_hash {
+                return Err(CoreError::coded(
+                    "UNAUTHORIZED_RELEASE",
+                    format!("Lease for {serial:?} is owned by a different session."),
+                ));
+            }
+            mgr.release_for_pid(serial, meta.owner_id)
                 .map_err(|e| CoreError::coded(e.code(), redactor.redact(&e.to_string())))?;
+            let _ = std::fs::remove_file(&meta_path);
             Ok(MuxLeaseReport {
                 ok: true,
                 authority: "local_mux_lease".to_string(),
@@ -283,7 +348,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 operation: op,
                 serial: serial.to_string(),
                 owner: Some(redactor.redact(owner_raw)),
-                fencing_token: Some(u64::from(pid)),
+                fencing_token: Some(u64::from(meta.owner_id)),
                 expires_at_ms: None,
                 lease_dir: Some(effective_dir.display().to_string()),
                 detail: "released local mux lease".to_string(),
@@ -295,10 +360,33 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("agent-android-mux");
+            let meta_bytes = read_private_bytes(&meta_path)?.ok_or_else(|| {
+                if matches!(mgr.inspect(serial), Ok(Some(_))) {
+                    CoreError::coded(
+                        "UNAUTHORIZED_RELEASE",
+                        format!("Lease for {serial:?} is not owned by this session."),
+                    )
+                } else {
+                    CoreError::coded("NOT_HELD", format!("No local mux lease held for {serial:?}."))
+                }
+            })?;
+            let mut meta: MuxLeaseSessionMeta =
+                serde_json::from_slice(&meta_bytes).map_err(|_| {
+                    CoreError::coded("CORRUPT_LEASE", "Corrupt local mux lease session metadata.")
+                })?;
+            if meta.owner_hash != owner_hash {
+                return Err(CoreError::coded(
+                    "UNAUTHORIZED_RELEASE",
+                    format!("Lease for {serial:?} is owned by a different session."),
+                ));
+            }
             let lease = mgr
-                .renew_for_pid(serial, pid)
+                .renew_for_pid(serial, meta.owner_id)
                 .map_err(|e| CoreError::coded(e.code(), redactor.redact(&e.to_string())))?;
             let expires_at_ms = lease.info().expires_at_ms;
+            meta.expires_at_ms = expires_at_ms;
+            let updated_bytes = serde_json::to_vec(&meta)?;
+            write_private_bytes(&meta_path, &updated_bytes)?;
             std::mem::forget(lease);
             Ok(MuxLeaseReport {
                 ok: true,
@@ -307,7 +395,7 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
                 operation: op,
                 serial: serial.to_string(),
                 owner: Some(redactor.redact(owner_raw)),
-                fencing_token: Some(u64::from(pid)),
+                fencing_token: Some(u64::from(meta.owner_id)),
                 expires_at_ms: Some(expires_at_ms),
                 lease_dir: Some(effective_dir.display().to_string()),
                 detail: "renewed local mux lease".to_string(),
@@ -315,6 +403,41 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
         }
         _ => unreachable!(),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MuxLeaseSessionMeta {
+    owner_hash: String,
+    owner_id: u32,
+    expires_at_ms: u64,
+}
+
+fn hash_mux_session_key(session_key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(session_key.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn session_owner_id(owner_hash: &str) -> u32 {
+    let b = owner_hash.as_bytes();
+    let mut acc: u32 = 0;
+    for chunk in b.chunks(4) {
+        let mut v = 0u32;
+        for &byte in chunk {
+            v = (v << 8) | u32::from(byte);
+        }
+        acc ^= v;
+    }
+    0x8000_0000 | (acc & 0x7FFF_FFFF).max(1)
+}
+
+fn mux_lease_session_meta_path(lease_dir: &Path, serial: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in serial.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    lease_dir.join(format!("{h:016x}.session.json"))
 }
 
 fn resolve_mux_lease_dir(
@@ -1013,13 +1136,20 @@ pub fn run_purchase_preflight(
         }
     }
 
-    let ledger = if let Some(path) = ledger_path {
+    let effective_ledger_path = if let Some(path) = ledger_path {
         if restrict_paths {
             let path_str = path.to_str().ok_or_else(|| {
                 CoreError::coded("UNSAFE_OUTPUT_PATH", "Ledger path must be valid UTF-8.")
             })?;
-            let _ = validate_mcp_output_path(path_str, runtime_dir, "")?;
+            Some(validate_mcp_output_path(path_str, runtime_dir, "")?)
+        } else {
+            Some(path.to_path_buf())
         }
+    } else {
+        None
+    };
+
+    let ledger = if let Some(ref path) = effective_ledger_path {
         match read_private_bytes(path)? {
             Some(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| {
@@ -1041,14 +1171,8 @@ pub fn run_purchase_preflight(
     if decision.allowed
         && allow_ledger_write
         && !dry_run
-        && let Some(path) = ledger_path
+        && let Some(ref path) = effective_ledger_path
     {
-        if restrict_paths {
-            let path_str = path.to_str().ok_or_else(|| {
-                CoreError::coded("UNSAFE_OUTPUT_PATH", "Ledger path must be valid UTF-8.")
-            })?;
-            let _ = validate_mcp_output_path(path_str, runtime_dir, "")?;
-        }
         let serialized = guard.ledger.to_text();
         write_private_bytes(path, serialized.as_bytes())?;
     }

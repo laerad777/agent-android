@@ -406,7 +406,7 @@ mod tests {
     };
 
     #[test]
-    fn all_40_tools_validate_cleanly_across_all_four_schema_profiles() {
+    fn all_47_tools_validate_cleanly_across_all_four_schema_profiles() {
         for profile in [
             SchemaProfile::StrictMcp,
             SchemaProfile::Gemini,

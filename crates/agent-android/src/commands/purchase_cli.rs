@@ -226,7 +226,7 @@ pub fn run_purchase(cmd: &PurchaseCommand, runtime_dir: &Path) -> CoreResult<Val
                 runtime_dir,
                 *dry_run,
                 ledger.is_some(),
-                false,
+                true,
             )?;
             if out.get("allowed").and_then(Value::as_bool) != Some(true) {
                 return Err(CoreError::policy_with_details(
@@ -297,17 +297,35 @@ pub fn run_purchase(cmd: &PurchaseCommand, runtime_dir: &Path) -> CoreResult<Val
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let qty = obj.get("qty").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let qty_u64 = obj.get("qty").and_then(Value::as_u64).ok_or_else(|| {
+                CoreError::coded(
+                    "INVALID_PARAMS",
+                    "purchase attest requires explicit integer 'qty'.",
+                )
+            })?;
+            let qty = u32::try_from(qty_u64).map_err(|_| {
+                CoreError::coded("INVALID_PARAMS", "purchase attest 'qty' is out of range.")
+            })?;
             let target_pay_krw = obj
                 .get("target_pay_krw")
                 .and_then(Value::as_i64)
                 .map(i128::from)
-                .unwrap_or(0);
+                .ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "purchase attest requires explicit integer 'target_pay_krw'.",
+                    )
+                })?;
             let actual_pay_button_krw = obj
                 .get("actual_pay_button_krw")
                 .and_then(Value::as_i64)
                 .map(i128::from)
-                .unwrap_or(0);
+                .ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "purchase attest requires explicit integer 'actual_pay_button_krw'.",
+                    )
+                })?;
             let has_safe_phone_number = obj
                 .get("has_safe_phone_number")
                 .and_then(Value::as_bool)

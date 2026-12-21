@@ -185,4 +185,67 @@ fn purchase_classify_ui_and_attest_work_offline() {
         .output()
         .unwrap();
     assert_eq!(att.status.code(), Some(3));
+
+    // Ledger outside runtime_dir is rejected with UNSAFE_OUTPUT_PATH
+    let bad_ledger = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args([
+            "purchase",
+            "preflight",
+            "--ledger",
+            "../escape.ledger",
+            "--target-won",
+            "149000",
+            "--ui-pay-won",
+            "149000",
+            "--buyer-id",
+            "owner",
+            "--device-serial",
+            "S21-SYNTH",
+            "--safe-number-checked",
+            "--selected-option",
+            "Black",
+            "--expected-option",
+            "Black",
+            "--campaign-id",
+            "camp-287",
+            "--sku-option",
+            "sku-black",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ledger.status.code(), Some(3));
+    let bad_ledger_val: Value = serde_json::from_slice(&bad_ledger.stdout).unwrap();
+    assert_eq!(bad_ledger_val["error"], "UNSAFE_OUTPUT_PATH");
+
+    // Attest with missing/non-integer amounts is rejected with INVALID_PARAMS (no silent 0 default)
+    let bad_att_file = tmp.path().join("bad_att.json");
+    std::fs::write(
+        &bad_att_file,
+        json!({
+            "buyer_id": "owner_1",
+            "assigned_ids": ["owner_1"],
+            "product": "Phone",
+            "option": "Black",
+            "qty": 1,
+            "has_safe_phone_number": true,
+            "random_address_verified": true,
+            "card_last4": "1234"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_att = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args([
+            "purchase",
+            "attest",
+            "--attestation-json",
+            bad_att_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_att.status.success());
+    let bad_att_val: Value = serde_json::from_slice(&bad_att.stdout).unwrap();
+    assert_eq!(bad_att_val["error"], "INVALID_PARAMS");
 }

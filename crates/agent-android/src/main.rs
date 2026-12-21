@@ -1346,7 +1346,30 @@ async fn run_cli(mut cli: Cli) -> i32 {
         if let Err(err) = enforce_cli_local_control(&cli) {
             return finish_result("mux", Err(err), &cli);
         }
-        let res = commands::mux_cli::run_mux(command, &rt_dir, sess_key.as_deref(), cli.mock);
+        let res = match command {
+            commands::mux_cli::MuxCommand::Lease {
+                action,
+                serial,
+                owner,
+                ttl_ms,
+                lease_dir,
+            } => {
+                let client = build_client(&cli, &rt_dir);
+                client
+                    .mux_lease_op(
+                        action,
+                        serial,
+                        owner.as_deref(),
+                        *ttl_ms,
+                        lease_dir.as_deref(),
+                        sess_key.as_deref(),
+                        cli.mock,
+                        true,
+                    )
+                    .and_then(|report| Ok(serde_json::to_value(report)?))
+            }
+            _ => commands::mux_cli::run_mux(command, &rt_dir, sess_key.as_deref(), cli.mock),
+        };
         return finish_result("mux", res, &cli);
     }
     if let Commands::Screen { ref command } = cli.command {

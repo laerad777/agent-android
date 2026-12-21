@@ -1843,6 +1843,29 @@ impl AndroidClient {
                     "event_count": events.len(),
                 }));
             }
+            let guard_serial = match serial {
+                Some(s) => s.trim().to_string(),
+                None => self.effective_quarantine_serial(None),
+            };
+            let mut guard_screen = super::verified_screen_context(&fg_pkgs);
+            if !self.policy.strict_block && !guard_screen.package.trim().is_empty() {
+                guard_screen.package = "com.android.policy_exempt".to_string();
+            }
+            let guard_action = if let Some(ev) = events.first() {
+                if ev.kind == INPUT_FAST_KIND_TOUCH {
+                    android_execution_kernel::replay::ActionKind::Tap {
+                        x: ev.x.round() as i32,
+                        y: ev.y.round() as i32,
+                    }
+                } else {
+                    android_execution_kernel::replay::ActionKind::KeyPress {
+                        key: format!("input_fast:n={}", events.len()),
+                    }
+                }
+            } else {
+                android_execution_kernel::replay::ActionKind::KeyPress { key: String::new() }
+            };
+            self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
             let send_res = self
                 .backend
                 .send_input_fast_events(events, target_opt)
@@ -2245,6 +2268,49 @@ impl AndroidClient {
                 }));
             }
 
+            let guard_serial = match serial {
+                Some(s) => s.trim().to_string(),
+                None => self.effective_quarantine_serial(None),
+            };
+            let mut guard_screen = super::verified_screen_context(&fg_pkgs);
+            if !self.policy.strict_block && !guard_screen.package.trim().is_empty() {
+                guard_screen.package = "com.android.policy_exempt".to_string();
+            }
+            let guard_action = match act.as_str() {
+                "abs_touch" | "tap" => {
+                    if let Some((x, y)) = abs_xy {
+                        android_execution_kernel::replay::ActionKind::Tap {
+                            x: i32::from(x),
+                            y: i32::from(y),
+                        }
+                    } else {
+                        android_execution_kernel::replay::ActionKind::Tap { x: -1, y: -1 }
+                    }
+                }
+                "key" => {
+                    let chord_bytes: Vec<u8> =
+                        key_chords.iter().flat_map(|&(m, u)| [m, u]).collect();
+                    android_execution_kernel::replay::ActionKind::KeyPress {
+                        key: format!(
+                            "otg_key:{:016x}:n={}",
+                            super::fnv64_meta(&chord_bytes),
+                            key_chords.len()
+                        ),
+                    }
+                }
+                "mouse" => android_execution_kernel::replay::ActionKind::Scroll {
+                    dx: i32::from(dx),
+                    dy: i32::from(dy),
+                },
+                "start_accessory" => android_execution_kernel::replay::ActionKind::KeyPress {
+                    key: "otg_start_accessory".to_string(),
+                },
+                _ => android_execution_kernel::replay::ActionKind::KeyPress {
+                    key: String::new(),
+                },
+            };
+            self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
+
             let act_owned = act.clone();
             let pool_arc = Arc::clone(&self.aoa_pool);
             let pool_key = target_opt.unwrap_or("default").to_string();
@@ -2535,7 +2601,8 @@ impl AndroidClient {
             owner,
             ttl_ms,
             lease_dir,
-            runtime_dir: self.control_lock.directory(),
+            runtime_dir: &self.runtime_dir,
+            control_dir: Some(self.control_lock.directory()),
             session_key,
             mock,
             restrict_paths,
@@ -2565,10 +2632,67 @@ impl AndroidClient {
                 guards.remove(&evict_key);
             }
         }
-        let guard = guards.entry(dev.to_string()).or_insert_with(|| {
-            android_execution_kernel::replay::ActionGuard::new(config.unwrap_or_default())
+        let state = guards.entry(dev.to_string()).or_insert_with(|| {
+            super::DeviceActionGuardState::new(config.unwrap_or_default())
         });
-        let dec = guard.process(event, screen);
+        let dec = state.guard.process(event, screen);
+        state.next_seq = state.next_seq.max(event.sequence.saturating_add(1));
+        state.last_ts_ms = state.last_ts_ms.max(event.timestamp_ms);
+        if dec.is_allowed() {
+            Ok(())
+        } else {
+            let redactor = android_core_platform::Redactor::new();
+            let joined = dec
+                .reasons()
+                .iter()
+                .map(|r| r.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(CoreError::policy(
+                "ACTION_GUARD_BLOCKED",
+                redactor.redact(&joined),
+            ))
+        }
+    }
+
+    /// Fence an authorized route action using per-device monotonic sequence/timestamp state
+    /// and live-observed `ScreenContext` (never caller-owned screen/identity).
+    pub(super) fn fence_device_action_auto(
+        &self,
+        serial: &str,
+        action: android_execution_kernel::replay::ActionKind,
+        screen: &android_execution_kernel::replay::ScreenContext,
+    ) -> CoreResult<()> {
+        self.estop.check_fast()?;
+        let dev = serial.trim();
+        if dev.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Explicit device serial is required for per-device action guard fencing.",
+            ));
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+        const MAX_TRACKED_DEVICES: usize = 64;
+        if !guards.contains_key(dev) && guards.len() >= MAX_TRACKED_DEVICES {
+            if let Some(evict_key) = guards.keys().next().cloned() {
+                guards.remove(&evict_key);
+            }
+        }
+        let state = guards.entry(dev.to_string()).or_insert_with(|| {
+            let mut cfg = android_execution_kernel::replay::GuardConfig::default();
+            cfg.sequence.max_timestamp_gap_ms = None;
+            super::DeviceActionGuardState::new(cfg)
+        });
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        let ts_ms = now_ms.max(state.last_ts_ms.saturating_add(1));
+        state.last_ts_ms = ts_ms;
+        let event = android_execution_kernel::replay::ActionEvent::new(seq, ts_ms, action);
+        let dec = state.guard.process(&event, screen);
         if dec.is_allowed() {
             Ok(())
         } else {

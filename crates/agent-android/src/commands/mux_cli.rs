@@ -7,7 +7,9 @@ use agent_android_adb_mux::{BreakerConfig, DeviceHealthBreaker};
 use agent_android_core::safety_wiring::{
     MuxLeaseRequest, MuxSimulateParams, mux_lease_op, run_mux_bench, run_mux_simulation,
 };
-use agent_android_core::{CoreError, CoreResult, write_private_bytes};
+use agent_android_core::{
+    CoreError, CoreResult, validate_mcp_output_path, write_private_bytes,
+};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
@@ -99,6 +101,14 @@ pub fn run_mux(
             ttl_ms,
             audit,
         } => {
+            let confined_audit = if let Some(path) = audit {
+                let path_str = path.to_str().ok_or_else(|| {
+                    CoreError::coded("UNSAFE_OUTPUT_PATH", "Audit path must be valid UTF-8.")
+                })?;
+                Some(validate_mcp_output_path(path_str, runtime_dir, "")?)
+            } else {
+                None
+            };
             let devs = parse_devices(devices);
             let mut out = run_mux_simulation(&MuxSimulateParams {
                 devices: devs,
@@ -108,9 +118,9 @@ pub fn run_mux(
                 cooldown_ms: *cooldown_ms,
                 failure_threshold: *failure_threshold,
                 ttl_ms: *ttl_ms,
-                include_audit: audit.is_some(),
+                include_audit: confined_audit.is_some(),
             })?;
-            if let Some(path) = audit {
+            if let Some(ref path) = confined_audit {
                 let mut lines = String::new();
                 if let Some(arr) = out.get("audit").and_then(Value::as_array) {
                     for entry in arr {
@@ -136,12 +146,20 @@ pub fn run_mux(
             ttl_ms,
             stale_every,
         } => {
+            let confined_lease_dir = if let Some(path) = lease_dir {
+                let path_str = path.to_str().ok_or_else(|| {
+                    CoreError::coded("UNSAFE_OUTPUT_PATH", "Lease dir must be valid UTF-8.")
+                })?;
+                Some(validate_mcp_output_path(path_str, runtime_dir, "")?)
+            } else {
+                None
+            };
             let devs = parse_devices(devices);
             run_mux_bench(
                 &devs,
                 *tasks,
                 *seed,
-                lease_dir.as_deref(),
+                confined_lease_dir.as_deref(),
                 *ttl_ms,
                 *stale_every,
             )
@@ -160,9 +178,10 @@ pub fn run_mux(
                 ttl_ms: *ttl_ms,
                 lease_dir: lease_dir.as_deref(),
                 runtime_dir,
+                control_dir: None,
                 session_key,
                 mock,
-                restrict_paths: false,
+                restrict_paths: true,
             })?;
             Ok(serde_json::to_value(report)?)
         }
