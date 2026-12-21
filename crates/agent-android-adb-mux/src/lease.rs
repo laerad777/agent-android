@@ -1076,15 +1076,17 @@ impl Drop for GuardFile {
     }
 }
 
+#[cfg(windows)]
 fn is_guard_contention(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::AlreadyExists {
-        return true;
-    }
-    #[cfg(windows)]
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    false
+    matches!(
+        err.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+    )
+}
+
+#[cfg(not(windows))]
+fn is_guard_contention(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::AlreadyExists
 }
 
 fn encode_serial(serial: &str) -> Result<String, LeaseError> {

@@ -585,6 +585,7 @@ pub struct AndroidClient {
         android_ilux_cutover::runtime::IluxRuntime,
         android_ilux_cutover::runtime::RuntimeConfigError,
     >,
+    device_action_guards: Arc<Mutex<HashMap<String, android_execution_kernel::replay::ActionGuard>>>,
     #[cfg(test)]
     skip_lineage_check_for_test: bool,
 }
@@ -751,6 +752,7 @@ impl AndroidClient {
             approval_broker,
             aoa_pool: Arc::new(Mutex::new(HashMap::new())),
             ilux_runtime: android_ilux_cutover::runtime::IluxRuntime::from_env(),
+            device_action_guards: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             skip_lineage_check_for_test: false,
         }

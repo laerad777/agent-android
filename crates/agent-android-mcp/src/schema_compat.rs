@@ -414,7 +414,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let catalog = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(catalog.len(), 41);
+            assert_eq!(catalog.len(), 47);
             assert!(!catalog.iter().any(|t| t.name.ends_with("resume")));
             assert!(!catalog.iter().any(|t| t.name.ends_with("estop_clear")));
             assert!(!catalog.iter().any(|t| t.name.ends_with("quarantine_clear")));

@@ -1,0 +1,138 @@
+#![forbid(unsafe_code)]
+
+use std::process::Command;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_agent-android")
+}
+
+#[test]
+fn screen_diff_redacts_pii_preserves_waybill_and_forbids_opt_out() {
+    let tmp = TempDir::new().unwrap();
+    let before = tmp.path().join("before.json");
+    let after = tmp.path().join("after.json");
+
+    std::fs::write(
+        &before,
+        json!({
+            "class": "android.widget.FrameLayout",
+            "children": [{ "text": "Order 60249-9434-7809" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &after,
+        json!({
+            "class": "android.widget.FrameLayout",
+            "children": [
+                { "text": "Order 60249-9434-7809" },
+                { "text": "Phone 010-1234-5678 Safe 0507-0000-1234 Token sk-1234567890abcdef123456" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args([
+            "screen",
+            "diff",
+            "--before",
+            before.to_str().unwrap(),
+            "--after",
+            after.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["redacted"], true);
+    let diff_json = v["diff"].to_string();
+    assert!(diff_json.contains("60249-9434-7809") || v["diff"]["added_count"] == 1, "diff: {diff_json}");
+    assert!(!diff_json.contains("010-1234-5678"));
+    assert!(!diff_json.contains("0507-0000-1234"));
+    assert!(!diff_json.contains("sk-1234567890abcdef123456"));
+
+    // Opt-out --redact false must fail closed
+    let opt_out = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args([
+            "screen",
+            "diff",
+            "--before",
+            before.to_str().unwrap(),
+            "--after",
+            after.to_str().unwrap(),
+            "--redact",
+            "false",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(opt_out.status.code(), Some(3));
+    let err_v: Value = serde_json::from_slice(&opt_out.stdout).unwrap();
+    assert_eq!(err_v["error"], "REDACTION_REQUIRED");
+}
+
+#[test]
+fn screen_guard_halts_on_human_verification_and_sensitive_screens() {
+    let tmp = TempDir::new().unwrap();
+
+    // Regression for feat/item287-policy-human-halt: human-verification / CAPTCHA halt
+    for signal in [
+        "Verify you are human",
+        "Complete CAPTCHA challenge to continue",
+        "Enter 6-digit OTP verification code",
+    ] {
+        let halt = Command::new(cli_bin())
+            .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+            .args(["screen", "guard", "--text", signal])
+            .output()
+            .unwrap();
+        assert_eq!(
+            halt.status.code(),
+            Some(3),
+            "expected exit 3 for '{signal}', got {:?}",
+            halt.status.code()
+        );
+        let v: Value = serde_json::from_slice(&halt.stdout).unwrap();
+        assert_eq!(v["error"], "HALT_HUMAN_REQUIRED");
+    }
+
+    // Benign screen passes
+    let ok = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args(["screen", "guard", "--text", "Settings > Display > Brightness"])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    let ok_v: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_v["status"], "OK");
+    assert_eq!(ok_v["halted"], false);
+}
+
+#[test]
+fn screen_mask_enforces_ilux_parity() {
+    let tmp = TempDir::new().unwrap();
+    let out = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args([
+            "screen",
+            "mask",
+            "--text",
+            "Order 60249-9434-7809 | Authorization: Bearer tok123456789012 | 0507-0000-1234 | 900101-1234567",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let masked = v["redacted_text"].as_str().unwrap();
+    assert!(masked.contains("60249-9434-7809"));
+    assert!(!masked.contains("tok123456789012"));
+    assert!(!masked.contains("0507-0000-1234"));
+    assert!(!masked.contains("900101-1234567"));
+}

@@ -2509,6 +2509,82 @@ impl AndroidClient {
             "dnd_restored": dnd_restored,
         })
     }
+
+    /// Route `mux lease <status|acquire|release|renew>` through the single effective lease authority
+    /// (`IluxRuntime` when `ILUX_CORE_MODE=primary`, or `AdbLeaseManager` in `off`/`shadow`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mux_lease_op(
+        &self,
+        operation: &str,
+        serial: &str,
+        owner: Option<&str>,
+        ttl_ms: u64,
+        lease_dir: Option<&Path>,
+        session_key: Option<&str>,
+        mock: bool,
+        restrict_paths: bool,
+    ) -> CoreResult<crate::safety_wiring::MuxLeaseReport> {
+        let op = operation.trim().to_ascii_lowercase();
+        if matches!(op.as_str(), "acquire" | "release" | "renew") {
+            self.estop.check_fast()?;
+            self.enforce_control_enabled_and_not_paused(&format!("mux_lease:{op}"))?;
+        }
+        crate::safety_wiring::mux_lease_op(crate::safety_wiring::MuxLeaseRequest {
+            operation: &op,
+            serial,
+            owner,
+            ttl_ms,
+            lease_dir,
+            runtime_dir: self.control_lock.directory(),
+            session_key,
+            mock,
+            restrict_paths,
+        })
+    }
+
+    /// Fence a candidate action with per-device bounded `ActionGuard` state before transport.
+    pub fn fence_device_action(
+        &self,
+        serial: &str,
+        event: &android_execution_kernel::replay::ActionEvent,
+        screen: &android_execution_kernel::replay::ScreenContext,
+        config: Option<android_execution_kernel::replay::GuardConfig>,
+    ) -> CoreResult<()> {
+        self.estop.check_fast()?;
+        let dev = serial.trim();
+        if dev.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Explicit device serial is required for per-device action guard fencing.",
+            ));
+        }
+        let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+        const MAX_TRACKED_DEVICES: usize = 64;
+        if !guards.contains_key(dev) && guards.len() >= MAX_TRACKED_DEVICES {
+            if let Some(evict_key) = guards.keys().next().cloned() {
+                guards.remove(&evict_key);
+            }
+        }
+        let guard = guards.entry(dev.to_string()).or_insert_with(|| {
+            android_execution_kernel::replay::ActionGuard::new(config.unwrap_or_default())
+        });
+        let dec = guard.process(event, screen);
+        if dec.is_allowed() {
+            Ok(())
+        } else {
+            let redactor = android_core_platform::Redactor::new();
+            let joined = dec
+                .reasons()
+                .iter()
+                .map(|r| r.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(CoreError::policy(
+                "ACTION_GUARD_BLOCKED",
+                redactor.redact(&joined),
+            ))
+        }
+    }
 }
 
 fn execute_aoa_hid_action<T: AoaControlTransport>(

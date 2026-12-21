@@ -63,10 +63,14 @@ dependencies = [
 name = "agent-android"
 version = "0.9.6"
 dependencies = [
+ "agent-android-adb-mux",
  "agent-android-core",
  "agent-android-mcp",
  "agent-android-protocol",
+ "agent-android-screen-diff",
  "agent-android-vision",
+ "android-core-platform",
+ "android-execution-kernel",
  "android-ilux-cutover",
  "anyhow",
  "base64 0.22.1",
@@ -82,11 +86,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-android-adb-mux"
+version = "0.1.0"
+dependencies = [
+ "android-core-platform",
+]
+
+[[package]]
 name = "agent-android-core"
 version = "0.9.6"
 dependencies = [
+ "agent-android-adb-mux",
  "agent-android-protocol",
+ "agent-android-screen-diff",
  "agent-android-vision",
+ "android-core-platform",
+ "android-execution-kernel",
  "android-ilux-cutover",
  "async-trait",
  "base64 0.22.1",
@@ -115,9 +130,13 @@ dependencies = [
 name = "agent-android-mcp"
 version = "0.9.6"
 dependencies = [
+ "agent-android-adb-mux",
  "agent-android-core",
  "agent-android-protocol",
+ "agent-android-screen-diff",
  "agent-android-vision",
+ "android-core-platform",
+ "android-execution-kernel",
  "base64 0.22.1",
  "image",
  "schemars",
@@ -170,6 +189,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-android-screen-diff"
+version = "0.1.0"
+dependencies = [
+ "android-core-platform",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "agent-android-vision"
 version = "0.9.6"
 dependencies = [
@@ -199,8 +226,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "android-core-platform"
+version = "0.1.0"
+
+[[package]]
+name = "android-execution-kernel"
+version = "0.1.0"
+dependencies = [
+ "android-core-platform",
+]
+
+[[package]]
 name = "android-ilux-cutover"
 version = "0.1.0"
+dependencies = [
+ "android-core-platform",
+]
 
 [[package]]
 name = "android_system_properties"
