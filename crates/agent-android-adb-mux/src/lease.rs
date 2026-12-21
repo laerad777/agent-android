@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -5,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ClockSource;
@@ -456,6 +457,8 @@ impl AdbLeaseManager {
         self.observe_clock(now_ms)?;
 
         fs::create_dir_all(&self.root)?;
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for attempt in 0..MAX_ACQUIRE_ATTEMPTS {
             let (attempt_sys, attempt_ms, attempt_expires) = if attempt == 0 {
                 (now_system, now_ms, expires_at_ms)
@@ -498,6 +501,8 @@ impl AdbLeaseManager {
         let path = self.lock_path(serial)?;
         let now_ms = self.now_ms();
         self.observe_clock(now_ms)?;
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.inspect_raw(&path, serial)
     }
 
@@ -507,6 +512,8 @@ impl AdbLeaseManager {
         let path = self.lock_path(serial)?;
         let now_ms = self.now_ms();
         self.observe_clock(now_ms)?;
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = self.reclaim_stale_inner(serial, &path)?;
         self.inspect_raw(&path, serial)
     }
@@ -526,6 +533,8 @@ impl AdbLeaseManager {
             if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
                 continue;
             }
+            let path_lock = path_mutex(&path);
+            let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(snapshot) = read_regular_snapshot(&path)? else {
                 continue;
             };
@@ -557,6 +566,8 @@ impl AdbLeaseManager {
             if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
                 continue;
             }
+            let path_lock = path_mutex(&path);
+            let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(snapshot) = read_regular_snapshot(&path)? else {
                 continue;
             };
@@ -594,6 +605,8 @@ impl AdbLeaseManager {
         let path = self.lock_path(serial)?;
         let now_ms = self.now_ms();
         self.observe_clock(now_ms)?;
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.reclaim_stale_inner(serial, &path)
     }
 
@@ -675,6 +688,8 @@ impl AdbLeaseManager {
                 serial: lease.serial.clone(),
             });
         }
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _guard = self.acquire_guard(&lease.serial, &path)?;
         let Some(snapshot) = read_regular_snapshot(&path)? else {
             return Err(LeaseError::LeaseLost {
@@ -715,6 +730,8 @@ impl AdbLeaseManager {
         let expires_at_ms = compute_deadline(now_ms, ttl_ms)?;
         self.observe_clock(now_ms)?;
 
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _guard = self.acquire_guard(serial, &path)?;
         let Some(snapshot) = read_regular_snapshot(&path)? else {
             return Err(LeaseError::NotHeld {
@@ -801,6 +818,8 @@ impl AdbLeaseManager {
                 serial: lease.serial.clone(),
             });
         }
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if read_regular_snapshot(&path)?.is_none() {
             return Ok(false);
         }
@@ -842,6 +861,8 @@ impl AdbLeaseManager {
         let now_ms = self.now_ms();
         self.observe_clock(now_ms)?;
 
+        let path_lock = path_mutex(&path);
+        let _path_guard = path_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _guard = self.acquire_guard(serial, &path)?;
         let Some(snapshot) = read_regular_snapshot(&path)? else {
             return Err(LeaseError::NotHeld {
@@ -923,6 +944,8 @@ impl AdbLeaseManager {
         now_ms: u64,
         expires_at_ms: u64,
     ) -> Result<Option<Lease>, LeaseError> {
+        let token = generate_token(serial, now_ms);
+        let encoded = encode_lock_payload(serial, pid, &token, now_ms, expires_at_ms);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         let mut file = match options.open(path) {
@@ -935,8 +958,6 @@ impl AdbLeaseManager {
             }
             Err(err) => return Err(err.into()),
         };
-        let token = generate_token(serial, now_ms);
-        let encoded = encode_lock_payload(serial, pid, &token, now_ms, expires_at_ms);
         if let Err(err) = file.write_all(encoded.as_bytes()) {
             drop(file);
             let _ = fs::remove_file(path);
@@ -1087,6 +1108,24 @@ fn is_guard_contention(err: &io::Error) -> bool {
 #[cfg(not(windows))]
 fn is_guard_contention(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::AlreadyExists
+}
+
+/// Process-wide per-lock-path mutex so in-process threads never hold
+/// overlapping open file handles across deletes, renames, or `create_new`.
+fn path_mutex(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > 64 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 fn encode_serial(serial: &str) -> Result<String, LeaseError> {
