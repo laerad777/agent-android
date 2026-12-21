@@ -329,16 +329,29 @@ fn static_zero_panic_no_unsafe_no_float_no_deps_gate() {
     );
 
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
-    for forbidden_section in [
-        "[dependencies]",
-        "[dev-dependencies]",
-        "[build-dependencies]",
-    ] {
+    for forbidden_section in ["[dev-dependencies]", "[build-dependencies]"] {
         assert!(
             !cargo_toml.contains(forbidden_section),
             "android-ilux-cutover must remain 0-external-deps; found {forbidden_section}"
         );
     }
+    let mut in_deps = false;
+    let mut dep_lines = Vec::new();
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if in_deps && !line.is_empty() && !line.starts_with('#') {
+            dep_lines.push(line.to_string());
+        }
+    }
+    assert_eq!(
+        dep_lines,
+        vec!["android-core-platform.workspace = true".to_string()],
+        "android-ilux-cutover may depend solely on internal android-core-platform; found {dep_lines:?}"
+    );
 
     let prod_files = [
         "lib.rs",

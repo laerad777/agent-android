@@ -18,6 +18,7 @@ onnx = ["agent-android-vision/onnx"]
 [dependencies]
 agent-android-protocol.workspace = true
 agent-android-vision.workspace = true
+android-core-platform.workspace = true
 android-ilux-cutover.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
