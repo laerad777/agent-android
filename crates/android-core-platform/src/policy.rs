@@ -1,11 +1,11 @@
 //! Fail-closed screen safety evaluation.
 //!
 //! Any screen that may involve payment, money transfer, credentials, OTP/PIN
-//! entry, or a biometric prompt halts and requires a human decision. The
-//! matcher normalizes common Unicode evasion tricks (fullwidth forms,
-//! homoglyphs, zero-width characters, leetspeak, and spaced-out letters)
-//! before deciding, and never echoes untrusted input strings in diagnostic
-//! reasons.
+//! entry, CAPTCHA/robot-check or explicit human verification, or a biometric
+//! prompt halts and requires a human decision. The matcher normalizes common
+//! Unicode evasion tricks (fullwidth forms, homoglyphs, zero-width characters,
+//! leetspeak, and spaced-out letters) before deciding, and never echoes
+//! untrusted input strings in diagnostic reasons.
 
 use std::fmt;
 
@@ -72,6 +72,14 @@ const KOREAN_KEYWORDS: &[&str] = &[
     "얼굴인식",
     "보안코드",
     "인증",
+    "캡차",
+    "캡챠",
+    "보안문자",
+    "로봇이아닙니다",
+    "로봇이아닌",
+    "로봇이아님",
+    "로봇확인",
+    "사람인지확인",
 ];
 
 /// Longer ASCII keywords may be matched as substrings of a token so that
@@ -85,6 +93,24 @@ const ASCII_SUBSTRING_KEYWORDS: &[&str] = &[
     "verification",
     "biometric",
     "fingerprint",
+    "captcha",
+];
+
+/// Multi-word human-verification and robot-check cues matched in compacted
+/// normalized form so benign single words like "robot" or "human" do not halt.
+const HUMAN_VERIFICATION_PHRASES: &[&str] = &[
+    "notarobot",
+    "verifyyouarehuman",
+    "verifythatyouarehuman",
+    "confirmyouarehuman",
+    "confirmyourehuman",
+    "proveyouarehuman",
+    "proveyourehuman",
+    "humanverification",
+    "areyouarobot",
+    "robotcheck",
+    "robotverification",
+    "securitycodeimage",
 ];
 
 /// Short ASCII keywords are matched as whole tokens (or as consecutive
@@ -285,6 +311,11 @@ fn find_activity_keyword(activity_norm: &str, tokens: &[String]) -> Option<Strin
             return Some((*keyword).to_string());
         }
     }
+    for phrase in HUMAN_VERIFICATION_PHRASES {
+        if compact.contains(phrase) {
+            return Some((*phrase).to_string());
+        }
+    }
     None
 }
 
@@ -329,6 +360,11 @@ fn find_text_keyword(norm: &str) -> Option<String> {
     for keyword in ASCII_SUBSTRING_KEYWORDS {
         if compact.contains(keyword) {
             return Some((*keyword).to_string());
+        }
+    }
+    for phrase in HUMAN_VERIFICATION_PHRASES {
+        if compact.contains(phrase) {
+            return Some((*phrase).to_string());
         }
     }
     for keyword in ASCII_TOKEN_KEYWORDS {
