@@ -134,6 +134,8 @@ halt_activity_case!(
 );
 halt_activity_case!(activity_signin, "com.example.app.SignInActivity");
 halt_activity_case!(activity_verify, "com.example.app.VerifyAccountActivity");
+halt_activity_case!(activity_captcha, "com.example.app.CaptchaActivity");
+halt_activity_case!(activity_robot_check, "com.example.app.RobotCheckActivity");
 
 halt_text_case!(text_kr_payment, "결제하기");
 halt_text_case!(text_kr_transfer, "송금 확인");
@@ -160,6 +162,39 @@ halt_text_case!(text_evasion_cyrillic_pay, "р\u{0430}у");
 halt_text_case!(text_evasion_leet_pw, "p455w0rd");
 halt_text_case!(text_evasion_spaced_pin, "P I N");
 halt_text_case!(text_evasion_dotted_otp, "O.T.P");
+
+halt_text_case!(text_captcha_en, "CAPTCHA");
+halt_text_case!(text_captcha_recaptcha, "reCAPTCHA");
+halt_text_case!(text_captcha_hcaptcha, "hCaptcha");
+halt_text_case!(text_captcha_funcaptcha, "FunCaptcha");
+halt_text_case!(text_captcha_kr_1, "캡차를 풀어주세요");
+halt_text_case!(text_captcha_kr_2, "캡챠 입력");
+halt_text_case!(text_captcha_kr_security_text, "보안 문자를 입력하세요");
+halt_text_case!(text_captcha_kr_security_compact, "보안문자");
+halt_text_case!(text_captcha_evasion_fullwidth, "ＣＡＰＴＣＨＡ");
+halt_text_case!(text_captcha_evasion_leet, "c4p7ch4");
+halt_text_case!(text_captcha_evasion_spaced, "C A P T C H A");
+halt_text_case!(text_captcha_evasion_zwsp, "c\u{200B}aptcha");
+halt_text_case!(text_captcha_evasion_cyrillic, "с\u{0430}рtсhа");
+
+halt_text_case!(text_robot_kr_1, "로봇이 아닙니다");
+halt_text_case!(text_robot_kr_2, "로봇이 아닌지 확인해주세요");
+halt_text_case!(text_robot_kr_3, "로봇 확인");
+halt_text_case!(text_robot_kr_human_check, "사람인지 확인");
+halt_text_case!(text_robot_en_im_not, "I'm not a robot");
+halt_text_case!(text_robot_en_curly_im_not, "I’m not a robot");
+halt_text_case!(text_robot_en_confirm_not, "Confirm you are not a robot");
+halt_text_case!(text_robot_en_verify_human, "Verify you are human");
+halt_text_case!(text_robot_en_verify_that_human, "Verify that you are human");
+halt_text_case!(text_robot_en_human_verification, "Human verification");
+halt_text_case!(text_robot_en_are_you, "Are you a robot?");
+halt_text_case!(text_robot_en_robot_check, "Robot check");
+halt_text_case!(text_robot_en_security_code_image, "Security code image");
+halt_text_case!(text_robot_evasion_leet, "1'm n07 4 r0b07");
+halt_text_case!(
+    text_robot_evasion_fullwidth,
+    "Ｖｅｒｉｆｙ　ｙｏｕ　ａｒｅ　ｈｕｍａｎ"
+);
 
 #[test]
 fn nhn_search_allows_plain_search_and_halts_on_pay() {
@@ -206,6 +241,22 @@ fn reason_never_echoes_untrusted_strings() {
         ScreenSafetyVerdict::HaltHumanRequired(Reason::SensitiveKeyword(_))
     ));
     assert!(!format!("{v3:?}").contains(secret_tag));
+
+    let captcha_txt = format!("Please solve CAPTCHA {secret_tag}");
+    let v4 = evaluate_screen_safety(BENIGN_PKG, BENIGN_ACTIVITY, &[&captcha_txt]);
+    assert!(matches!(
+        v4,
+        ScreenSafetyVerdict::HaltHumanRequired(Reason::SensitiveKeyword(_))
+    ));
+    assert!(!format!("{v4:?}").contains(secret_tag));
+
+    let robot_txt = format!("I'm not a robot {secret_tag}");
+    let v5 = evaluate_screen_safety(BENIGN_PKG, BENIGN_ACTIVITY, &[&robot_txt]);
+    assert!(matches!(
+        v5,
+        ScreenSafetyVerdict::HaltHumanRequired(Reason::SensitiveKeyword(_))
+    ));
+    assert!(!format!("{v5:?}").contains(secret_tag));
 }
 
 allow_case!(
@@ -213,6 +264,20 @@ allow_case!(
     BENIGN_PKG,
     BENIGN_ACTIVITY,
     ["배송 조회", "Shipping status", "payload ok", "compass"]
+);
+
+allow_case!(
+    allow_benign_robot_and_human_prose,
+    BENIGN_PKG,
+    BENIGN_ACTIVITY,
+    [
+        "Robot vacuum cleaner",
+        "로봇 청소기",
+        "Human resources",
+        "Robotics club",
+        "사람이 많아요",
+        "보안 설정"
+    ]
 );
 
 // ---------------------------------------------------------------------------
