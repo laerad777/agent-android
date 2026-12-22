@@ -1532,6 +1532,16 @@ impl McpServer {
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // The tool groups are shared by every session of this server.
+            "manage_workflows" => {
+                let op = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                !matches!(op.as_str(), "list" | "")
+            }
             _ => false,
         };
         if denied {
@@ -10350,5 +10360,142 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    fn mock_server(allow_control: bool, dir: &Path) -> McpServer {
+        let client = AndroidClient::mock(allow_control, false, false, None, Some(dir));
+        McpServer::new(Arc::new(client), "android_", None, SchemaProfile::Gemini)
+    }
+
+    fn result_text(res: &Value) -> &str {
+        res["content"][0]["text"].as_str().unwrap()
+    }
+
+    /// Every way to change the tool groups. The names are trimmed and matched in any case.
+    fn workflow_changes() -> Vec<Value> {
+        vec![
+            json!({ "action": "disable", "group": "safety" }),
+            json!({ "action": " DISABLE ", "groups": ["core", "input", "safety"] }),
+            json!({ "action": "enable", "group": "vision" }),
+            json!({ "action": "reset" }),
+            json!({ "action": "no_such_action" }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = tmp.path().join("daemon.sock");
+        let daemon_client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+        let daemon = tokio::spawn(agent_android_core::serve_ipc_until(
+            ep.clone(),
+            Arc::new(daemon_client),
+            std::future::pending::<()>(),
+        ));
+        for _ in 0..80 {
+            if agent_android_core::daemon_is_alive(&ep).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(agent_android_core::daemon_is_alive(&ep).await);
+
+        for srv in [
+            mock_server(false, tmp.path()),
+            // The daemon behind this one allows control.
+            mock_server(false, tmp.path()).with_daemon_endpoint(ep.clone()),
+        ] {
+            let all = srv.active_tools().len();
+            srv.workflows().disable(WorkflowGroup::Vision).unwrap();
+            let before = srv.active_tools().len();
+            assert!(before < all);
+            for args in workflow_changes() {
+                let res = srv.call_tool("android_manage_workflows", args.clone()).await;
+                assert_eq!(res["isError"], true, "{args}: {}", result_text(&res));
+                assert!(result_text(&res).contains("CONTROL_DISABLED"), "{args}");
+                let direct = srv.try_dispatch_via_daemon(&ep, "manage_workflows", &args).await;
+                assert_eq!(direct.unwrap().unwrap_err().code(), "CONTROL_DISABLED", "{args}");
+                assert_eq!(srv.active_tools().len(), before, "{args}");
+            }
+            for action in ["list", " LIST ", ""] {
+                let res = srv
+                    .call_tool("android_manage_workflows", json!({ "action": action }))
+                    .await;
+                assert_eq!(res["isError"], false, "{action:?}: {}", result_text(&res));
+            }
+        }
+        // The daemon has no such method, so there is nothing to reach around the server.
+        let err = call_ipc(&ep, "manage_workflows", json!({ "action": "reset" })).await;
+        assert!(err.is_err(), "{err:?}");
+        daemon.abort();
+    }
+
+    /// `POST /mcp` as `session`, or as a new one. Returns the session and the JSON-RPC result.
+    async fn post_mcp(port: u16, token: &str, session: &str, method: &str, params: Value) -> (String, Value) {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+        let header = if session.is_empty() {
+            String::new()
+        } else {
+            format!("Mcp-Session-Id: {session}\r\n")
+        };
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        let session = resp.lines().find_map(|l| l.strip_prefix("Mcp-Session-Id: ")).unwrap();
+        let (_, json) = resp.split_once("\r\n\r\n").unwrap();
+        let reply: Value = serde_json::from_str(json.trim()).unwrap();
+        (session.trim().to_string(), reply["result"].clone())
+    }
+
+    /// Two HTTP sessions on one server: the first turns off every tool group, the second looks.
+    /// Returns the tools the second one lost.
+    async fn tools_another_session_loses(allow_control: bool) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = Arc::new(mock_server(allow_control, tmp.path()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let http = tokio::spawn(serve_http_mcp_on_listener(srv, listener, "127.0.0.1", false));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let token = std::fs::read_to_string(tmp.path().join("mcp_http.token")).unwrap();
+        let token = token.trim();
+
+        let (one, _) = post_mcp(port, token, "", "initialize", json!({})).await;
+        let (two, _) = post_mcp(port, token, "", "initialize", json!({})).await;
+        assert_ne!(one, two);
+        let names = async || -> Vec<String> {
+            let (_, list) = post_mcp(port, token, &two, "tools/list", json!({})).await;
+            let tools = list["tools"].as_array().unwrap();
+            tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let before = names().await;
+        let groups = WorkflowGroup::ALL.map(WorkflowGroup::as_str);
+        let disable = json!({
+            "name": "android_manage_workflows",
+            "arguments": { "action": "disable", "groups": groups }
+        });
+        post_mcp(port, token, &one, "tools/call", disable).await;
+        let after = names().await;
+
+        for (tool, args) in [
+            ("android_pause", json!({ "reason": "test" })),
+            ("android_estop", json!({ "action": "status" })),
+            ("android_estop", json!({ "reason": "test" })),
+        ] {
+            let call = json!({ "name": tool, "arguments": args });
+            let (_, res) = post_mcp(port, token, &two, "tools/call", call).await;
+            assert_eq!(res["isError"], false, "{tool}: {}", result_text(&res));
+        }
+        http.abort();
+        before.into_iter().filter(|name| !after.contains(name)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_read_only_session_cannot_take_tools_away_from_another_one() {
+        assert_eq!(tools_another_session_loses(false).await, Vec::<String>::new());
     }
 }
