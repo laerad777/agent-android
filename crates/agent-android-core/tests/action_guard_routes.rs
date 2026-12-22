@@ -496,8 +496,8 @@ fn device_showing(texts: &str, label: &str) -> Device {
 
 /// Approved presses of the button centred on (540, 1000).
 const REPEATED_PRESSES: &[&str] = &[
-    "tap", "slide", "enter", "digit", "mouse", "fast_tap", "fast_tap_streamed", "fast_drag_on_button",
-    "fast_enter", "fast_digit", "otg_tap", "otg_enter",
+    "tap", "slide", "enter", "mouse", "fast_tap", "fast_tap_streamed", "fast_drag_on_button",
+    "fast_enter", "otg_tap", "otg_enter",
 ];
 
 async fn approved_press(device: &Device, how: &str) -> Result<(), CoreError> {
@@ -519,7 +519,6 @@ async fn approved_press(device: &Device, how: &str) -> Result<(), CoreError> {
         "tap" => at("tap"),
         "slide" => AndroidAction { x2: Some(900.0), y2: Some(1000.0), ..at("swipe") },
         "enter" => with_key("press_key", "ENTER"),
-        "digit" => with_key("press_key", "0"),
         "mouse" => AndroidAction { buttons: Some(1), ..action("uhid_mouse") },
         "fast_tap" => return fast(&[down, up]).await,
         "fast_tap_streamed" => {
@@ -528,7 +527,6 @@ async fn approved_press(device: &Device, how: &str) -> Result<(), CoreError> {
         }
         "fast_drag_on_button" => return fast(&[down, touch(MOVE, 700.0, 1000.0), touch(UP, 900.0, 1000.0)]).await,
         "fast_enter" => return fast(&[key(66, DOWN), key(66, UP)]).await,
-        "fast_digit" => return fast(&[key(7, DOWN), key(7, UP)]).await,
         "otg_tap" => return otg("tap", "16383,13653").await,
         "otg_enter" => return otg("key", "ENTER").await,
         other => unreachable!("{other}"),
@@ -574,7 +572,7 @@ async fn a_third_press_on_a_payment_transfer_or_auth_screen_stops_even_when_appr
     ] {
         for how in REPEATED_PRESSES {
             // Things that press nothing do not make the next press a new one.
-            for between in [None, Some("rotate"), Some("TAB"), Some("volume_up"), Some("fast_tab")] {
+            for between in [None, Some("rotate"), Some("TAB"), Some("0"), Some("volume_up"), Some("fast_tab")] {
                 cases.spawn(third_press_stops(texts, label, how, between));
             }
         }
@@ -647,6 +645,199 @@ fn pressed(device: &Device) -> Vec<Value> {
             None => json!([entry["x"], entry["y"]]),
         })
         .collect()
+}
+
+const AMOUNT_SCREENS: &[&str] = &["송금 금액", "결제 금액", "인증번호 입력", "메모"];
+
+#[tokio::test]
+async fn an_amount_typed_in_one_batch_arrives_whole() {
+    let digits = |amount: &str| -> Vec<u32> {
+        amount.chars().map(|c| c.to_digit(10).unwrap()).collect()
+    };
+    for texts in AMOUNT_SCREENS {
+        for amount in ["1000", "15000", "120000", "55500", "0101", "1000000"] {
+            for stop_on_error in [false, true] {
+                for (way, step) in [
+                    ("press_key", (|d| json!({ "action": "press_key", "key": (7 + d).to_string() })) as fn(u32) -> Value),
+                    ("numpad", |d| json!({ "action": "press_key", "key": (144 + d).to_string() })),
+                    ("uhid_key", |d| json!({ "action": "uhid_key", "key": (7 + d).to_string() })),
+                    ("type_text", |d| json!({ "action": "type_text", "text": d.to_string() })),
+                    ("keypad", |d| tap_step(keypad_at(d), false)),
+                ] {
+                    // Numpad 5 presses the focused control unless NumLock is on.
+                    if way == "numpad" && amount.contains('5') {
+                        continue;
+                    }
+                    let device = device_with_keypad(texts, |d| format!(r#"text="{d}""#));
+                    let mut steps: Vec<Value> = digits(amount).into_iter().map(step).collect();
+                    steps.push(tap_step(NEXT, false));
+                    let res = batch(&device, &steps, stop_on_error).await;
+                    let case = format!("{texts} / {amount} / {way} / stop={stop_on_error}: {res}");
+                    assert_eq!(res["ok"], true, "{case}");
+                    let sent = pressed(&device);
+                    // The mock does not log text.
+                    let logged = if way == "type_text" { 1 } else { steps.len() };
+                    assert_eq!(sent.len(), logged, "{case}: {sent:?}");
+                    if way == "press_key" {
+                        let keys: Vec<u32> = digits(amount).iter().map(|d| d + 7).collect();
+                        assert_eq!(json!(sent[..keys.len()]), json!(keys), "{case}");
+                    }
+                    assert_eq!(sent.last().unwrap(), &json!([NEXT.0, NEXT.1]), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn digits_and_letters_repeat_freely_on_a_payment_screen() {
+    for name in ["0", "12", "w", "144", "56"] {
+        let device = device_showing("송금 금액", "송금하기");
+        for attempt in 0..5 {
+            for action in ["press_key", "uhid_key"] {
+                let result = device.act(&with_key(action, name)).await;
+                assert!(result.is_ok(), "{action} {name} #{attempt}: {result:?}");
+            }
+        }
+    }
+    let device = device_showing("송금 금액", "송금하기");
+    for attempt in 0..5 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let result = device.client.otg_op("key", Some("0"), 0, 0, 0, Some(SERIAL)).await;
+        assert!(result.is_ok(), "otg #{attempt}: {result:?}");
+        device.stream(&[key(7, DOWN), key(7, UP)]).await;
+    }
+}
+
+/// DOWN and UP of one tap for each digit on the keypad.
+fn keypad_taps(digits: &[u32]) -> Vec<InputFastEvent> {
+    digits
+        .iter()
+        .flat_map(|&digit| {
+            let (x, y) = keypad_at(digit);
+            [touch(DOWN, x as f32, y as f32), touch(UP, x as f32, y as f32)]
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn one_input_fast_call_may_press_the_same_spot_or_key_many_times() {
+    let typed = |keycodes: &[i32]| -> Vec<InputFastEvent> {
+        keycodes.iter().flat_map(|&k| [key(k, DOWN), key(k, UP)]).collect()
+    };
+    let calls = [
+        ("1000", typed(&[8, 7, 7, 7])),
+        ("numpad 1000", typed(&[145, 144, 144, 144])),
+        ("0101", typed(&[7, 8, 7, 8])),
+        ("keypad 000", keypad_taps(&[0, 0, 0])),
+        ("keypad 1000", keypad_taps(&[1, 0, 0, 0])),
+        ("keypad 0101", keypad_taps(&[0, 1, 0, 1])),
+    ];
+    for texts in AMOUNT_SCREENS {
+        for (name, events) in &calls {
+            for confirm_risky in [false, true] {
+                let device = device_with_keypad(texts, |d| format!(r#"text="{d}""#));
+                let run = device.client.send_input_fast(events, None, None, None, confirm_risky);
+                let result = run.await;
+                assert!(result.is_ok(), "{texts} / {name} / {confirm_risky}: {result:?}");
+                assert_eq!(device.delivered().len(), events.len(), "{texts} / {name}");
+            }
+        }
+    }
+    // A keypad whose ids name what it is for needs approval, and then takes the same digit again.
+    let ids = |d: u32| format!(r#"text="{d}" resource-id="com.example.notes:id/pin_key_{d}""#);
+    let device = device_with_keypad("송금 비밀번호", ids);
+    let events = keypad_taps(&[0, 0, 0, 1]);
+    let err = device.client.send_input_fast(&events, None, None, None, false).await.unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_REQUIRED");
+    device.client.send_input_fast(&events, None, None, None, true).await.unwrap();
+}
+
+/// Presses the button centred on (540, 1000) twice in one `input_fast` call.
+fn double_presses() -> Vec<(&'static str, Vec<InputFastEvent>)> {
+    let tap = |x| [touch(DOWN, x, 1000.0), touch(UP, x, 1000.0)];
+    let enter = [key(66, DOWN), key(66, UP)];
+    let slide = [touch(DOWN, 300.0, 1000.0), touch(MOVE, 500.0, 1000.0), touch(UP, 700.0, 1000.0)];
+    vec![
+        ("same spot", [tap(540.0), tap(540.0)].concat()),
+        ("another spot of the button", [tap(540.0), tap(700.0)].concat()),
+        ("something in between", [&tap(540.0)[..], &[key(7, DOWN), key(7, UP), key(61, DOWN)], &tap(540.0)].concat()),
+        ("enter twice", [enter, enter].concat()),
+        ("tap and enter", [tap(540.0), enter].concat()),
+        ("tap and slide", [&tap(540.0)[..], &slide].concat()),
+    ]
+}
+
+#[tokio::test]
+async fn one_call_cannot_press_a_payment_or_transfer_button_twice() {
+    for (texts, label) in [("주문서", "결제하기"), ("받는 분 확인", "송금하기"), ("이체 금액", "이체하기")] {
+        for (name, events) in double_presses() {
+            let device = device_showing(texts, label);
+            let run = device.client.send_input_fast(&events, None, None, None, true);
+            let err = run.await.expect_err(&format!("{label} / {name}"));
+            assert_eq!(err.code(), "ACTION_GUARD_BLOCKED", "{label} / {name}: {err}");
+            assert!(device.delivered().is_empty(), "{label} / {name}");
+            // One press is what an approval is for, and a refused call pressed nothing.
+            for _ in 0..2 {
+                approved_press(&device, "fast_tap").await.unwrap();
+            }
+        }
+
+        let button = (540, 1000);
+        let enter = json!({ "action": "press_key", "key": "ENTER", "confirm_risky": true });
+        for (name, second) in [
+            ("same spot", tap_step(button, true)),
+            ("another spot of the button", tap_step((700, 1000), true)),
+            ("enter", enter),
+            ("slide", json!({ "action": "swipe", "x": 300, "y": 1000, "x2": 700, "y2": 1000, "confirm_risky": true })),
+        ] {
+            for stop_on_error in [false, true] {
+                let device = device_showing(texts, label);
+                let digit = json!({ "action": "press_key", "key": "0" });
+                let steps = [tap_step(button, true), digit.clone(), second.clone(), digit];
+                let res = batch(&device, &steps, stop_on_error).await;
+                assert_eq!(res["ok"], false, "{label} / {name}: {res}");
+                assert_eq!(res["error"], "ACTION_GUARD_BLOCKED", "{label} / {name}: {res}");
+                assert_eq!(pressed(&device), [json!([540, 1000]), json!(7)], "{label} / {name}");
+            }
+        }
+    }
+}
+
+/// Where the pointer is nobody knows, so two clicks need not be on the same button.
+#[tokio::test]
+async fn a_batch_may_click_twice_on_a_payment_screen_but_not_three_times() {
+    let device = device_showing("주문서", "결제하기");
+    let click = json!({ "action": "uhid_mouse", "buttons": 1, "confirm_risky": true });
+    let res = batch(&device, &[click.clone(), click.clone(), click], false).await;
+    assert_eq!(res["error"], "ACTION_GUARD_BLOCKED", "{res}");
+    assert_eq!(device.backend.state.lock().unwrap().action_log.len(), 2, "{res}");
+}
+
+#[tokio::test]
+async fn the_same_three_digits_can_be_sent_in_two_calls() {
+    let device = device_with_keypad("송금 금액", |d| format!(r#"text="{d}""#));
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let zeros = keypad_taps(&[0, 0, 0]);
+        device.client.send_input_fast(&zeros, None, None, None, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn splitting_presses_over_calls_and_batches_does_not_get_a_third_one_through() {
+    let device = device_showing("주문서", "결제하기");
+    for attempt in 0..3 {
+        let res = batch(&device, &[tap_step((540, 1000), true)], false).await;
+        assert_eq!(res["ok"], attempt < 2, "#{attempt}: {res}");
+    }
+    // Typing in between does not make it a new press either.
+    let device = device_showing("주문서", "결제하기");
+    for attempt in 0..3 {
+        let digits = [json!({ "action": "press_key", "key": "0" }), tap_step((540, 1000), true)];
+        let res = batch(&device, &digits, false).await;
+        assert_eq!(res["ok"], attempt < 2, "#{attempt}: {res}");
+    }
 }
 
 #[tokio::test]

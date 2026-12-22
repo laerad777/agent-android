@@ -216,6 +216,7 @@ impl ActionGuard {
         if let LoopVerdict::Block { breach, .. } =
             self.loops
                 .observe_fingerprint(event.timestamp_ms, fp, &summary)
+            && !event.asked_again
         {
             self.blocked_count = self.blocked_count.saturating_add(1);
             self.audit.record(

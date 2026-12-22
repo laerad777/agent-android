@@ -169,6 +169,9 @@ pub struct ActionEvent {
     /// The screen asks for a payment, a transfer or authentication, or nobody
     /// knows what it asks for.
     pub sensitive_screen: bool,
+    /// The batch this press belongs to spells out the same press more than
+    /// once. It is counted, but not refused as a repeat.
+    pub asked_again: bool,
 }
 
 impl ActionEvent {
@@ -179,6 +182,7 @@ impl ActionEvent {
             action,
             detail: 0,
             sensitive_screen: false,
+            asked_again: false,
         }
     }
 
@@ -189,6 +193,11 @@ impl ActionEvent {
 
     pub fn on_sensitive_screen(mut self, sensitive: bool) -> Self {
         self.sensitive_screen = sensitive;
+        self
+    }
+
+    pub fn asked_again(mut self, again: bool) -> Self {
+        self.asked_again = again;
         self
     }
 }

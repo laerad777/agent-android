@@ -22,7 +22,8 @@ use crate::policy::{
     detect_hidden_secure_keypad, is_on_silent_web_page, may_press_silent_web_page, screen_content,
     inspect_slide_risk, inspect_slider_risk, inspect_tap_risk_with_packages,
     inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
-    match_irreversible_destructive_label, pressed_control, sensitive_packages_by_area,
+    match_irreversible_destructive_label, focused_control, pressed_control,
+    sensitive_packages_by_area,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
@@ -81,6 +82,15 @@ impl AndroidClient {
     /// (`EPOCH_MISMATCH`), journals a redacted outcome (never typed text) and taints the session
     /// whenever the outcome is `unknown`.
     pub async fn act(&self, req: &AndroidAction) -> CoreResult<Value> {
+        self.act_in_group(req, None).await
+    }
+
+    /// `act` as one step of a batch, which `group` keeps track of.
+    async fn act_in_group(
+        &self,
+        req: &AndroidAction,
+        group: Option<&mut PressGroup>,
+    ) -> CoreResult<Value> {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
         let mut res = match self.preflight_mutation_for_serial(
@@ -88,7 +98,7 @@ impl AndroidClient {
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req).await,
+            Ok(()) => self.act_inner(req, group).await,
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {
@@ -146,7 +156,11 @@ impl AndroidClient {
     }
 
     /// Inner `act` pipeline (policy gates + backend dispatch) without taint/journal bookkeeping.
-    pub(super) async fn act_inner(&self, req: &AndroidAction) -> CoreResult<Value> {
+    pub(super) async fn act_inner(
+        &self,
+        req: &AndroidAction,
+        group: Option<&mut PressGroup>,
+    ) -> CoreResult<Value> {
         let act_name = normalize_action_name(&req.action);
         let serial_opt = self.eff_serial(req.serial.as_deref());
 
@@ -710,12 +724,14 @@ impl AndroidClient {
             None
         };
         let mut stays_on_control = false;
+        let mut control = None;
         if tap_risk.is_none() {
             let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
             let press = self.indirect_press(&act_name, req, path, serial_opt).await;
             tap_risk = press.risk;
             sensitive_screen |= press.sensitive_screen;
             stays_on_control = press.stays_on_control;
+            control = press.control;
         }
         // An approved slide of such a control presses it, however far it goes.
         stays_on_control |= tap_risk.as_ref().is_some_and(|risk| risk.label().is_some());
@@ -723,6 +739,26 @@ impl AndroidClient {
             || effective_fg_pkgs
                 .iter()
                 .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
+        let press_target = match &tap_risk {
+            None => PressTarget::Plain,
+            // Filling a field again presses nothing.
+            Some(risk) if risk.is_control() && act_name == "fill" && !req.submit => {
+                PressTarget::Plain
+            }
+            Some(risk) if risk.is_control() && group.is_some() => {
+                let point = multi_touch_points.first().copied().or(resolved_xy);
+                let display = req.display_id.unwrap_or(0);
+                match (control, point) {
+                    (None, Some(point)) => {
+                        let screen = self.press_screen_size(serial_opt, req.display_id).await;
+                        PressTarget::at(&resolved_ax_nodes, point, screen, display)
+                    }
+                    (Some(control), _) => PressTarget::Control(display, control),
+                    (None, None) => PressTarget::Unclear,
+                }
+            }
+            Some(_) => PressTarget::Unclear,
+        };
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -1201,7 +1237,7 @@ impl AndroidClient {
                     y: path.from.1.max(0),
                 }
             }
-            _ => action_kind_from_android_action(&act_name, req, resolved_xy, sensitive_screen),
+            _ => action_kind_from_android_action(&act_name, req, resolved_xy),
         };
         let is_escape = matches!(
             guard_action,
@@ -1211,11 +1247,19 @@ impl AndroidClient {
         if (!self.policy.strict_block || is_escape) && !guard_screen.package.trim().is_empty() {
             guard_screen.package = "com.android.policy_exempt".to_string();
         }
+        let detail = action_detail(&act_name, req, resolved_xy);
+        let asked_again = match group {
+            Some(group) if !dangerous_key_triggered => {
+                group.admit(&guard_action, detail, press_target)?
+            }
+            _ => false,
+        };
         self.fence_device_action_auto(
             &guard_serial,
             guard_action,
-            action_detail(&act_name, req, resolved_xy),
+            detail,
             sensitive_screen,
+            asked_again,
             &guard_screen,
         )?;
 
@@ -2118,7 +2162,7 @@ impl AndroidClient {
         serial: Option<&str>,
     ) -> IndirectPress {
         let presses = path.is_some() || presses_focused_control(act_name, req);
-        if !presses && !types_character(act_name, req) {
+        if !presses {
             return IndirectPress::default();
         }
         // The knob and the track of a slider are often nodes without any text.
@@ -2127,7 +2171,6 @@ impl AndroidClient {
             .await;
         let sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
         let risk = match path {
-            _ if !presses => None,
             None => inspect_untargeted_press_risk(&nodes, true).or_else(|| {
                 unreadable
                     .or_else(|| {
@@ -2137,11 +2180,14 @@ impl AndroidClient {
             }),
             Some(path) => path.risk(&nodes, unreadable),
         };
+        let control = match path {
+            Some(path) => pressed_control(&nodes, path.from, path.geom),
+            None => focused_control(&nodes),
+        };
         let stays_on_control = path.is_some_and(|path| {
-            pressed_control(&nodes, path.from, path.geom)
-                .is_some_and(|control| point_in_ax_bounds(path.to.0, path.to.1, control))
+            control.is_some_and(|control| point_in_ax_bounds(path.to.0, path.to.1, control))
         });
-        IndirectPress { risk, sensitive_screen, stays_on_control }
+        IndirectPress { risk, sensitive_screen, stays_on_control, control }
     }
 
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
@@ -2376,7 +2422,7 @@ impl AndroidClient {
             no_clipboard_no_argv: true,
             ..Default::default()
         };
-        let outcome = self.act_inner(&fill).await;
+        let outcome = self.act_inner(&fill, None).await;
         if let Some(raw) = fill.text.take() {
             // Zeroize the transient plaintext copy handed to the typing path.
             drop(ZeroizingSecret::new(raw));
@@ -2478,6 +2524,7 @@ impl AndroidClient {
             }
         }
         let mut results = Vec::with_capacity(steps.len());
+        let mut presses = PressGroup::default();
         let mut halted_reason: Option<String> = None;
         let mut final_outcome = Outcome::Done;
 
@@ -2537,7 +2584,7 @@ impl AndroidClient {
             if restrict_output_to_runtime {
                 act.restrict_output_to_runtime = true;
             }
-            match self.act(&act).await {
+            match self.act_in_group(&act, Some(&mut presses)).await {
                 Ok(mut res) => {
                     if let Some(m) = res.as_object_mut() {
                         m.insert("step".into(), Value::Number(idx.into()));
@@ -2752,6 +2799,8 @@ struct IndirectPress {
     sensitive_screen: bool,
     /// The gesture begins and ends on one button.
     stays_on_control: bool,
+    /// The button the gesture begins on, or the one that holds the focus.
+    control: Option<AxBounds>,
 }
 
 /// See [`AndroidClient::read_press_screen`].
@@ -3053,7 +3102,6 @@ fn action_kind_from_android_action(
     act_name: &str,
     req: &AndroidAction,
     resolved_xy: Option<(i32, i32)>,
-    sensitive_screen: bool,
 ) -> android_execution_kernel::replay::ActionKind {
     use android_execution_kernel::replay::ActionKind;
     match act_name {
@@ -3118,14 +3166,14 @@ fn action_kind_from_android_action(
                 .trim()
                 .to_ascii_lowercase();
             match resolve_button_keycode(&btn) {
-                Ok(keycode) => key_action(keycode, btn, sensitive_screen),
+                Ok(keycode) => key_action(keycode, btn),
                 Err(_) => ActionKind::KeyPress { key: btn },
             }
         }
         "press_key" | "uhid_key" => {
             let key = req.key.as_deref().or(req.button.as_deref()).unwrap_or("").trim();
             match resolve_key_spec(key) {
-                Ok(stroke) => key_action(stroke.keycode, key.to_string(), sensitive_screen),
+                Ok(stroke) => key_action(stroke.keycode, key.to_string()),
                 Err(_) => ActionKind::KeyPress { key: key.to_string() },
             }
         }

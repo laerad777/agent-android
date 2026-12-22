@@ -311,6 +311,12 @@ impl TapRisk {
         (self.kind != SCREEN_UNREADABLE).then_some(self.matched.as_str())
     }
 
+    /// Whether the press lands on a payment, transfer, sign-in or destructive control. A settings
+    /// switch may be flipped back and forth.
+    pub(crate) fn is_control(&self) -> bool {
+        self.label().is_some() && self.kind != "settings_toggle"
+    }
+
     /// Refusal of an unapproved press, saying what stopped it.
     pub(crate) fn approval_required(&self, action: &str) -> CoreError {
         let message = if self.kind == SCREEN_UNREADABLE {
@@ -859,6 +865,27 @@ pub(crate) fn pressed_control(
         .filter(|n| n.clickable && node_contains_point(n, x, y) && (n.bounds.area() as f64) < limit)
         .map(|n| n.bounds)
         .min_by_key(AxBounds::area)
+}
+
+/// Bounds of what a key press without a target lands on.
+pub(crate) fn focused_control(nodes: &[AxNode]) -> Option<AxBounds> {
+    nodes.iter().find(|n| n.focused).map(|n| n.bounds)
+}
+
+/// Whether the point is on a key of an on-screen keypad: a button that shows only digits (`7`,
+/// `00`), whatever its id says.
+pub(crate) fn is_keypad_digit(nodes: &[AxNode], point: (i32, i32), screen: ScreenGeometry) -> bool {
+    let Some(key) = pressed_control(nodes, point, screen) else {
+        return false;
+    };
+    let mut texts = nodes
+        .iter()
+        .filter(|n| key.contains(&n.bounds, 0))
+        .flat_map(|n| [n.text.trim(), n.content_desc.trim()])
+        .filter(|text| !text.is_empty())
+        .peekable();
+    texts.peek().is_some()
+        && texts.all(|text| text.len() <= 3 && text.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether the node tells the user to slide it (`밀어서 결제`, `Slide to pay`).

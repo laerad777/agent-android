@@ -112,32 +112,21 @@ fn is_harmless_keycode(keycode: i32) -> bool {
     )
 }
 
-/// How the repeat guard sees a key. Typing is counted only where the same character over and over
-/// makes an amount or a passcode.
+/// How the repeat guard sees a key. Typing is never a repeat: an amount or a passcode with a digit
+/// left out is worse than one digit too many.
 pub(super) fn key_action(
     keycode: i32,
     name: String,
-    sensitive_screen: bool,
 ) -> android_execution_kernel::replay::ActionKind {
     use android_execution_kernel::replay::ActionKind;
     match keycode {
         KEYCODE_HOME => ActionKind::Home,
         KEYCODE_BACK => ActionKind::Back,
-        _ if is_harmless_keycode(keycode)
-            || (is_character_keycode(keycode) && !sensitive_screen) =>
-        {
+        _ if is_harmless_keycode(keycode) || is_character_keycode(keycode) => {
             ActionKind::Command { name }
         }
         _ => ActionKind::KeyPress { key: name },
     }
-}
-
-/// Whether the action types a character with a key.
-pub(super) fn types_character(act_name: &str, req: &AndroidAction) -> bool {
-    matches!(act_name, "press_key" | "uhid_key")
-        && req.key.as_deref().is_some_and(|key| {
-            resolve_key_spec(key).is_ok_and(|stroke| is_character_keycode(stroke.keycode))
-        })
 }
 
 /// Whether a key name, or text sent as keystrokes, presses the focused control.

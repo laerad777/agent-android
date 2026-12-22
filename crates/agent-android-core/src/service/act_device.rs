@@ -21,7 +21,8 @@ use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLock
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
-    inspect_slide_start, inspect_tap_risk_with_packages, inspect_untargeted_press_risk,
+    focused_control, inspect_slide_start, inspect_tap_risk_with_packages,
+    inspect_untargeted_press_risk,
     is_on_silent_web_page, is_sensitive_screen, may_press_silent_web_page, pressed_control,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
@@ -1735,7 +1736,8 @@ impl AndroidClient {
             let geom = self.press_screen_size(target_opt, display_id).await;
             let (sw, sh) = (geom.width, geom.height);
             let nodes = screen.nodes;
-            let mut sensitive_screen = screen.unreadable.is_some() || is_sensitive_screen(&nodes);
+            let unread = screen.unreadable.is_some();
+            let mut sensitive_screen = unread || is_sensitive_screen(&nodes);
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
@@ -1892,29 +1894,46 @@ impl AndroidClient {
             // Only a touch or key going down starts a press. Whether a touch was one shows when the
             // finger comes up.
             let slop = (geom.density_dpi / 20).max(8) as i32;
+            // The whole call is judged before any of it is counted.
+            let mut group = PressGroup::default();
+            let mut presses = Vec::new();
+            for (i, ev) in events.iter().enumerate().filter(|(_, ev)| is_input_down(ev)) {
+                let guard_action = if ev.kind == INPUT_FAST_KIND_TOUCH {
+                    android_execution_kernel::replay::ActionKind::Tap {
+                        x: (ev.x.round() as i32).max(0),
+                        y: (ev.y.round() as i32).max(0),
+                    }
+                } else {
+                    key_action(ev.pointer_id, format!("input_fast:{}", ev.pointer_id))
+                };
+                let target = if unread {
+                    PressTarget::Unclear
+                } else {
+                    input_press_target(&nodes, ev, &events[i + 1..], geom)
+                };
+                let detail = u64::from(ev.meta as u32);
+                let again = group.admit(&guard_action, detail, target)?;
+                presses.push((guard_action, detail, again));
+            }
+            let mut presses = presses.into_iter();
             for ev in events {
                 self.follow_fingers(&guard_serial, std::slice::from_ref(ev));
                 if !is_input_down(ev) {
                     continue;
                 }
-                let at = (ev.x.round() as i32, ev.y.round() as i32);
-                let guard_action = if ev.kind == INPUT_FAST_KIND_TOUCH {
-                    android_execution_kernel::replay::ActionKind::Tap {
-                        x: at.0.max(0),
-                        y: at.1.max(0),
-                    }
-                } else {
-                    let name = format!("input_fast:{}", ev.pointer_id);
-                    key_action(ev.pointer_id, name, sensitive_screen)
-                };
-                self.fence_device_action_auto(
-                    &guard_serial,
-                    guard_action,
-                    u64::from(ev.meta as u32),
-                    sensitive_screen,
-                    &guard_screen,
-                )?;
+                // The same press again in one call is part of the first.
+                if let Some((guard_action, detail, false)) = presses.next() {
+                    self.fence_device_action_auto(
+                        &guard_serial,
+                        guard_action,
+                        detail,
+                        sensitive_screen,
+                        false,
+                        &guard_screen,
+                    )?;
+                }
                 if ev.kind == INPUT_FAST_KIND_TOUCH {
+                    let at = (ev.x.round() as i32, ev.y.round() as i32);
                     let control = sensitive_screen.then(|| pressed_control(&nodes, at, geom)).flatten();
                     let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
                     if let Some(state) = guards.get_mut(&guard_serial) {
@@ -1985,7 +2004,7 @@ impl AndroidClient {
     }
 
     /// Screen size for the shared press checks.
-    async fn press_screen_size(
+    pub(super) async fn press_screen_size(
         &self,
         serial: Option<&str>,
         display_id: Option<u32>,
@@ -2437,7 +2456,7 @@ impl AndroidClient {
                         key_chords.len()
                     );
                     match resolve_key_spec(text_or_key.unwrap_or_default()) {
-                        Ok(stroke) => key_action(stroke.keycode, name, sensitive_screen),
+                        Ok(stroke) => key_action(stroke.keycode, name),
                         Err(_) => {
                             android_execution_kernel::replay::ActionKind::KeyPress { key: name }
                         }
@@ -2462,6 +2481,7 @@ impl AndroidClient {
                 guard_action,
                 u64::from(buttons),
                 sensitive_screen,
+                false,
                 &guard_screen,
             )?;
 
@@ -2817,6 +2837,7 @@ impl AndroidClient {
         action: android_execution_kernel::replay::ActionKind,
         detail: u64,
         sensitive_screen: bool,
+        asked_again: bool,
         screen: &android_execution_kernel::replay::ScreenContext,
     ) -> CoreResult<()> {
         self.estop.check_fast()?;
@@ -2856,7 +2877,8 @@ impl AndroidClient {
         state.last_ts_ms = ts_ms;
         let event = android_execution_kernel::replay::ActionEvent::new(seq, ts_ms, action)
             .with_detail(detail)
-            .on_sensitive_screen(sensitive_screen);
+            .on_sensitive_screen(sensitive_screen)
+            .asked_again(asked_again);
         let dec = state.guard.process(&event, screen);
         if dec.is_allowed() {
             Ok(())
@@ -2912,6 +2934,38 @@ fn input_slide_risk(
     match end {
         Some(to) => GesturePath::new(from, to, geom).risk(nodes, None),
         None => inspect_slide_start(nodes, from),
+    }
+}
+
+/// What the press that begins with `down` lands on.
+fn input_press_target(
+    nodes: &[AxNode],
+    down: &InputFastEvent,
+    later: &[InputFastEvent],
+    geom: ScreenGeometry,
+) -> PressTarget {
+    let display = u32::try_from(down.display_id).unwrap_or(0);
+    if down.kind != INPUT_FAST_KIND_TOUCH {
+        if !is_press_keycode(down.pointer_id) {
+            return PressTarget::Plain;
+        }
+        return match inspect_untargeted_press_risk(nodes, true) {
+            Some(risk) if risk.is_control() => focused_control(nodes)
+                .map_or(PressTarget::Unclear, |control| PressTarget::Control(display, control)),
+            Some(_) => PressTarget::Unclear,
+            None if may_press_silent_web_page(nodes, true) => PressTarget::Unclear,
+            None => PressTarget::Plain,
+        };
+    }
+    let (x, y) = (down.x.round() as i32, down.y.round() as i32);
+    let risk = inspect_tap_risk_with_packages(nodes, x, y, None)
+        .0
+        .or_else(|| input_slide_risk(nodes, down, later, geom));
+    match risk {
+        Some(risk) if risk.is_control() => PressTarget::at(nodes, (x, y), geom, display),
+        Some(_) => PressTarget::Unclear,
+        None if is_on_silent_web_page(nodes, x, y) => PressTarget::Unclear,
+        None => PressTarget::Plain,
     }
 }
 

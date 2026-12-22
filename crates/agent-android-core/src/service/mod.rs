@@ -1238,6 +1238,77 @@ pub(super) struct DeviceActionGuardState {
     fingers: Vec<Finger>,
 }
 
+/// Presses that one `batch` or one `send_input_fast` call has made so far.
+///
+/// Such a call spells out everything it presses, so pressing one spot several times in it is meant
+/// (`1000` on a keypad) and is no stuck loop. The exception is a control that needs approval, like
+/// a payment button: one call presses it once.
+#[derive(Debug, Default)]
+pub(super) struct PressGroup {
+    seen: Vec<(android_execution_kernel::replay::ActionKind, u64)>,
+    controls: Vec<(u32, AxBounds)>,
+}
+
+/// What a press lands on, for [`PressGroup`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PressTarget {
+    /// Needs no approval, or types a digit.
+    Plain,
+    /// A payment, transfer, sign-in or destructive control on a display.
+    Control(u32, AxBounds),
+    /// Needs approval, but nobody can tell what is pressed: the screen cannot be read, or the
+    /// pointer may be anywhere.
+    Unclear,
+}
+
+impl PressTarget {
+    /// Target of a press at a point that needs approval for what lies there.
+    fn at(
+        nodes: &[AxNode],
+        point: (i32, i32),
+        screen: agent_android_protocol::ScreenGeometry,
+        display: u32,
+    ) -> Self {
+        if crate::policy::is_keypad_digit(nodes, point, screen) {
+            return Self::Plain;
+        }
+        let control = crate::policy::pressed_control(nodes, point, screen);
+        Self::Control(display, control.unwrap_or(AxBounds::new(point.0, point.1, 1, 1)))
+    }
+}
+
+impl PressGroup {
+    /// Whether the call has made this press before. Refuses to press a control again.
+    fn admit(
+        &mut self,
+        action: &android_execution_kernel::replay::ActionKind,
+        detail: u64,
+        target: PressTarget,
+    ) -> CoreResult<bool> {
+        match target {
+            PressTarget::Plain => {
+                let press = (action.clone(), detail);
+                let again = self.seen.contains(&press);
+                if !again {
+                    self.seen.push(press);
+                }
+                Ok(again)
+            }
+            PressTarget::Control(display, bounds) => {
+                if self.controls.contains(&(display, bounds)) {
+                    return Err(CoreError::policy(
+                        "ACTION_GUARD_BLOCKED",
+                        "One call cannot press the same payment, transfer, sign-in or destructive control twice. Look at the screen, then press it again in a call of its own.",
+                    ));
+                }
+                self.controls.push((display, bounds));
+                Ok(false)
+            }
+            PressTarget::Unclear => Ok(false),
+        }
+    }
+}
+
 /// A finger that `input_fast` put down, followed to tell a press from a scroll.
 #[derive(Debug, Clone)]
 struct Finger {
