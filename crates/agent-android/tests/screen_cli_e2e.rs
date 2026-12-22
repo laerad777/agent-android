@@ -178,3 +178,22 @@ fn screen_guard_reads_xml_as_strictly_as_json() {
     // A dump that cannot be read is an error, not a safe screen.
     assert_ne!(guard_xml(r#"<hierarchy><node text="unclosed"#), Some(0));
 }
+
+#[test]
+fn screen_guard_joins_the_pieces_of_a_label_but_not_the_whole_screen() {
+    let text = |t: &str, x: i32, y: i32| {
+        format!(r#"<node text="{t}" class="android.widget.TextView" bounds="[{x},{y}][{},{}]"/>"#, x + 48, y + 60)
+    };
+    let row = |clickable: bool, texts: &str| {
+        format!(r#"<node class="android.view.ViewGroup" clickable="{clickable}" bounds="[0,0][1080,2400]">{texts}</node>"#)
+    };
+    let button = row(true, &(text("결", 40, 300) + &text("제", 400, 300)));
+    let word = row(false, &(text("송", 40, 300) + &text("금", 90, 300)));
+    for page in [&button, &word] {
+        let xml = format!("<hierarchy>{}</hierarchy>", row(false, &(text("홈", 40, 100) + page)));
+        assert_eq!(guard_xml(&xml), Some(3), "{xml}");
+    }
+    let rows = row(true, &text("결", 40, 300)) + &row(true, &text("제", 40, 400));
+    let columns = text("송", 40, 600) + &text("금", 600, 600);
+    assert_eq!(guard_xml(&format!("<hierarchy>{}</hierarchy>", row(false, &(rows + &columns)))), Some(0));
+}

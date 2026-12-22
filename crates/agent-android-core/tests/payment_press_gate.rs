@@ -864,3 +864,25 @@ async fn input_events_are_judged_by_the_display_they_go_to() {
         assert!(err.to_string().contains("could not be read"), "{events:?}: {err}");
     }
 }
+
+#[tokio::test]
+async fn a_button_drawn_in_pieces_needs_approval() {
+    let piece = |text: &str, left: i32| {
+        let right = left + 60;
+        format!(r#"<node text="{text}" class="android.widget.TextView" package="{SHOP}" bounds="[{left},950][{right},1050]"/>"#)
+    };
+    let button = |pieces: String| {
+        show(&format!(
+            r#"<node class="android.view.ViewGroup" clickable="true" focused="true" package="{SHOP}" bounds="[40,900][1040,1100]">{pieces}</node>"#
+        ))
+    };
+    for [a, b] in [["결", "제"], ["송", "금"], ["Touch", "ID"], ["비밀", "번호"]] {
+        for how in ["tap_xy", "long_press", "input_fast_touch", "otg_tap", "press_key_enter", "uhid_mouse"] {
+            let err = press(&button(piece(a, 440) + &piece(b, 560)), how).await.expect_err(how);
+            assert_eq!(err.code(), "APPROVAL_REQUIRED", "{a}+{b} / {how}: {err}");
+        }
+    }
+    for [a, b] in [["배송", "금액"], ["나이", "체중"], ["이번 주", "문의"]] {
+        press(&button(piece(a, 440) + &piece(b, 560)), "tap_xy").await.unwrap();
+    }
+}

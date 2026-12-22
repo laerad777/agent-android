@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
-use android_core_platform::{fold_confusables, match_sensitive_text, rejoin_spaced_letters};
+use android_core_platform::{
+    SplitLabel, TextPiece, find_split_labels, fold_confusables, match_sensitive_text,
+    rejoin_spaced_letters,
+};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -695,6 +698,15 @@ pub fn inspect_tap_risk_with_packages(
         }
     }
 
+    for label in split_labels(nodes) {
+        let on_button = label
+            .button
+            .is_some_and(|i| clickable_box.is_some_and(|pressed| std::ptr::eq(pressed, &nodes[i])));
+        if on_button || label.pieces.iter().any(|&i| node_contains_point(&nodes[i], x, y)) {
+            return (Some(split_label_risk(nodes, &label)), scope_packages);
+        }
+    }
+
     // 1b. 12px safety hitbox margin around Payment / Irreversible buttons
     for n in nodes {
         if (n.bounds.area() as f64) < small_limit
@@ -774,7 +786,38 @@ pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option
             return inspect_tap_risk_with_packages(nodes, x, y, Some(focused)).0;
         }
     }
-    nodes.iter().find_map(sensitive_node_risk)
+    nodes.iter().find_map(sensitive_node_risk).or_else(|| {
+        split_labels(nodes).first().map(|label| split_label_risk(nodes, label))
+    })
+}
+
+/// Payment, transfer and authentication words that several nodes spell together.
+fn split_labels(nodes: &[AxNode]) -> Vec<SplitLabel> {
+    let pieces: Vec<TextPiece<'_>> = nodes
+        .iter()
+        .map(|n| TextPiece {
+            depth: n.depth,
+            clickable: n.clickable,
+            text: [&n.text, &n.content_desc]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .map_or("", String::as_str),
+            bounds: (n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height),
+        })
+        .collect();
+    find_split_labels(&pieces)
+}
+
+fn split_label_risk(nodes: &[AxNode], label: &SplitLabel) -> TapRisk {
+    TapRisk {
+        kind: "risky_label",
+        matched: label.keyword.name.to_string(),
+        package: label
+            .pieces
+            .iter()
+            .map(|&i| nodes[i].package.clone())
+            .find(|package| !package.is_empty()),
+    }
 }
 
 /// Payment, transfer, authentication or irreversible wording on the node itself.
@@ -800,7 +843,7 @@ fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
 /// Whether the screen shows a payment, a transfer or authentication, so that pressing the same
 /// thing over and over may cost money or try a secret.
 pub(crate) fn is_sensitive_screen(nodes: &[AxNode]) -> bool {
-    nodes.iter().any(|n| n.password || sensitive_node_risk(n).is_some())
+    nodes.iter().any(|n| n.password) || inspect_untargeted_press_risk(nodes, false).is_some()
 }
 
 /// Bounds of the button at the point. A finger that stays on them presses it.

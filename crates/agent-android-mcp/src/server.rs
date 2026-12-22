@@ -3503,7 +3503,10 @@ impl McpServer {
                     agent_android_core::safety_wiring::parse_ax_tree_json(&p.before_json)?;
                 let after = agent_android_core::safety_wiring::parse_ax_tree_json(&p.after_json)?;
                 let out = agent_android_core::safety_wiring::run_screen_diff(
-                    &before, &after, p.guard, false,
+                    &before,
+                    &after,
+                    p.guard.then_some(&after),
+                    false,
                 );
                 Ok((out, None))
             }

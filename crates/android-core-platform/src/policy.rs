@@ -572,6 +572,127 @@ pub fn match_sensitive_text(text: &str) -> Option<Keyword> {
     find_text_keyword(text)
 }
 
+/// One node of a screen, for [`find_split_labels`].
+#[derive(Debug, Clone, Copy)]
+pub struct TextPiece<'a> {
+    pub depth: usize,
+    pub clickable: bool,
+    pub text: &'a str,
+    /// `(x, y, width, height)`, all zero when unknown.
+    pub bounds: (i32, i32, i32, i32),
+}
+
+/// A keyword that several nodes spell only together, like a button drawn as "결" and "제".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitLabel {
+    pub keyword: Keyword,
+    /// The button all the pieces belong to.
+    pub button: Option<usize>,
+    pub pieces: Vec<usize>,
+}
+
+/// Longer texts are sentences, not pieces of a label.
+const MAX_PIECE_CHARS: usize = 24;
+
+/// Without positions, a parent of more texts than this is a list of the whole screen.
+const MAX_UNPLACED_PIECES: usize = 8;
+
+/// Find keywords that neighbouring nodes spell only together. `nodes` is the screen in document
+/// order. Pieces are joined inside one button, or among the children of one parent that stand next
+/// to each other on one line; anything wider would turn unrelated words into keywords.
+pub fn find_split_labels(nodes: &[TextPiece<'_>]) -> Vec<SplitLabel> {
+    // `(button, parent, pieces)`. Without a button the parent holds the pieces together.
+    let mut groups: Vec<(Option<usize>, usize, Vec<usize>)> = Vec::new();
+    let mut group_of: std::collections::HashMap<(Option<usize>, usize), usize> =
+        std::collections::HashMap::new();
+    let mut ancestors: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        while ancestors.last().is_some_and(|&(depth, ..)| depth >= node.depth) {
+            ancestors.pop();
+        }
+        let (parent, outer) = ancestors.last().map_or((usize::MAX, None), |&(_, i, b)| (i, b));
+        let button = if node.clickable { Some(index) } else { outer };
+        ancestors.push((node.depth, index, button));
+        if node.text.trim().is_empty() || node.text.chars().count() > MAX_PIECE_CHARS {
+            continue;
+        }
+        let key = (button, if button.is_some() { 0 } else { parent });
+        let group = *group_of.entry(key).or_insert_with(|| {
+            groups.push((key.0, key.1, Vec::new()));
+            groups.len() - 1
+        });
+        groups[group].2.push(index);
+    }
+
+    let mut found = Vec::new();
+    for (button, _, pieces) in groups {
+        let placed = nodes[pieces[0]].bounds != (0, 0, 0, 0);
+        if button.is_none() && !placed && pieces.len() > MAX_UNPLACED_PIECES {
+            continue;
+        }
+        let runs = pieces.chunk_by(|&a, &b| {
+            button.is_some() || side_by_side(nodes[a].bounds, nodes[b].bounds)
+        });
+        for run in runs.filter(|run| run.len() > 1) {
+            let texts: Vec<&str> = run.iter().map(|&i| nodes[i].text).collect();
+            if let Some(keyword) = match_split_text(&texts) {
+                found.push(SplitLabel { keyword, button, pieces: run.to_vec() });
+            }
+        }
+    }
+    found
+}
+
+/// Whether two texts read as one line without a gap wider than a letter.
+fn side_by_side(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    let empty = (0, 0, 0, 0);
+    if a == empty || b == empty {
+        return a == b;
+    }
+    let height = a.3.min(b.3);
+    let overlap = (a.1.saturating_add(a.3)).min(b.1.saturating_add(b.3)) - a.1.max(b.1);
+    let (left, right) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+    let gap = right.0.saturating_sub(left.0.saturating_add(left.2));
+    height > 0 && overlap.saturating_mul(2) >= height && gap <= height / 2
+}
+
+/// The keyword that `pieces` spell across their borders. A keyword inside one piece is the business
+/// of [`match_sensitive_text`].
+fn match_split_text(pieces: &[&str]) -> Option<Keyword> {
+    let folded: Vec<String> = pieces.iter().map(|p| fold_confusables(p)).collect();
+    let by_piece: Vec<Vec<String>> = folded.iter().map(|p| tokenize_with_leet(p)).collect();
+    let mut borders = Vec::with_capacity(pieces.len());
+    let mut at = 0;
+    for tokens in &by_piece {
+        borders.push(at);
+        at += tokens.iter().map(String::len).sum::<usize>();
+    }
+    let tokens = by_piece.concat();
+    let joined = CompactText::new(&tokens);
+    // The word must end with a piece or a word. "이" beside "체중" is not 이체.
+    let spelled = |keyword: &str| {
+        joined.text.match_indices(keyword).any(|(start, _)| {
+            let end = start + keyword.len();
+            let Some(words) = &joined.word_starts else {
+                return true;
+            };
+            borders.iter().any(|&border| border > start && border < end)
+                && (end == joined.text.len()
+                    || words.binary_search(&end).is_ok()
+                    || joined.text[end..].starts_with('하'))
+        })
+    };
+    first_match(KOREAN_KEYWORDS, |k| spelled(k))
+        .or_else(|| {
+            let stem = AMBIGUOUS_KOREAN_STEMS.iter().any(|rule| spelled(rule.stem));
+            stem.then(|| find_ambiguous_korean(&folded.join(" "), &joined)).flatten()
+        })
+        .or_else(|| {
+            let whole = folded.iter().any(|piece| find_keyword(piece).is_some());
+            (!whole).then(|| find_ascii_keyword(&tokens, &joined.text)).flatten()
+        })
+}
+
 /// Scan the text as shown, then the readings an attacker or an identifier could
 /// hide a keyword behind: in-word symbols (`p@y`) and camelCase (`btnFaceId`).
 fn find_text_keyword(text: &str) -> Option<Keyword> {
@@ -594,12 +715,15 @@ fn find_keyword(norm: &str) -> Option<Keyword> {
     let tokens = tokenize_with_leet(norm);
     // Composed again so that jamo spaced apart still meet here.
     let joined = CompactText::new(&tokens);
-    let compact = joined.text.as_str();
-    let letter_runs = single_letter_runs(&tokens);
-
     first_match(KOREAN_KEYWORDS, |k| joined.spells(k))
         .or_else(|| find_ambiguous_korean(norm, &joined))
-        .or_else(|| first_match(ASCII_PHRASES, |k| has_sensitive_phrase(&tokens, k)))
+        .or_else(|| find_ascii_keyword(&tokens, &joined.text))
+}
+
+fn find_ascii_keyword(tokens: &[String], compact: &str) -> Option<Keyword> {
+    let letter_runs = single_letter_runs(tokens);
+
+    first_match(ASCII_PHRASES, |k| has_sensitive_phrase(tokens, k))
         .or_else(|| {
             first_match(ASCII_IN_TOKEN_KEYWORDS, |k| {
                 tokens.iter().chain(&letter_runs).any(|t| t.contains(k))

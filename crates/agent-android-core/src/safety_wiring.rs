@@ -744,11 +744,11 @@ fn parse_ax_node_value(val: &Value) -> CoreResult<AxTreeNode> {
     Ok(AxTreeNode { data, children })
 }
 
-/// Run `ScreenTreeDiff` + optional `SensitiveScreenGuard`, always redacting output.
+/// Run `ScreenTreeDiff` + optional `SensitiveScreenGuard` on `guard`, always redacting output.
 pub fn run_screen_diff(
     before: &AxTreeNode,
     after: &AxTreeNode,
-    guard: bool,
+    guard: Option<&AxTreeNode>,
     include_unchanged: bool,
 ) -> Value {
     let redactor = Redactor::new();
@@ -760,8 +760,8 @@ pub fn run_screen_diff(
         0
     };
     let mut categories: Vec<String> = Vec::new();
-    let guard_status = if guard {
-        let verdict = SensitiveScreenGuard::evaluate_tree(after);
+    let guard_status = if let Some(screen) = guard {
+        let verdict = SensitiveScreenGuard::evaluate_tree(screen);
         if verdict.is_halted() {
             categories = verdict
                 .categories()

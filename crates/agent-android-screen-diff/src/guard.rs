@@ -9,7 +9,8 @@
 use std::fmt;
 
 use android_core_platform::policy::{
-    Reason, ScreenSafetyVerdict, SensitiveKind, evaluate_screen_safety,
+    Reason, ScreenSafetyVerdict, SensitiveKind, TextPiece, evaluate_screen_safety,
+    find_split_labels,
 };
 
 use crate::diff::{AxTreeNode, DiffError, DiffLimits};
@@ -237,6 +238,7 @@ impl SensitiveScreenGuard {
         }
 
         let mut matches = Vec::new();
+        let mut pieces = Vec::new();
         let mut stack: Vec<(&AxTreeNode, usize)> = vec![(root, 0)];
         let mut visited = 0usize;
 
@@ -254,12 +256,26 @@ impl SensitiveScreenGuard {
             visited += 1;
 
             collect_node_signals(node, &mut matches);
+            pieces.push(TextPiece {
+                depth,
+                clickable: node.data.clickable,
+                text: [&node.data.text, &node.data.content_desc, &node.data.label]
+                    .into_iter()
+                    .find(|s| !s.trim().is_empty())
+                    .map_or("", String::as_str),
+                bounds: node.data.bounds,
+            });
 
             for child in node.children.iter().rev() {
                 stack.push((child, depth + 1));
             }
         }
 
+        matches.extend(
+            find_split_labels(&pieces)
+                .into_iter()
+                .map(|label| map_reason(Reason::SensitiveKeyword(label.keyword))),
+        );
         canonicalize(&mut matches);
         Ok(GuardVerdict { matches })
     }
