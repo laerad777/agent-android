@@ -344,3 +344,30 @@ fn restores_finance_and_authenticator_packages() {
         );
     }
 }
+
+#[test]
+fn registering_money_and_proving_identity_halt_but_looking_them_up_does_not() {
+    assert_kind(
+        &["Add card", "Add new card", "Add credit card", "btn_add_card", "포인트 충전", "포인트 충전하기", "상품권 등록", "상품권 등록하기"],
+        SensitiveKind::Payment,
+    );
+    assert_kind(&["Verify your identity", "Verify identity", "Confirm your identity"], SensitiveKind::Otp);
+    for label in [
+        "포인트 충전 내역",
+        "포인트 충전 안내",
+        "포인트 내역",
+        "상품권 등록 내역",
+        "상품권 등록 방법",
+        "상품권",
+        "충전 중",
+        "무선 충전",
+        "Add a card",
+        "Add to list",
+        "Card view",
+        // Shown on order pages too. The button that uses it says 결제, 주문 or 입금.
+        "가상계좌",
+        "가상계좌 번호",
+    ] {
+        assert!(verdict(label).is_allowed(), "{label}: {:?}", verdict(label));
+    }
+}

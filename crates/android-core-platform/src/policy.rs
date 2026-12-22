@@ -195,6 +195,19 @@ const AMBIGUOUS_KOREAN_STEMS: &[AmbiguousStem] = &[
         benign_labels: &[],
     },
     AmbiguousStem {
+        stem: "포인트충전",
+        kind: Payment,
+        benign: &["포인트충전내역", "포인트충전이력", "포인트충전안내", "포인트충전방법"],
+        benign_labels: &[],
+    },
+    // Moves the value of the voucher into the account and cannot be undone.
+    AmbiguousStem {
+        stem: "상품권등록",
+        kind: Payment,
+        benign: &["상품권등록내역", "상품권등록이력", "상품권등록안내", "상품권등록방법"],
+        benign_labels: &[],
+    },
+    AmbiguousStem {
         stem: "암호",
         kind: Credential,
         benign: &[
@@ -262,6 +275,10 @@ const ASCII_PHRASES: &[(&str, SensitiveKind)] = &[
     ("verifyphonenumber", Otp),
     ("verifyyourphone", Otp),
     ("verifycode", Otp),
+    ("verifyidentity", Otp),
+    ("verifyyouridentity", Otp),
+    ("verifymyidentity", Otp),
+    ("confirmyouridentity", Otp),
     ("authcode", Otp),
     ("authenticationcode", Otp),
     ("sendcode", Otp),
@@ -292,6 +309,11 @@ const ASCII_PHRASES: &[(&str, SensitiveKind)] = &[
     ("deposit", Payment),
     ("topup", Payment),
     ("billing", Payment),
+    // Not "add a card", which adds a note to a board.
+    ("addcard", Payment),
+    ("addnewcard", Payment),
+    ("addcreditcard", Payment),
+    ("adddebitcard", Payment),
     ("subscribe", Payment),
     ("donate", Payment),
     ("enterpin", Credential),
