@@ -1798,28 +1798,24 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 };
                 return finish_result(cmd_name, res, &cli);
             }
-            if matches!(
-                &cli.command,
-                Commands::Record { action, .. } if action.eq_ignore_ascii_case("start")
-            ) || matches!(
-                &cli.command,
-                Commands::Logcat { action, .. } if action.eq_ignore_ascii_case("start")
-            ) {
-                let err = CoreError::with_hint(
-                    "DAEMON_REQUIRED",
-                    "`record/logcat start` requires a resident daemon process so capture stays alive between CLI invocations.",
-                    "Run `agent-android daemon start` first, or use the MCP server / AndroidClient API.",
-                );
-                emit_output(
-                    cmd_name,
-                    &err.to_json_envelope(),
-                    cli.pretty,
-                    cli.human,
-                    &cli.lang,
-                );
-                return EXIT_FAILED;
-            }
         }
+    }
+
+    // Past this point the command runs in this process, and a capture would die with it. Checked
+    // on every path that did not reach a daemon, including the explicit bypasses above.
+    if matches!(
+        &cli.command,
+        Commands::Record { action, .. } | Commands::Logcat { action, .. }
+            if action.trim().eq_ignore_ascii_case("start")
+    ) {
+        let err = enforce_cli_local_control(&cli).err().unwrap_or_else(|| {
+            CoreError::with_hint(
+                "DAEMON_REQUIRED",
+                "`record/logcat start` requires a resident daemon process so capture stays alive between CLI invocations.",
+                "Run `agent-android daemon start` first and drop anything that bypasses it (--no-daemon, --mock, --dry-run, --direct-adb, --strict-block, --lock-package, --approval-mode, or their environment variables), or use the MCP server / AndroidClient API.",
+            )
+        });
+        return finish_result(cmd_name, Err(err), &cli);
     }
 
     let client = build_client(&cli, &rt_dir);
