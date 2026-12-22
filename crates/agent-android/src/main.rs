@@ -768,6 +768,26 @@ enum Commands {
         #[command(subcommand)]
         command: commands::ilux::IluxCommand,
     },
+    /// Offline ADB multiplexer simulation, benchmark, lease, and mock breaker controls.
+    Mux {
+        #[command(subcommand)]
+        command: commands::mux_cli::MuxCommand,
+    },
+    /// Accessibility tree diff, fail-closed sensitive-screen guard, and canonical PII redaction.
+    Screen {
+        #[command(subcommand)]
+        command: commands::screen_cli::ScreenCommand,
+    },
+    /// Defensive action replay, policy, and loop-breaker stream checker.
+    ActionGuard {
+        #[command(subcommand)]
+        command: commands::guard_cli::ActionGuardCommand,
+    },
+    /// Exact-won purchase preflight, UI triage classifier, and attestation verifier (never initiates payment).
+    Purchase {
+        #[command(subcommand)]
+        command: commands::purchase_cli::PurchaseCommand,
+    },
     /// Hand off Keyguard/BiometricPrompt/FLAG_SECURE screen to human owner and wait for completion.
     WaitAuth {
         #[arg(long)]
@@ -1319,6 +1339,50 @@ async fn run_cli(mut cli: Cli) -> i32 {
     if let Commands::Ilux { ref command } = cli.command {
         let res = commands::ilux::run_ilux(command);
         return finish_result("ilux", res, &cli);
+    }
+
+    // `mux`, `screen`, `action-guard`, `purchase`: offline-first ADR-005 safety kernel commands.
+    if let Commands::Mux { ref command } = cli.command {
+        if let Err(err) = enforce_cli_local_control(&cli) {
+            return finish_result("mux", Err(err), &cli);
+        }
+        let res = match command {
+            commands::mux_cli::MuxCommand::Lease {
+                action,
+                serial,
+                owner,
+                ttl_ms,
+                lease_dir,
+            } => {
+                let client = build_client(&cli, &rt_dir);
+                client
+                    .mux_lease_op(
+                        action,
+                        serial,
+                        owner.as_deref(),
+                        *ttl_ms,
+                        lease_dir.as_deref(),
+                        sess_key.as_deref(),
+                        cli.mock,
+                        true,
+                    )
+                    .and_then(|report| Ok(serde_json::to_value(report)?))
+            }
+            _ => commands::mux_cli::run_mux(command, &rt_dir, sess_key.as_deref(), cli.mock),
+        };
+        return finish_result("mux", res, &cli);
+    }
+    if let Commands::Screen { ref command } = cli.command {
+        let res = commands::screen_cli::run_screen(command);
+        return finish_result("screen", res, &cli);
+    }
+    if let Commands::ActionGuard { ref command } = cli.command {
+        let res = commands::guard_cli::run_action_guard(command);
+        return finish_result("action-guard", res, &cli);
+    }
+    if let Commands::Purchase { ref command } = cli.command {
+        let res = commands::purchase_cli::run_purchase(command, &rt_dir);
+        return finish_result("purchase", res, &cli);
     }
 
     // `health`: non-invasive read-only preflight (fleet alias aware, no daemon split).
@@ -2019,6 +2083,16 @@ fn enforce_cli_local_control(cli: &Cli) -> CoreResult<()> {
         }
         // P0-CL-01: `record start` captures the screen; `stop` / `status` stay read-only.
         Commands::Record { action, .. } if action.trim().eq_ignore_ascii_case("start") => true,
+        Commands::Mux { command } => match command {
+            commands::mux_cli::MuxCommand::Lease { action, .. } => matches!(
+                action.trim().to_ascii_lowercase().as_str(),
+                "acquire" | "release" | "renew"
+            ),
+            commands::mux_cli::MuxCommand::Breaker { action, .. } => {
+                action.trim().eq_ignore_ascii_case("reset")
+            }
+            _ => false,
+        },
         _ => false,
     };
     if denied {
@@ -2114,7 +2188,12 @@ fn cli_to_daemon_rpc(
 ) -> Option<CoreResult<(&'static str, Value)>> {
     let sk = session_key.map(ToString::to_string);
     match &cli.command {
-        Commands::Health { .. } | Commands::Ilux { .. } => None,
+        Commands::Health { .. }
+        | Commands::Ilux { .. }
+        | Commands::Mux { .. }
+        | Commands::Screen { .. }
+        | Commands::ActionGuard { .. }
+        | Commands::Purchase { .. } => None,
         Commands::Doctor { device } => Some(Ok((
             "doctor",
             json!({ "device_checks": device, "serial": cli.serial }),
@@ -4343,7 +4422,12 @@ async fn dispatch_command(
                 })
                 .await
         }
-        Commands::Health { .. } | Commands::Ilux { .. } => {
+        Commands::Health { .. }
+        | Commands::Ilux { .. }
+        | Commands::Mux { .. }
+        | Commands::Screen { .. }
+        | Commands::ActionGuard { .. }
+        | Commands::Purchase { .. } => {
             // `health` and `ilux` are intercepted in `run_cli` before dispatch (they bypass
             // the daemon split). Keep dispatch total: a direct call gets an explicit error.
             Err(CoreError::coded(

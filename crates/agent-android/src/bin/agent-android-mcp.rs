@@ -70,7 +70,7 @@ struct McpCli {
     #[arg(long, default_value = "gemini", env = "AGENT_ANDROID_SCHEMA_PROFILE")]
     schema_profile: String,
 
-    /// Tool profile for tools/list: full (all 40 tools, default) or compact (5 tools: observe, act, wait, script, status).
+    /// Tool profile for tools/list: full (all 47 tools, default) or compact (5 tools: observe, act, wait, script, status).
     #[arg(long, default_value = "full", env = "AGENT_ANDROID_MCP_PROFILE")]
     profile: String,
 
