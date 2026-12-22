@@ -2773,7 +2773,14 @@ impl AndroidClient {
         let state = guards.entry(dev.to_string()).or_insert_with(|| {
             let mut cfg = android_execution_kernel::replay::GuardConfig::default();
             cfg.sequence.max_timestamp_gap_ms = None;
-            super::DeviceActionGuardState::new(cfg)
+            let mut state = super::DeviceActionGuardState::new(cfg);
+            // The foreground query can fail on a healthy screen, and refusing everything then
+            // would also refuse the way out. Presses are judged by what the screen shows.
+            state.guard = state.guard.with_policy(
+                android_execution_kernel::replay::policy::PolicyEngine::new()
+                    .with_strict_unknown_package(false),
+            );
+            state
         });
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);

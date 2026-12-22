@@ -307,3 +307,64 @@ async fn a_refused_batch_still_lifts_the_finger_pressed_before_it() {
     assert!(device.client.send_input_fast(&tap, None, None, None).await.is_err());
     assert_eq!(device.delivered().len(), 2);
 }
+
+#[tokio::test]
+async fn ordinary_first_calls_go_through() {
+    let requests = [
+        AndroidAction { uri: Some("https://example.com/a".to_string()), ..action("launch_app") },
+        AndroidAction {
+            component: Some("com.example.notes/.MainActivity".to_string()),
+            ..action("launch_app")
+        },
+        AndroidAction { text: Some(String::new()), clear: true, ..action("type_text") },
+        AndroidAction {
+            text: Some(String::new()),
+            clear: true,
+            x: Some(500.0),
+            y: Some(900.0),
+            ..action("fill")
+        },
+    ];
+    for request in requests {
+        let device = device();
+        let result = device.act(&request).await;
+        assert!(result.is_ok(), "{request:?}: {result:?}");
+    }
+    let bank = AndroidAction {
+        component: Some("com.kakaobank.channel/.MainActivity".to_string()),
+        confirm_risky: true,
+        ..action("launch_app")
+    };
+    assert!(device().act(&bank).await.is_err());
+}
+
+#[tokio::test]
+async fn an_unknown_foreground_app_does_not_stop_the_way_out_or_ordinary_actions() {
+    let key = |name: &str| AndroidAction { key: Some(name.to_string()), ..action("press_key") };
+    let requests = [
+        action("home"),
+        action("back"),
+        AndroidAction { button: Some("home".to_string()), ..action("press_button") },
+        key("HOME"),
+        key("BACK"),
+        AndroidAction { x: Some(500.0), y: Some(900.0), ..action("tap") },
+        AndroidAction { package: Some("com.example.notes".to_string()), ..action("launch_app") },
+    ];
+    for request in requests {
+        let device = device();
+        device.backend.state.lock().unwrap().foreground_package = String::new();
+        let result = device.act(&request).await;
+        assert!(result.is_ok(), "{request:?}: {result:?}");
+    }
+    // Leaving a screen may take any number of presses.
+    let device = device();
+    device.backend.state.lock().unwrap().foreground_package = String::new();
+    for name in ["home", "back"] {
+        for _ in 0..4 {
+            device.act(&action(name)).await.unwrap();
+        }
+    }
+    for _ in 0..4 {
+        device.act(&key("BACK")).await.unwrap();
+    }
+}

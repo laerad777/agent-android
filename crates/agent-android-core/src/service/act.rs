@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use agent_android_protocol::{
     AxBounds, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
-    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_ESCAPE, KeyStroke, ScreenGeometry,
+    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_BACK, KEYCODE_ESCAPE, KEYCODE_HOME,
+    KeyStroke, ScreenGeometry,
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
     resolve_key_spec, scroll_swipe_coords,
 };
@@ -2889,16 +2890,13 @@ fn action_kind_from_android_action(
             ActionKind::Scroll { dx, dy }
         }
         "fill" | "type_text" => {
+            // Empty text is a real action: it clears the field.
             let raw = req.text.as_deref().unwrap_or("");
-            let text_meta = if raw.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "meta:{:016x}:len={}",
-                    super::fnv64_meta(raw.as_bytes()),
-                    raw.chars().count()
-                )
-            };
+            let text_meta = format!(
+                "meta:{:016x}:len={}",
+                super::fnv64_meta(raw.as_bytes()),
+                raw.chars().count()
+            );
             ActionKind::TextInput {
                 field: req.element_ref.clone(),
                 text: text_meta,
@@ -2918,15 +2916,14 @@ fn action_kind_from_android_action(
                 _ => ActionKind::KeyPress { key: btn },
             }
         }
-        "press_key" | "uhid_key" => ActionKind::KeyPress {
-            key: req
-                .key
-                .as_deref()
-                .or(req.button.as_deref())
-                .unwrap_or("")
-                .trim()
-                .to_string(),
-        },
+        "press_key" | "uhid_key" => {
+            let key = req.key.as_deref().or(req.button.as_deref()).unwrap_or("").trim();
+            match resolve_key_spec(key).map(|stroke| stroke.keycode) {
+                Ok(KEYCODE_HOME) => ActionKind::Home,
+                Ok(KEYCODE_BACK) => ActionKind::Back,
+                _ => ActionKind::KeyPress { key: key.to_string() },
+            }
+        }
         "uhid_mouse" => {
             let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
             let (wheel, pan) = (req.wheel.unwrap_or(0), req.pan.unwrap_or(0));
@@ -2941,9 +2938,20 @@ fn action_kind_from_android_action(
             }
         }
         "multi_touch" => ActionKind::Tap { x: 0, y: 0 },
-        "launch_app" => ActionKind::OpenApp {
-            package: req.package.clone().unwrap_or_default(),
-        },
+        "launch_app" => {
+            let component_pkg = req.component.as_deref().and_then(|c| c.split('/').next());
+            let package = req
+                .package
+                .as_deref()
+                .or(component_pkg)
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            match package {
+                Some(package) => ActionKind::OpenApp { package: package.to_string() },
+                // A link names no app; the URI policy has already judged it.
+                None => ActionKind::Command { name: act_name.to_string() },
+            }
+        }
         "back" => ActionKind::Back,
         "home" => ActionKind::Home,
         "rotate" | "vdisplay" | "display_power" | "terminate_app" | "push_file" | "dnd"
