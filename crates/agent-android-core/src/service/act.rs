@@ -1161,7 +1161,12 @@ impl AndroidClient {
         if (!self.policy.strict_block || is_escape) && !guard_screen.package.trim().is_empty() {
             guard_screen.package = "com.android.policy_exempt".to_string();
         }
-        self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
+        self.fence_device_action_auto(
+            &guard_serial,
+            guard_action,
+            action_detail(&act_name, req, resolved_xy),
+            &guard_screen,
+        )?;
 
         let exec_res: CoreResult<Value> = match act_name.as_str() {
             "tap" | "double_tap" | "long_press" => {
@@ -2924,10 +2929,13 @@ fn action_kind_from_android_action(
         },
         "uhid_mouse" => {
             let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
+            let (wheel, pan) = (req.wheel.unwrap_or(0), req.pan.unwrap_or(0));
             if mouse_buttons(req) != 0 {
                 ActionKind::KeyPress {
                     key: format!("mouse_button:{dx}:{dy}"),
                 }
+            } else if (wheel, pan) != (0, 0) {
+                ActionKind::Scroll { dx: pan, dy: wheel }
             } else {
                 ActionKind::Scroll { dx, dy }
             }
@@ -2939,11 +2947,44 @@ fn action_kind_from_android_action(
         "back" => ActionKind::Back,
         "home" => ActionKind::Home,
         "rotate" | "vdisplay" | "display_power" | "terminate_app" | "push_file" | "dnd"
-        | "open_notifications" => ActionKind::KeyPress {
-            key: format!("sys:{act_name}"),
+        | "open_notifications" => ActionKind::Command {
+            name: act_name.to_string(),
         },
         _ => ActionKind::KeyPress { key: String::new() },
     }
+}
+
+/// Hash of everything that makes this press, text or key different from another one. Session
+/// bookkeeping is left out, and so is how the target was addressed once its point is known:
+/// refs change with every observation, so a stuck loop would never look like a repeat.
+fn action_detail(act_name: &str, req: &AndroidAction, resolved_xy: Option<(i32, i32)>) -> u64 {
+    const BOOKKEEPING: &[&str] = &[
+        "action",
+        "serial",
+        "request_id",
+        "session_key",
+        "control_epoch",
+        "approval_token",
+        "approval_receipt",
+        "confirm_risky",
+        "observation_id",
+        "observe_after",
+        "observe_delay",
+        "observe_output_path",
+        "restrict_output_to_runtime",
+        "som",
+        "call_guard",
+        "banner_guard",
+    ];
+    const ADDRESSING: &[&str] = &["x", "y", "coord_space", "ref", "selector", "label"];
+    let mut args = serde_json::to_value(req).unwrap_or(Value::Null);
+    if let Some(map) = args.as_object_mut() {
+        map.retain(|key, _| {
+            !BOOKKEEPING.contains(&key.as_str())
+                && (resolved_xy.is_none() || !ADDRESSING.contains(&key.as_str()))
+        });
+    }
+    super::fnv64_meta(format!("{act_name}:{resolved_xy:?}:{args}").as_bytes())
 }
 
 #[cfg(test)]

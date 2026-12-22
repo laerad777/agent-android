@@ -1872,7 +1872,7 @@ impl AndroidClient {
             } else {
                 android_execution_kernel::replay::ActionKind::KeyPress { key: String::new() }
             };
-            self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
+            self.fence_device_action_auto(&guard_serial, guard_action, 0, &guard_screen)?;
             let send_res = self
                 .backend
                 .send_input_fast_events(events, target_opt)
@@ -2316,14 +2316,19 @@ impl AndroidClient {
                     dx: i32::from(dx),
                     dy: i32::from(dy),
                 },
-                "start_accessory" => android_execution_kernel::replay::ActionKind::KeyPress {
-                    key: "otg_start_accessory".to_string(),
+                "start_accessory" => android_execution_kernel::replay::ActionKind::Command {
+                    name: "otg_start_accessory".to_string(),
                 },
                 _ => android_execution_kernel::replay::ActionKind::KeyPress {
                     key: String::new(),
                 },
             };
-            self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
+            self.fence_device_action_auto(
+                &guard_serial,
+                guard_action,
+                u64::from(buttons),
+                &guard_screen,
+            )?;
 
             let act_owned = act.clone();
             let pool_arc = Arc::clone(&self.aoa_pool);
@@ -2675,6 +2680,7 @@ impl AndroidClient {
         &self,
         serial: &str,
         action: android_execution_kernel::replay::ActionKind,
+        detail: u64,
         screen: &android_execution_kernel::replay::ScreenContext,
     ) -> CoreResult<()> {
         self.estop.check_fast()?;
@@ -2705,7 +2711,8 @@ impl AndroidClient {
         state.next_seq = state.next_seq.saturating_add(1);
         let ts_ms = now_ms.max(state.last_ts_ms.saturating_add(1));
         state.last_ts_ms = ts_ms;
-        let event = android_execution_kernel::replay::ActionEvent::new(seq, ts_ms, action);
+        let event = android_execution_kernel::replay::ActionEvent::new(seq, ts_ms, action)
+            .with_detail(detail);
         let dec = state.guard.process(&event, screen);
         if dec.is_allowed() {
             Ok(())
