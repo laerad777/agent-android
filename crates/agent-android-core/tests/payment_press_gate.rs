@@ -453,3 +453,276 @@ async fn an_open_notification_shade_can_be_read() {
     );
     press(&screen, "tap_xy").await.unwrap();
 }
+
+/// Slide controls as dumps show them, centred on (540, 1200) with the knob at (120, 1200).
+fn slider(kind: &str, text: &str) -> String {
+    let track = format!(
+        r#"class="android.view.View" package="{SHOP}" resource-id="{SHOP}:id/track" bounds="[40,1100][1040,1300]""#
+    );
+    let knob = r#"<node class="android.widget.ImageView" bounds="[50,1110][230,1290]"/>"#;
+    let label = format!(
+        r#"<node text="{text}" class="android.widget.TextView" package="{SHOP}" bounds="[300,1150][780,1250]"/>"#
+    );
+    match kind {
+        "one node" => format!(r#"<node text="{text}" {track}/>"#),
+        "knob on a track" => format!("<node {track}>{label}{knob}</node>"),
+        "siblings" => format!("<node {track}/>{label}{knob}"),
+        "text only" => label,
+        other => unreachable!("{other}"),
+    }
+}
+
+fn show(content: &str) -> Screen {
+    let screen = screen(SHOP, "unused", false);
+    screen.backend.state.lock().unwrap().custom_ax_xml = Some(format!(
+        r#"<hierarchy><node class="android.widget.FrameLayout" package="{SHOP}" bounds="[0,0][1080,2400]">
+        <node text="상품 정보" class="android.widget.TextView" package="{SHOP}" bounds="[40,100][1040,200]"/>{content}</node></hierarchy>"#
+    ));
+    screen
+}
+
+const SLIDES: &[&str] = &[
+    "swipe",
+    "drag",
+    "swipe_direction",
+    "scroll_left",
+    "scroll_right",
+    "scroll_until",
+    "multi_touch",
+    "input_fast_batch",
+    "input_fast_stream",
+    "otg_abs_touch",
+];
+
+/// Slides from the knob to the end of the track, or as far as the gesture lets the caller choose.
+async fn slide(screen: &Screen, how: &str, confirm_risky: bool) -> Result<(), CoreError> {
+    let act = |action: &str| AndroidAction {
+        action: action.to_string(),
+        confirm_risky,
+        ..Default::default()
+    };
+    let towards = |action: &str, direction: &str| AndroidAction {
+        direction: Some(direction.to_string()),
+        ..act(action)
+    };
+    let step = |t_ms, action, x| TouchPlanStep { t_ms, pointer_id: 0, action, x, y: 1200 };
+    let fast = |action, x| InputFastEvent::touch(0, 0, action, x, 1200.0, 1.0, 0);
+    let events = [fast(0, 120.0), fast(1, 1000.0), fast(2, 1000.0)];
+    let request = match how {
+        "swipe" | "drag" => AndroidAction {
+            x: Some(120.0),
+            y: Some(1200.0),
+            x2: Some(1000.0),
+            y2: Some(1230.0),
+            ..act(how)
+        },
+        "swipe_direction" => towards("swipe", "right"),
+        "scroll_left" => towards("scroll", "left"),
+        "scroll_right" => towards("scroll", "right"),
+        "scroll_until" => AndroidAction {
+            until: Some(json!("text=없는 항목")),
+            max_steps: Some(1),
+            ..towards("scroll", "left")
+        },
+        "multi_touch" => AndroidAction {
+            touch_plan: Some(TouchPlan {
+                steps: vec![
+                    step(0, TouchAction::Down, 120),
+                    step(300, TouchAction::Move, 1000),
+                    step(320, TouchAction::Up, 1000),
+                ],
+                display_id: None,
+            }),
+            ..act("multi_touch")
+        },
+        "input_fast_batch" | "input_fast_stream" => {
+            let count = if how == "input_fast_batch" { 3 } else { 1 };
+            return screen
+                .client
+                .send_input_fast(&events[..count], None, None, None, confirm_risky)
+                .await
+                .map(drop);
+        }
+        "otg_abs_touch" => {
+            let at = Some("3644,16390");
+            return screen
+                .client
+                .otg_op_with_options("abs_touch", at, 0, 0, 0, None, None, None, confirm_risky)
+                .await
+                .map(drop);
+        }
+        other => unreachable!("{other}"),
+    };
+    screen.client.act(&request).await.map(drop)
+}
+
+#[tokio::test]
+async fn sliding_a_payment_transfer_or_auth_control_needs_approval() {
+    let mut open = Vec::new();
+    let mut tried = 0;
+    for text in ["밀어서 결제", "슬라이드하여 송금", "Slide to pay", "밀어서 본인인증"] {
+        for kind in ["one node", "knob on a track", "siblings", "text only"] {
+            for how in SLIDES {
+                // One finger going down says nothing yet if the dump shows no control there.
+                if kind == "text only" && matches!(*how, "input_fast_stream" | "otg_abs_touch") {
+                    continue;
+                }
+                tried += 1;
+                let screen = show(&slider(kind, text));
+                let result = slide(&screen, how, false).await;
+                let sent = screen.backend.state.lock().unwrap().action_log.len();
+                match result {
+                    Err(err) if err.code() == "APPROVAL_REQUIRED" && sent == 0 => {}
+                    other => {
+                        open.push(format!("{text} / {kind} / {how}: {:?}, {sent} sent", other.err()));
+                        continue;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                let approved = slide(&screen, how, true).await;
+                assert!(approved.is_ok(), "{text} / {kind} / {how}: {approved:?}");
+            }
+        }
+    }
+    assert!(open.is_empty(), "{} of {tried} open: {open:#?}", open.len());
+}
+
+#[tokio::test]
+async fn sliding_a_plainly_labelled_payment_control_needs_approval_too() {
+    for kind in ["one node", "knob on a track", "siblings"] {
+        for how in ["swipe", "drag", "scroll_left", "scroll_right", "multi_touch", "input_fast_batch"] {
+            let screen = show(&slider(kind, "결제하기"));
+            let err = slide(&screen, how, false).await.expect_err(how);
+            assert_eq!(err.code(), "APPROVAL_REQUIRED", "{kind} / {how}: {err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sliding_up_to_pay_needs_approval() {
+    let swipe = AndroidAction {
+        action: "swipe".to_string(),
+        x: Some(540.0),
+        y: Some(1200.0),
+        x2: Some(540.0),
+        y2: Some(300.0),
+        ..Default::default()
+    };
+    for (text, stops) in [("위로 밀어서 결제", true), ("결제하기", false), ("장바구니", false)] {
+        let result = show(&slider("one node", text)).client.act(&swipe).await;
+        assert_eq!(result.is_err(), stops, "{text}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn lists_scroll_freely_even_across_payment_buttons() {
+    let list = |class: &str, scrollable: bool, rows: &str| {
+        format!(
+            r#"<node class="{class}" package="{SHOP}" scrollable="{scrollable}" bounds="[0,200][1080,2300]">{rows}</node>"#
+        )
+    };
+    let rows = |text: &str| -> String {
+        (0..12)
+            .map(|i| 250 + i * 160)
+            .map(|top| {
+                let bottom = top + 150;
+                format!(
+                    r#"<node text="{text}" class="android.widget.Button" clickable="true" package="{SHOP}" bounds="[40,{top}][1040,{bottom}]"/>"#
+                )
+            })
+            .collect()
+    };
+    // A row of cards, each with its own buy button below the picture.
+    let cards: String = [0, 540]
+        .iter()
+        .map(|left| {
+            let right = left + 520;
+            format!(
+                r#"<node class="android.view.ViewGroup" package="{SHOP}" clickable="true" bounds="[{left},900][{right},1500]">
+                <node class="android.widget.ImageView" content-desc="운동화" package="{SHOP}" bounds="[{left},900][{right},1300]"/>
+                <node text="구매하기" class="android.widget.Button" clickable="true" package="{SHOP}" bounds="[{left},1330][{right},1480]"/></node>"#
+            )
+        })
+        .collect();
+    let recycler = "androidx.recyclerview.widget.RecyclerView";
+    let vertical = [("scroll", "down"), ("scroll", "up"), ("swipe", "up"), ("swipe", "down")];
+    let sideways = [("scroll", "left"), ("scroll", "right"), ("swipe", "left"), ("swipe", "right")];
+    for (content, gestures) in [
+        (list(recycler, true, &rows("구매하기")), vertical),
+        (list("android.view.View", true, &rows("구매하기")), vertical),
+        (rows("구매하기"), vertical),
+        (list(recycler, true, &rows("배송 조회")), vertical),
+        (list(recycler, true, &rows("배송 조회")), sideways),
+        (list("android.widget.HorizontalScrollView", true, &cards), sideways),
+        (slider("one node", "화면 밝기"), sideways),
+        (slider("one node", "밀어서 잠금 해제"), sideways),
+    ] {
+        for (action, direction) in gestures {
+            let request = AndroidAction {
+                action: action.to_string(),
+                direction: Some(direction.to_string()),
+                ..Default::default()
+            };
+            let result = show(&content).client.act(&request).await;
+            assert!(result.is_ok(), "{action} {direction}: {result:?}\n{content}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sideways_gestures_stop_on_an_unreadable_screen() {
+    for (cause, _) in UNREADABLE {
+        for how in ["scroll_left", "scroll_right", "scroll_until", "swipe_direction"] {
+            let screen = screen(SHOP, "장바구니", true);
+            blind(&screen, cause);
+            let err = slide(&screen, how, false).await.expect_err(how);
+            assert_eq!(err.code(), "APPROVAL_REQUIRED", "{cause} / {how}: {err}");
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            slide(&screen, how, true).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_long_sideways_scroll_stops_when_a_payment_slider_comes_up() {
+    let picture = |text: &str| {
+        let screen = show(&slider("one node", text));
+        screen.backend.state.lock().unwrap().custom_ax_xml.take().unwrap()
+    };
+    let request = |confirm_risky| AndroidAction {
+        action: "scroll".to_string(),
+        direction: Some("left".to_string()),
+        until: Some(json!("text=없는 항목")),
+        max_steps: Some(3),
+        confirm_risky,
+        ..Default::default()
+    };
+    for (confirm_risky, drags) in [(false, 1), (true, 3)] {
+        let screen = show("");
+        // One dump for the approval check, then one per step.
+        screen.backend.state.lock().unwrap().next_ax_xml =
+            ["첫 화면", "첫 화면", "밀어서 결제", "다음 화면", "끝"].map(picture).into();
+        let result = screen.client.act(&request(confirm_risky)).await;
+        assert_eq!(result.is_ok(), confirm_risky, "{result:?}");
+        if let Err(err) = result {
+            assert_eq!(err.code(), "APPROVAL_REQUIRED");
+        }
+        assert_eq!(screen.backend.state.lock().unwrap().action_log.len(), drags);
+    }
+}
+
+#[tokio::test]
+async fn an_upward_swipe_inside_one_tall_payment_button_needs_approval() {
+    let screen = show(&format!(
+        r#"<node text="결제하기" class="android.widget.Button" clickable="true" package="{SHOP}" bounds="[40,1000][1040,1350]"/>"#
+    ));
+    let swipe = AndroidAction {
+        action: "swipe".to_string(),
+        x: Some(540.0),
+        y: Some(1340.0),
+        x2: Some(540.0),
+        y2: Some(1010.0),
+        ..Default::default()
+    };
+    assert_eq!(screen.client.act(&swipe).await.unwrap_err().code(), "APPROVAL_REQUIRED");
+}

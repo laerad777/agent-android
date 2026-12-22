@@ -1,7 +1,7 @@
 //! Android device backend trait, live `AdbBackend` (ADB + embedded MIT Helper DEX + scrcpy),
 //! and deterministic stateful `MockAndroidBackend`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -6705,6 +6705,8 @@ pub struct MockState {
     pub mock_api_level: u32,
     pub mock_audio_pcm: Option<Vec<u8>>,
     pub mock_webview_cdp_eval_json: Option<String>,
+    /// Screens for the coming AX dumps, one each. The last one stays.
+    pub next_ax_xml: VecDeque<String>,
     pub mock_ax_fail: bool,
     /// Error code of a failing AX dump; `None` means `UIAUTOMATION_CONFLICT`.
     pub mock_ax_fail_code: Option<&'static str>,
@@ -6752,6 +6754,7 @@ impl Default for MockState {
             mock_api_level: 35,
             mock_audio_pcm: None,
             mock_webview_cdp_eval_json: None,
+            next_ax_xml: VecDeque::new(),
             mock_ax_fail: false,
             mock_ax_fail_code: None,
         }
@@ -7049,7 +7052,13 @@ impl AndroidBackend for MockAndroidBackend {
         _display_id: Option<u32>,
         _timeout: Option<Duration>,
     ) -> CoreResult<(AxDumpResult, Vec<String>)> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let st = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(next) = st.next_ax_xml.pop_front() {
+                st.custom_ax_xml = Some(next);
+            }
+            st.clone()
+        };
         if st.mock_ax_fail {
             return Err(CoreError::coded(
                 st.mock_ax_fail_code.unwrap_or("UIAUTOMATION_CONFLICT"),

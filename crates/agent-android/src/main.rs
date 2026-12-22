@@ -492,6 +492,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve sliding a payment, transfer or sign-in control, or scrolling sideways on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Multi-touch pinch/zoom gesture around center `(x, y)` (--allow-control).
     Pinch {
@@ -2640,6 +2643,7 @@ fn cli_to_daemon_rpc(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let act = AndroidAction {
                 action: "scroll".into(),
@@ -2650,6 +2654,7 @@ fn cli_to_daemon_rpc(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -3991,6 +3996,7 @@ async fn dispatch_command(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             run_cli_act(
                 &client,
@@ -4004,6 +4010,7 @@ async fn dispatch_command(
                     display_id: *display_id,
                     observe_after: *observe_after,
                     control_epoch: *control_epoch,
+                    confirm_risky: *confirm_risky,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -5406,7 +5413,7 @@ mod tests {
                 state.custom_ax_xml = Some(format!(
                     r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.shop" bounds="[0,0][1080,2400]">
                     <node text="고객센터" class="android.widget.TextView" package="com.example.shop" bounds="[40,2200][1040,2300]"/>
-                    <node text="{label}" class="android.widget.Button" package="com.example.shop" clickable="true" enabled="true" focused="true" bounds="[40,900][1040,1100]"/>
+                    <node text="{label}" class="android.widget.Button" package="com.example.shop" clickable="true" enabled="true" focused="true" bounds="[40,900][1040,1260]"/>
                     </node></hierarchy>"#
                 ));
             }
@@ -5433,6 +5440,7 @@ mod tests {
             &["tap", "--double", "540", "1000"],
             &["act", "tap", "--x", "540", "--y", "1000", "--label", "닫기"],
             &["swipe", "100", "1000", "1000", "1000"],
+            &["scroll", "left"],
             &["key", "enter"],
             &["key", "space"],
             &["type", "\n"],

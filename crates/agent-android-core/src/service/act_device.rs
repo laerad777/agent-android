@@ -7,21 +7,21 @@ use std::time::Duration;
 use agent_android_protocol::{
     AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN,
     INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
-    InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
-    ascii_to_hid_chord, discover_usb_aoa_devices, encode_aoa_keyboard_report,
-    encode_aoa_mouse_report, resolve_key_spec,
+    InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult,
+    ScreenGeometry, android_key_to_hid_usage, ascii_to_hid_chord, discover_usb_aoa_devices,
+    encode_aoa_keyboard_report, encode_aoa_mouse_report, resolve_key_spec,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
-use super::act::{PressScreen, SILENT_WEB_PAGE};
+use super::act::{GesturePath, PressScreen, SILENT_WEB_PAGE};
 use super::*;
 use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLockOptions};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
-    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, is_on_silent_web_page,
+    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, inspect_slide_start, is_on_silent_web_page,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::quarantine::HIDInputQuarantine;
@@ -1719,8 +1719,9 @@ impl AndroidClient {
                 .await
                 .map(|fg| fg.visible_packages)
                 .unwrap_or_default();
-            let screen = self.read_press_screen(target_opt, None).await;
-            let (sw, sh) = self.press_screen_size(target_opt).await;
+            let screen = self.read_press_screen(target_opt, None, false).await;
+            let geom = self.press_screen_size(target_opt).await;
+            let (sw, sh) = (geom.width, geom.height);
             let nodes = screen.nodes;
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
@@ -1789,6 +1790,13 @@ impl AndroidClient {
                             }
                         }
                     }
+                }
+                if tap_risk.is_none() {
+                    tap_risk = events
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.kind == INPUT_FAST_KIND_TOUCH && is_input_down(e))
+                        .find_map(|(i, down)| input_slide_risk(&nodes, down, &events[i + 1..], geom));
                 }
                 let presses = events.iter().any(|e| {
                     is_input_down(e)
@@ -1947,11 +1955,11 @@ impl AndroidClient {
     }
 
     /// Screen size for the shared press checks.
-    async fn press_screen_size(&self, serial: Option<&str>) -> (u32, u32) {
+    async fn press_screen_size(&self, serial: Option<&str>) -> ScreenGeometry {
         self.backend
             .get_geometry(serial, None)
             .await
-            .map_or((1080, 2400), |g| (g.width, g.height))
+            .unwrap_or_else(|_| ScreenGeometry::new(1080, 2400, 420, 0))
     }
 
     /// Approval of a risky press on the routes that carry a confirm flag but no receipt. Under
@@ -2138,7 +2146,7 @@ impl AndroidClient {
             };
 
             let screen = if matches!(act.as_str(), "abs_touch" | "tap" | "mouse" | "key") {
-                Some(self.read_press_screen(target_opt, None).await)
+                Some(self.read_press_screen(target_opt, None, false).await)
             } else {
                 None
             };
@@ -2147,7 +2155,8 @@ impl AndroidClient {
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
             if let Some(PressScreen { nodes, unreadable, .. }) = screen {
-                let (sw, sh) = self.press_screen_size(target_opt).await;
+                let geom = self.press_screen_size(target_opt).await;
+                let (sw, sh) = (geom.width, geom.height);
                 let mut unreadable = unreadable;
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
@@ -2189,7 +2198,7 @@ impl AndroidClient {
                             fg_pkgs.push(pkg);
                         }
                     }
-                    tap_risk = r;
+                    tap_risk = r.or_else(|| inspect_slide_start(&nodes, (px, py)));
                     if unreadable.is_none() && is_on_silent_web_page(&nodes, px, py) {
                         unreadable = Some(SILENT_WEB_PAGE.to_string());
                     }
@@ -2830,6 +2839,28 @@ fn ends_earlier_press(events: &[InputFastEvent]) -> bool {
         ev.kind == INPUT_FAST_KIND_RELEASE_ALL
             || (is_input_release(ev) && !pressed.contains(&(ev.kind, ev.pointer_id)))
     })
+}
+
+/// Risk of the slide that begins with `down`. Usually the rest of it comes in later calls.
+fn input_slide_risk(
+    nodes: &[AxNode],
+    down: &InputFastEvent,
+    later: &[InputFastEvent],
+    geom: ScreenGeometry,
+) -> Option<TapRisk> {
+    let point = |ev: &InputFastEvent| (ev.x.round() as i32, ev.y.round() as i32);
+    let from = point(down);
+    let end = later
+        .iter()
+        .take_while(|ev| !(is_input_down(ev) && ev.pointer_id == down.pointer_id))
+        .filter(|ev| ev.kind == INPUT_FAST_KIND_TOUCH && ev.pointer_id == down.pointer_id)
+        .last()
+        .map(point)
+        .filter(|&to| to != from);
+    match end {
+        Some(to) => GesturePath::new(from, to, geom).risk(nodes, None),
+        None => inspect_slide_start(nodes, from),
+    }
 }
 
 fn input_events_detail(events: &[InputFastEvent]) -> u64 {

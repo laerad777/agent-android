@@ -740,22 +740,114 @@ pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option
             return inspect_tap_risk_with_packages(nodes, x, y, Some(focused)).0;
         }
     }
-    nodes.iter().find_map(|n| {
-        [&n.text, &n.content_desc, &n.label].into_iter().find_map(|s| {
+    nodes.iter().find_map(sensitive_node_risk)
+}
+
+/// Payment, transfer, authentication or irreversible wording on the node itself.
+fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
+    let matched = [&node.text, &node.content_desc, &node.label]
+        .into_iter()
+        .find_map(|s| {
             let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
-            let matched = is_high_severity_payment_or_irreversible(s).or_else(|| {
+            is_high_severity_payment_or_irreversible(s).or_else(|| {
                 short
                     .then(|| match_sensitive_text(s))
                     .flatten()
                     .map(|keyword| keyword.name.to_string())
-            })?;
-            Some(TapRisk {
-                kind: "risky_label",
-                matched,
-                package: (!n.package.is_empty()).then(|| n.package.clone()),
             })
-        })
+        })?;
+    Some(TapRisk {
+        kind: "risky_label",
+        matched,
+        package: (!node.package.is_empty()).then(|| node.package.clone()),
     })
+}
+
+/// Whether the node tells the user to slide it (`밀어서 결제`, `Slide to pay`).
+fn asks_to_slide(node: &AxNode) -> bool {
+    [&node.text, &node.content_desc, &node.label].into_iter().any(|s| {
+        let folded = fold_confusables(s);
+        ["밀어", "슬라이드", "스와이프", "slide", "swipe"]
+            .iter()
+            .any(|word| folded.contains(word))
+    })
+}
+
+/// Wording of the control a finger is put down on. The knob of a slider has no text of its own; the
+/// track it lies on, or a text drawn over that track, has it. Texts that belong to a separate
+/// button nearby do not count.
+fn control_wording_at(
+    nodes: &[AxNode],
+    (x, y): (i32, i32),
+) -> impl Iterator<Item = (&AxNode, TapRisk)> {
+    let small_limit = small_control_limit(nodes);
+    let under_finger: Vec<&AxNode> = nodes
+        .iter()
+        .filter(|n| node_contains_point(n, x, y) && (n.bounds.area() as f64) < small_limit)
+        .collect();
+    nodes.iter().filter_map(move |n| {
+        let on_control = node_contains_point(n, x, y)
+            || nodes.iter().all(|other| {
+                !other.clickable || node_contains_point(other, x, y) || !node_inside(n, other)
+            });
+        let in_reach = on_control && under_finger.iter().any(|control| node_inside(n, control));
+        in_reach.then(|| sensitive_node_risk(n)).flatten().map(|risk| (n, risk))
+    })
+}
+
+/// Risk of putting a finger down at `from` and lifting it at `to`: pressing one button, or sliding
+/// a payment, transfer or sign-in control. Scrolling a page up or down stays free wherever it
+/// starts, unless the control there asks to be slid or is tall enough to hold the whole gesture.
+pub fn inspect_slide_risk(
+    nodes: &[AxNode],
+    from: (i32, i32),
+    to: (i32, i32),
+    sideways: bool,
+) -> Option<TapRisk> {
+    if sideways
+        && inspect_tap_risk_with_packages(nodes, to.0, to.1, None).0.is_some()
+        && let (Some(risk), _) = inspect_tap_risk_with_packages(nodes, from.0, from.1, None)
+    {
+        return Some(risk);
+    }
+    let stays_on = |n: &AxNode| {
+        n.clickable && node_contains_point(n, from.0, from.1) && node_contains_point(n, to.0, to.1)
+    };
+    if let Some((_, risk)) = control_wording_at(nodes, from)
+        .find(|(n, _)| sideways || asks_to_slide(n) || stays_on(n))
+    {
+        return Some(risk);
+    }
+    if !sideways {
+        return None;
+    }
+    // The track may be missing from the dump. Its text still lies across the finger's path.
+    const SAMPLES: i32 = 32;
+    let on_path = |n: &AxNode| {
+        (0..=SAMPLES).any(|i| {
+            let at = |a: i32, b: i32| {
+                (i64::from(a) + (i64::from(b) - i64::from(a)) * i64::from(i) / i64::from(SAMPLES))
+                    as i32
+            };
+            node_contains_point(n, at(from.0, to.0), at(from.1, to.1))
+        })
+    };
+    nodes
+        .iter()
+        .filter(|n| asks_to_slide(n) && on_path(n))
+        .find_map(sensitive_node_risk)
+}
+
+/// Risk of a finger going down where a slide may begin, before it is known where it goes.
+pub fn inspect_slide_start(nodes: &[AxNode], point: (i32, i32)) -> Option<TapRisk> {
+    control_wording_at(nodes, point)
+        .find(|(n, _)| asks_to_slide(n))
+        .map(|(_, risk)| risk)
+}
+
+/// Risk of moving a slider whose centre is at `point`.
+pub fn inspect_slider_risk(nodes: &[AxNode], point: (i32, i32)) -> Option<TapRisk> {
+    control_wording_at(nodes, point).next().map(|(_, risk)| risk)
 }
 
 const READ_ONLY_ACTIONS: &[&str] = &[
