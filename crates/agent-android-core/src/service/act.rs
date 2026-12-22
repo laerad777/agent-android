@@ -19,8 +19,8 @@ use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
-    detect_hidden_secure_keypad, is_on_silent_web_page, may_press_silent_web_page, screen_content,
-    inspect_slide_risk, inspect_slider_risk, inspect_tap_risk_with_packages,
+    detect_hidden_secure_keypad, first_risk, inspect_slide_risk, inspect_slider_risk,
+    inspect_tap_risk_with_packages, is_on_silent_web_page, may_press_silent_web_page, screen_content,
     inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
     match_irreversible_destructive_label, focused_control, pressed_control,
     sensitive_packages_by_area,
@@ -635,6 +635,7 @@ impl AndroidClient {
         {
             let mut best_risk: Option<TapRisk> = None;
             let mut best_prio = 0u8;
+            let mut payment = false;
             let mut all_pkgs: Vec<String> = Vec::new();
             for &(px, py) in &multi_touch_points {
                 let (r, pkgs) = inspect_tap_risk_with_packages(&resolved_ax_nodes, px, py, None);
@@ -644,6 +645,7 @@ impl AndroidClient {
                     }
                 }
                 if let Some(tr) = r {
+                    payment |= tr.payment;
                     let prio = if match_irreversible_destructive_label(&tr.matched).is_some() {
                         3
                     } else if match_financial_action_label(&tr.matched).is_some() {
@@ -656,6 +658,9 @@ impl AndroidClient {
                         best_risk = Some(tr);
                     }
                 }
+            }
+            if let Some(risk) = &mut best_risk {
+                risk.payment = payment;
             }
             (best_risk, all_pkgs)
         } else if matches!(
@@ -694,11 +699,14 @@ impl AndroidClient {
                 .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
                 .map(TapRisk::screen_unreadable);
         }
-        if tap_risk.is_none() && act_name == "multi_touch" {
-            tap_risk = req
+        if act_name == "multi_touch"
+            && tap_risk.as_ref().is_none_or(|risk| risk.is_control() && !risk.payment)
+        {
+            let slide = req
                 .touch_plan
                 .as_ref()
                 .and_then(|plan| touch_plan_slide_risk(plan, &resolved_ax_nodes));
+            tap_risk = first_risk(tap_risk.into_iter().chain(slide));
         }
         if tap_risk.is_none() && act_name == "set_slider" {
             tap_risk = match resolved_xy {
@@ -745,19 +753,19 @@ impl AndroidClient {
             Some(risk) if risk.is_control() && act_name == "fill" && !req.submit => {
                 PressTarget::Plain
             }
-            Some(risk) if risk.is_control() && group.is_some() => {
+            Some(risk) if risk.payment && group.is_some() => {
                 let point = multi_touch_points.first().copied().or(resolved_xy);
                 let display = req.display_id.unwrap_or(0);
                 match (control, point) {
                     (None, Some(point)) => {
                         let screen = self.press_screen_size(serial_opt, req.display_id).await;
-                        PressTarget::at(&resolved_ax_nodes, point, screen, display)
+                        PressTarget::payment_at(&resolved_ax_nodes, point, screen, display)
                     }
-                    (Some(control), _) => PressTarget::Control(display, control),
-                    (None, None) => PressTarget::Unclear,
+                    (Some(control), _) => PressTarget::Payment(display, control),
+                    (None, None) => PressTarget::Risky,
                 }
             }
-            Some(_) => PressTarget::Unclear,
+            Some(_) => PressTarget::Risky,
         };
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {

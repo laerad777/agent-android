@@ -1241,44 +1241,42 @@ pub(super) struct DeviceActionGuardState {
 /// Presses that one `batch` or one `send_input_fast` call has made so far.
 ///
 /// Such a call spells out everything it presses, so pressing one spot several times in it is meant
-/// (`1000` on a keypad) and is no stuck loop. The exception is a control that needs approval, like
-/// a payment button: one call presses it once.
+/// (`1000` on a keypad) and is no stuck loop. The exception is a control that needs approval: one
+/// call presses a payment or transfer button once, and any other as often as separate calls may.
 #[derive(Debug, Default)]
 pub(super) struct PressGroup {
     seen: Vec<(android_execution_kernel::replay::ActionKind, u64)>,
-    controls: Vec<(u32, AxBounds)>,
+    payments: Vec<(u32, AxBounds)>,
 }
 
 /// What a press lands on, for [`PressGroup`].
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PressTarget {
-    /// Needs no approval, or types a digit.
+    /// Needs no approval.
     Plain,
-    /// A payment, transfer, sign-in or destructive control on a display.
-    Control(u32, AxBounds),
-    /// Needs approval, but nobody can tell what is pressed: the screen cannot be read, or the
-    /// pointer may be anywhere.
-    Unclear,
+    /// A payment or transfer button on a display. What it shows does not matter: a price may look
+    /// like a key of a keypad.
+    Payment(u32, AxBounds),
+    /// Needs approval for something else, or nobody can tell what is pressed: the screen cannot be
+    /// read, or the pointer may be anywhere.
+    Risky,
 }
 
 impl PressTarget {
-    /// Target of a press at a point that needs approval for what lies there.
-    fn at(
+    /// Target of a press at a point that pays or transfers.
+    fn payment_at(
         nodes: &[AxNode],
         point: (i32, i32),
         screen: agent_android_protocol::ScreenGeometry,
         display: u32,
     ) -> Self {
-        if crate::policy::is_keypad_digit(nodes, point, screen) {
-            return Self::Plain;
-        }
         let control = crate::policy::pressed_control(nodes, point, screen);
-        Self::Control(display, control.unwrap_or(AxBounds::new(point.0, point.1, 1, 1)))
+        Self::Payment(display, control.unwrap_or(AxBounds::new(point.0, point.1, 1, 1)))
     }
 }
 
 impl PressGroup {
-    /// Whether the call has made this press before. Refuses to press a control again.
+    /// Whether the call has made this press before. Refuses to press a payment button again.
     fn admit(
         &mut self,
         action: &android_execution_kernel::replay::ActionKind,
@@ -1294,17 +1292,17 @@ impl PressGroup {
                 }
                 Ok(again)
             }
-            PressTarget::Control(display, bounds) => {
-                if self.controls.contains(&(display, bounds)) {
+            PressTarget::Payment(display, bounds) => {
+                if self.payments.contains(&(display, bounds)) {
                     return Err(CoreError::policy(
                         "ACTION_GUARD_BLOCKED",
-                        "One call cannot press the same payment, transfer, sign-in or destructive control twice. Look at the screen, then press it again in a call of its own.",
+                        "One call cannot press the same payment or transfer button twice. Look at the screen, then press it again in a call of its own.",
                     ));
                 }
-                self.controls.push((display, bounds));
+                self.payments.push((display, bounds));
                 Ok(false)
             }
-            PressTarget::Unclear => Ok(false),
+            PressTarget::Risky => Ok(false),
         }
     }
 }

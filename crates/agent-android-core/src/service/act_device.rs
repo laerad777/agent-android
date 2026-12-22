@@ -21,7 +21,7 @@ use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLock
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
-    focused_control, inspect_slide_start, inspect_tap_risk_with_packages,
+    first_risk, focused_control, inspect_slide_start, inspect_tap_risk_with_packages,
     inspect_untargeted_press_risk,
     is_on_silent_web_page, is_sensitive_screen, may_press_silent_web_page, pressed_control,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
@@ -1907,7 +1907,7 @@ impl AndroidClient {
                     key_action(ev.pointer_id, format!("input_fast:{}", ev.pointer_id))
                 };
                 let target = if unread {
-                    PressTarget::Unclear
+                    PressTarget::Risky
                 } else {
                     input_press_target(&nodes, ev, &events[i + 1..], geom)
                 };
@@ -2950,21 +2950,20 @@ fn input_press_target(
             return PressTarget::Plain;
         }
         return match inspect_untargeted_press_risk(nodes, true) {
-            Some(risk) if risk.is_control() => focused_control(nodes)
-                .map_or(PressTarget::Unclear, |control| PressTarget::Control(display, control)),
-            Some(_) => PressTarget::Unclear,
-            None if may_press_silent_web_page(nodes, true) => PressTarget::Unclear,
+            Some(risk) if risk.payment => focused_control(nodes)
+                .map_or(PressTarget::Risky, |control| PressTarget::Payment(display, control)),
+            Some(_) => PressTarget::Risky,
+            None if may_press_silent_web_page(nodes, true) => PressTarget::Risky,
             None => PressTarget::Plain,
         };
     }
     let (x, y) = (down.x.round() as i32, down.y.round() as i32);
-    let risk = inspect_tap_risk_with_packages(nodes, x, y, None)
-        .0
-        .or_else(|| input_slide_risk(nodes, down, later, geom));
-    match risk {
-        Some(risk) if risk.is_control() => PressTarget::at(nodes, (x, y), geom, display),
-        Some(_) => PressTarget::Unclear,
-        None if is_on_silent_web_page(nodes, x, y) => PressTarget::Unclear,
+    let tap = inspect_tap_risk_with_packages(nodes, x, y, None).0;
+    let slide = std::iter::once_with(|| input_slide_risk(nodes, down, later, geom)).flatten();
+    match first_risk(tap.into_iter().chain(slide)) {
+        Some(risk) if risk.payment => PressTarget::payment_at(nodes, (x, y), geom, display),
+        Some(_) => PressTarget::Risky,
+        None if is_on_silent_web_page(nodes, x, y) => PressTarget::Risky,
         None => PressTarget::Plain,
     }
 }

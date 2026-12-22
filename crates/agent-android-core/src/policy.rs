@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
 use android_core_platform::{
-    SplitLabel, TextPiece, find_split_labels, fold_confusables, match_sensitive_text,
+    SensitiveKind, SplitLabel, TextPiece, find_split_labels, fold_confusables, match_sensitive_text,
     rejoin_spaced_letters,
 };
 use chrono::Utc;
@@ -292,6 +292,9 @@ pub struct TapRisk {
     pub kind: &'static str,
     pub matched: String,
     pub package: Option<String>,
+    /// Whether the press may pay, order or transfer money. `matched` is only the first risky
+    /// wording there, so a "Send" button may move money too.
+    pub payment: bool,
 }
 
 /// [`TapRisk::kind`] of a press on a screen nobody could look at.
@@ -303,6 +306,7 @@ impl TapRisk {
             kind: SCREEN_UNREADABLE,
             matched: reason,
             package: None,
+            payment: false,
         }
     }
 
@@ -478,6 +482,33 @@ fn match_payment_button_reading(trimmed: &str) -> Option<String> {
         )
     });
     re.find(trimmed).map(|m| m.as_str().trim().to_string())
+}
+
+/// Whether the wording or the id of the node names a payment, an order or a transfer.
+fn names_payment(node: &AxNode) -> bool {
+    let is_payment =
+        |s: &str| match_sensitive_text(s).is_some_and(|k| k.kind == SensitiveKind::Payment);
+    let texts = [&node.text, &node.content_desc, &node.label];
+    if texts.into_iter().any(|s| {
+        match_any_reading(s, match_payment_button_reading).is_some()
+            || (s.chars().count() <= RISKY_LABEL_MAX_CHARS && is_payment(s))
+    }) {
+        return true;
+    }
+    if node.resource_id.is_empty() || texts.into_iter().any(|s| is_safe_label(s)) {
+        return false;
+    }
+    is_payment(node.resource_id.rsplit('/').next().unwrap_or_default())
+        || split_resource_id_tokens(&node.resource_id)
+            .iter()
+            .any(|token| matches!(token.as_str(), "pay" | "purchase" | "buy" | "transfer"))
+}
+
+/// The first of the risks of one press, which is about a payment if any of them is.
+pub(crate) fn first_risk(mut risks: impl Iterator<Item = TapRisk>) -> Option<TapRisk> {
+    let mut first = risks.next()?;
+    first.payment = first.payment || risks.any(|risk| risk.payment);
+    Some(first)
 }
 
 fn node_inside(child: &AxNode, parent: &AxNode) -> bool {
@@ -659,6 +690,19 @@ pub fn inspect_tap_risk_with_packages(
         }
     }
 
+    let is_pressed = |label: &SplitLabel| {
+        label
+            .button
+            .is_some_and(|i| clickable_box.is_some_and(|pressed| std::ptr::eq(pressed, &nodes[i])))
+            || label.pieces.iter().any(|&i| node_contains_point(&nodes[i], x, y))
+    };
+    let presses_payment = |scope: &[&AxNode]| {
+        scope.iter().any(|n| names_payment(n))
+            || split_labels(nodes)
+                .iter()
+                .any(|label| label.keyword.kind == SensitiveKind::Payment && is_pressed(label))
+    };
+
     // 1. Risky label or resource-id token check inside direct scope
     for m in &scope {
         for s in [&m.text, &m.content_desc, &m.label] {
@@ -668,6 +712,7 @@ pub fn inspect_tap_risk_with_packages(
                         kind: "risky_label",
                         matched: kw,
                         package: (!m.package.is_empty()).then(|| m.package.clone()),
+                        payment: presses_payment(&scope),
                     }),
                     scope_packages,
                 );
@@ -697,6 +742,7 @@ pub fn inspect_tap_risk_with_packages(
                         kind: "risky_resource_id",
                         matched: format!("id:{tok}"),
                         package: (!m.package.is_empty()).then(|| m.package.clone()),
+                        payment: presses_payment(&scope),
                     }),
                     scope_packages,
                 );
@@ -704,13 +750,10 @@ pub fn inspect_tap_risk_with_packages(
         }
     }
 
-    for label in split_labels(nodes) {
-        let on_button = label
-            .button
-            .is_some_and(|i| clickable_box.is_some_and(|pressed| std::ptr::eq(pressed, &nodes[i])));
-        if on_button || label.pieces.iter().any(|&i| node_contains_point(&nodes[i], x, y)) {
-            return (Some(split_label_risk(nodes, &label)), scope_packages);
-        }
+    let split = split_labels(nodes);
+    let pressed = split.iter().filter(|label| is_pressed(label));
+    if let Some(risk) = first_risk(pressed.map(|label| split_label_risk(nodes, label))) {
+        return (Some(risk), scope_packages);
     }
 
     // 1b. 12px safety hitbox margin around Payment / Irreversible buttons
@@ -727,6 +770,7 @@ pub fn inspect_tap_risk_with_packages(
                             kind: "risky_label",
                             matched: kw,
                             package: (!n.package.is_empty()).then(|| n.package.clone()),
+                            payment: names_payment(n),
                         }),
                         scope_packages,
                     );
@@ -760,6 +804,7 @@ pub fn inspect_tap_risk_with_packages(
                     kind: "settings_toggle",
                     matched,
                     package: (!m.package.is_empty()).then(|| m.package.clone()),
+                    payment: false,
                 }),
                 scope_packages,
             );
@@ -792,9 +837,13 @@ pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option
             return inspect_tap_risk_with_packages(nodes, x, y, Some(focused)).0;
         }
     }
-    nodes.iter().find_map(sensitive_node_risk).or_else(|| {
-        split_labels(nodes).first().map(|label| split_label_risk(nodes, label))
-    })
+    let split = std::iter::once_with(|| split_labels(nodes)).flatten();
+    first_risk(
+        nodes
+            .iter()
+            .filter_map(sensitive_node_risk)
+            .chain(split.map(|label| split_label_risk(nodes, &label))),
+    )
 }
 
 /// Payment, transfer and authentication words that several nodes spell together.
@@ -823,6 +872,7 @@ fn split_label_risk(nodes: &[AxNode], label: &SplitLabel) -> TapRisk {
             .iter()
             .map(|&i| nodes[i].package.clone())
             .find(|package| !package.is_empty()),
+        payment: label.keyword.kind == SensitiveKind::Payment,
     }
 }
 
@@ -843,6 +893,7 @@ fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
         kind: "risky_label",
         matched,
         package: (!node.package.is_empty()).then(|| node.package.clone()),
+        payment: names_payment(node),
     })
 }
 
@@ -870,22 +921,6 @@ pub(crate) fn pressed_control(
 /// Bounds of what a key press without a target lands on.
 pub(crate) fn focused_control(nodes: &[AxNode]) -> Option<AxBounds> {
     nodes.iter().find(|n| n.focused).map(|n| n.bounds)
-}
-
-/// Whether the point is on a key of an on-screen keypad: a button that shows only digits (`7`,
-/// `00`), whatever its id says.
-pub(crate) fn is_keypad_digit(nodes: &[AxNode], point: (i32, i32), screen: ScreenGeometry) -> bool {
-    let Some(key) = pressed_control(nodes, point, screen) else {
-        return false;
-    };
-    let mut texts = nodes
-        .iter()
-        .filter(|n| key.contains(&n.bounds, 0))
-        .flat_map(|n| [n.text.trim(), n.content_desc.trim()])
-        .filter(|text| !text.is_empty())
-        .peekable();
-    texts.peek().is_some()
-        && texts.all(|text| text.len() <= 3 && text.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether the node tells the user to slide it (`밀어서 결제`, `Slide to pay`).
@@ -938,9 +973,9 @@ pub fn inspect_slide_risk(
     let stays_on = |n: &AxNode| {
         n.clickable && node_contains_point(n, from.0, from.1) && node_contains_point(n, to.0, to.1)
     };
-    if let Some((_, risk)) = control_wording_at(nodes, from)
-        .find(|(n, _)| sideways || asks_to_slide(n) || stays_on(n))
-    {
+    let wording = control_wording_at(nodes, from)
+        .filter(|(n, _)| sideways || asks_to_slide(n) || stays_on(n));
+    if let Some(risk) = first_risk(wording.map(|(_, risk)| risk)) {
         return Some(risk);
     }
     if !sideways {
@@ -957,22 +992,23 @@ pub fn inspect_slide_risk(
             node_contains_point(n, at(from.0, to.0), at(from.1, to.1))
         })
     };
-    nodes
-        .iter()
-        .filter(|n| asks_to_slide(n) && on_path(n))
-        .find_map(sensitive_node_risk)
+    first_risk(
+        nodes
+            .iter()
+            .filter(|n| asks_to_slide(n) && on_path(n))
+            .filter_map(sensitive_node_risk),
+    )
 }
 
 /// Risk of a finger going down where a slide may begin, before it is known where it goes.
 pub fn inspect_slide_start(nodes: &[AxNode], point: (i32, i32)) -> Option<TapRisk> {
-    control_wording_at(nodes, point)
-        .find(|(n, _)| asks_to_slide(n))
-        .map(|(_, risk)| risk)
+    let wording = control_wording_at(nodes, point).filter(|(n, _)| asks_to_slide(n));
+    first_risk(wording.map(|(_, risk)| risk))
 }
 
 /// Risk of moving a slider whose centre is at `point`.
 pub fn inspect_slider_risk(nodes: &[AxNode], point: (i32, i32)) -> Option<TapRisk> {
-    control_wording_at(nodes, point).next().map(|(_, risk)| risk)
+    first_risk(control_wording_at(nodes, point).map(|(_, risk)| risk))
 }
 
 const READ_ONLY_ACTIONS: &[&str] = &[

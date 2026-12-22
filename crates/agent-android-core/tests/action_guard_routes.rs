@@ -484,11 +484,18 @@ async fn keys_that_press_nothing_and_scrolls_repeat_freely() {
 
 /// A 1080x2400 page with `label` on a button centred on (540, 1000), which holds the focus.
 fn device_showing(texts: &str, label: &str) -> Device {
+    device_with_button(texts, &format!(r#"text="{label}""#))
+}
+
+/// Like [`device_showing`], with any attributes on the button. The last line of the page tells its
+/// height: the dump leaves the empty frame out.
+fn device_with_button(texts: &str, attributes: &str) -> Device {
     let device = device();
     device.backend.state.lock().unwrap().custom_ax_xml = Some(format!(
         r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.notes" bounds="[0,0][1080,2400]">
         <node text="{texts}" class="android.widget.TextView" package="com.example.notes" bounds="[40,100][1040,200]"/>
-        <node text="{label}" class="android.widget.Button" clickable="true" focused="true" package="com.example.notes" bounds="[40,900][1040,1100]"/>
+        <node {attributes} class="android.widget.Button" clickable="true" focused="true" package="com.example.notes" bounds="[40,900][1040,1100]"/>
+        <node text="안내" class="android.widget.TextView" package="com.example.notes" bounds="[40,2300][1040,2400]"/>
         </node></hierarchy>"#
     ));
     device
@@ -744,13 +751,16 @@ async fn one_input_fast_call_may_press_the_same_spot_or_key_many_times() {
             }
         }
     }
-    // A keypad whose ids name what it is for needs approval, and then takes the same digit again.
+    // A key that needs approval is a risky control first and a digit second.
     let ids = |d: u32| format!(r#"text="{d}" resource-id="com.example.notes:id/pin_key_{d}""#);
-    let device = device_with_keypad("송금 비밀번호", ids);
-    let events = keypad_taps(&[0, 0, 0, 1]);
-    let err = device.client.send_input_fast(&events, None, None, None, false).await.unwrap_err();
-    assert_eq!(err.code(), "APPROVAL_REQUIRED");
-    device.client.send_input_fast(&events, None, None, None, true).await.unwrap();
+    for (digits, code) in [(&[0, 0, 1, 0][..], None), (&[0, 0, 0, 1], Some("ACTION_GUARD_BLOCKED"))] {
+        let device = device_with_keypad("송금 비밀번호", ids);
+        let events = keypad_taps(digits);
+        let err = device.client.send_input_fast(&events, None, None, None, false).await.unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED");
+        let result = device.client.send_input_fast(&events, None, None, None, true).await;
+        assert_eq!(result.err().map(|err| err.code().to_string()).as_deref(), code, "{digits:?}");
+    }
 }
 
 /// Presses the button centred on (540, 1000) twice in one `input_fast` call.
@@ -799,6 +809,90 @@ async fn one_call_cannot_press_a_payment_or_transfer_button_twice() {
                 assert_eq!(res["ok"], false, "{label} / {name}: {res}");
                 assert_eq!(res["error"], "ACTION_GUARD_BLOCKED", "{label} / {name}: {res}");
                 assert_eq!(pressed(&device), [json!([540, 1000]), json!(7)], "{label} / {name}");
+            }
+        }
+    }
+}
+
+/// `count` approved taps on the button centred on (540, 1000).
+fn button_taps(count: usize) -> (Vec<Value>, Vec<InputFastEvent>) {
+    let tap = [touch(DOWN, 540.0, 1000.0), touch(UP, 540.0, 1000.0)];
+    (vec![tap_step((540, 1000), true); count], tap.repeat(count))
+}
+
+/// Taps the button `limit + 1` times in one call. Only `limit` taps may go through.
+async fn one_call_presses_at_most(limit: usize, texts: &str, attributes: &str) {
+    for count in [limit, limit + 1] {
+        let refused = count > limit;
+        let (steps, events) = button_taps(count);
+        for stop_on_error in [false, true] {
+            let device = device_with_button(texts, attributes);
+            let res = batch(&device, &steps, stop_on_error).await;
+            assert_eq!(res["ok"], !refused, "{attributes} x{count}: {res}");
+            if refused {
+                assert_eq!(res["error"], "ACTION_GUARD_BLOCKED", "{attributes} x{count}: {res}");
+            }
+            assert_eq!(pressed(&device).len(), limit, "{attributes} x{count}: {res}");
+        }
+        let device = device_with_button(texts, attributes);
+        let result = device.client.send_input_fast(&events, None, None, None, true).await;
+        let code = result.err().map(|err| err.code().to_string());
+        assert_eq!(code.as_deref(), refused.then_some("ACTION_GUARD_BLOCKED"), "{attributes} x{count}");
+        let delivered = if refused { 0 } else { events.len() };
+        assert_eq!(device.delivered().len(), delivered, "{attributes} x{count}");
+    }
+}
+
+#[tokio::test]
+async fn a_payment_button_that_shows_only_digits_is_no_keypad_key() {
+    for attributes in [
+        r#"text="100" resource-id="com.example.notes:id/pay_100""#,
+        r#"text="1" resource-id="com.example.notes:id/btnTransfer""#,
+        r#"text="" content-desc="50" resource-id="com.example.notes:id/purchase""#,
+        r#"text="7" resource-id="com.example.notes:id/checkout_7""#,
+    ] {
+        one_call_presses_at_most(1, "메모", attributes).await;
+        for (name, events) in double_presses() {
+            let device = device_with_button("메모", attributes);
+            let result = device.client.send_input_fast(&events, None, None, None, true).await;
+            let err = result.expect_err(&format!("{attributes} / {name}"));
+            assert_eq!(err.code(), "ACTION_GUARD_BLOCKED", "{attributes} / {name}: {err}");
+            assert!(device.delivered().is_empty(), "{attributes} / {name}");
+        }
+    }
+    // Digits do not excuse any other risky button either.
+    one_call_presses_at_most(2, "메모", r#"text="3" resource-id="com.example.notes:id/delete_3""#).await;
+}
+
+#[tokio::test]
+async fn a_risky_button_that_moves_no_money_stops_at_the_third_press_of_one_call() {
+    for label in ["Send", "보내기", "삭제", "공유", "로그아웃", "인증번호 받기"] {
+        one_call_presses_at_most(2, "메모", &format!(r#"text="{label}""#)).await;
+    }
+    // Anything on the button that names a payment makes it one, not just its first word.
+    for attributes in [
+        r#"text="Send" resource-id="com.example.notes:id/btn_transfer""#,
+        r#"text="보내기" content-desc="송금 보내기""#,
+        r#"text="인증 후 결제""#,
+        r#"text="승인" resource-id="com.example.notes:id/payment_approve""#,
+    ] {
+        one_call_presses_at_most(1, "메모", attributes).await;
+    }
+}
+
+#[tokio::test]
+async fn one_batch_sends_several_messages() {
+    let send = tap_step((540, 1000), true);
+    let message = |text: &str| [json!({ "action": "type_text", "clear": true, "text": text }), send.clone()];
+    for texts in ["대화", "어제 송금했어요"] {
+        for messages in [&["first", "second"][..], &["first", "second", "third"]] {
+            for stop_on_error in [false, true] {
+                let device =
+                    device_with_button(texts, r#"text="Send" resource-id="com.example.notes:id/send""#);
+                let steps: Vec<Value> = messages.iter().flat_map(|text| message(text)).collect();
+                let res = batch(&device, &steps, stop_on_error).await;
+                assert_eq!(res["ok"], true, "{texts} / {messages:?}: {res}");
+                assert_eq!(pressed(&device).len(), messages.len(), "{texts} / {messages:?}: {res}");
             }
         }
     }
