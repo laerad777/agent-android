@@ -1680,6 +1680,85 @@ impl AdbBackend {
         Some(self.helper_client(serial).await)
     }
 
+    async fn send_input_fast_batch(
+        &self,
+        target: &str,
+        events: &[InputFastEvent],
+    ) -> CoreResult<()> {
+        // Always drop `input_fast_clients` lock BEFORE any `.await` to prevent AB-BA deadlocks
+        // with `teardown_helper_session` / `helper_for`, and never auto-replay after `send_batch`
+        // wrote events onto the wire.
+        let cached = { self.input_fast_clients.lock().await.remove(target) };
+        if let Some(mut client) = cached {
+            match client.send_batch(events, Duration::from_secs(4)).await {
+                Ok(()) => {
+                    let displaced = {
+                        self.input_fast_clients.lock().await.insert(target.to_string(), client)
+                    };
+                    if let Some(old) = displaced {
+                        old.close().await;
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    client.close().await;
+                    return Err(classify_transport_error("InputFast", err));
+                }
+            }
+        }
+        let helper = self.helper_for(target).await.ok_or_else(|| {
+            CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                "InputFast binary channel requires embedded helper DEX.",
+            )
+        })?;
+        let start_resp = helper.input_fast_start(Duration::from_secs(5)).await?;
+        let sock_name = start_resp
+            .get("socket")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| helper.active_socket_name().map(|s| format!("{s}_input")))
+            .ok_or_else(|| {
+                CoreError::coded(
+                    "INPUT_FAST_FAILED",
+                    "Helper input_fast_start did not return a socket name.",
+                )
+            })?;
+        let Some(secret) = helper.active_secret_bytes() else {
+            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+            return Err(CoreError::coded(
+                "INPUT_FAST_HANDSHAKE_FAILED",
+                "Helper InputFast channel requires active binary handshake secret.",
+            ));
+        };
+        let mut client = match InputFastClient::connect_localabstract(
+            &self.adb,
+            target,
+            &sock_name,
+            &secret,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+                return Err(CoreError::Protocol(err));
+            }
+        };
+        if let Err(err) = client.send_batch(events, Duration::from_secs(4)).await {
+            client.close().await;
+            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+            return Err(classify_transport_error("InputFast", err));
+        }
+        let displaced =
+            { self.input_fast_clients.lock().await.insert(target.to_string(), client) };
+        if let Some(old) = displaced {
+            old.close().await;
+        }
+        Ok(())
+    }
+
     async fn helper_client(&self, serial: &str) -> HelperDexClient {
         let mut map = self.helpers.lock().await;
         map.entry(serial.to_string())
@@ -5078,75 +5157,13 @@ impl AndroidBackend for AdbBackend {
             return Ok(());
         }
         let target = self.resolve_serial(serial).await?;
-        // Always drop `input_fast_clients` lock BEFORE any `.await` to prevent AB-BA deadlocks
-        // with `teardown_helper_session` / `helper_for`, and never auto-replay after `send_batch`
-        // wrote events onto the wire.
-        let cached = { self.input_fast_clients.lock().await.remove(&target) };
-        if let Some(mut client) = cached {
-            match client.send_batch(events, Duration::from_secs(4)).await {
-                Ok(()) => {
-                    let displaced = { self.input_fast_clients.lock().await.insert(target, client) };
-                    if let Some(old) = displaced {
-                        old.close().await;
-                    }
-                    return Ok(());
-                }
-                Err(err) => {
-                    client.close().await;
-                    return Err(classify_transport_error("InputFast", err));
-                }
-            }
+        let sent = self.send_input_fast_batch(&target, events).await;
+        if sent.is_err() && events.iter().all(InputFastEvent::is_release) {
+            // A finger must not stay down because its channel is gone. This releases everything
+            // over the command channel, past an open circuit breaker.
+            return self.release_all_inputs(Some(&target)).await;
         }
-        let helper = self.helper_for(&target).await.ok_or_else(|| {
-            CoreError::coded(
-                "HELPER_UNAVAILABLE",
-                "InputFast binary channel requires embedded helper DEX.",
-            )
-        })?;
-        let start_resp = helper.input_fast_start(Duration::from_secs(5)).await?;
-        let sock_name = start_resp
-            .get("socket")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| helper.active_socket_name().map(|s| format!("{s}_input")))
-            .ok_or_else(|| {
-                CoreError::coded(
-                    "INPUT_FAST_FAILED",
-                    "Helper input_fast_start did not return a socket name.",
-                )
-            })?;
-        let Some(secret) = helper.active_secret_bytes() else {
-            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-            return Err(CoreError::coded(
-                "INPUT_FAST_HANDSHAKE_FAILED",
-                "Helper InputFast channel requires active binary handshake secret.",
-            ));
-        };
-        let mut client = match InputFastClient::connect_localabstract(
-            &self.adb,
-            &target,
-            &sock_name,
-            &secret,
-            Duration::from_secs(5),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-                return Err(CoreError::Protocol(err));
-            }
-        };
-        if let Err(err) = client.send_batch(events, Duration::from_secs(4)).await {
-            client.close().await;
-            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-            return Err(classify_transport_error("InputFast", err));
-        }
-        let displaced = { self.input_fast_clients.lock().await.insert(target, client) };
-        if let Some(old) = displaced {
-            old.close().await;
-        }
-        Ok(())
+        sent
     }
 
     async fn audio_listen(

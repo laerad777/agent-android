@@ -2043,6 +2043,13 @@ impl InputFastEvent {
         }
     }
 
+    /// UP and CANCEL of a touch or key, and RELEASE_ALL.
+    pub fn is_release(&self) -> bool {
+        self.kind == INPUT_FAST_KIND_RELEASE_ALL
+            || (matches!(self.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
+                && matches!(self.action, INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL))
+    }
+
     /// Encode into the 30-byte big-endian wire frame.
     pub fn encode_be(&self) -> [u8; INPUT_FAST_EVENT_LEN] {
         let mut out = [0u8; INPUT_FAST_EVENT_LEN];

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_android_core::{AdbBackend, AndroidAction, AndroidBackend, AndroidClient};
-use agent_android_protocol::{AdbClient, AdbServerRpc};
+use agent_android_protocol::{AdbClient, AdbServerRpc, InputFastEvent};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -310,4 +310,39 @@ async fn a_tap_by_ref_stops_when_the_screen_can_no_longer_be_read() {
     let err = client.act(&tap).await.unwrap_err();
     assert_eq!(err.code(), "APPROVAL_REQUIRED", "{err}");
     assert!(err.to_string().contains("could not be read"), "{err}");
+}
+
+#[tokio::test]
+async fn lifting_a_finger_reaches_a_helper_that_keeps_dropping() {
+    let touch = |action| InputFastEvent::touch(0, 0, action, 10.0, 10.0, 1.0, 0);
+    let (down, moved, up, cancel) = (touch(0), touch(1), touch(2), touch(3));
+    let blocked = async || {
+        let device = Device::new(drops_taps).await;
+        assert!(!device.tap().await);
+        assert!(!device.tap().await);
+        device
+    };
+    for release in [up, cancel, InputFastEvent::key(0, 66, 2, 0, 0), InputFastEvent::release_all(0, 0)] {
+        let device = blocked().await;
+        let result = device.client().send_input_fast(&[release], None, None, None, false).await;
+        assert!(result.is_ok(), "{release:?}: {result:?}");
+        assert_eq!(device.count("release_all"), 1, "{release:?}");
+    }
+
+    // The end of a drag lifts the finger even though the drag itself cannot be sent.
+    let device = blocked().await;
+    let err = device.client().send_input_fast(&[moved, up], None, None, None, false).await.unwrap_err();
+    assert_eq!(err.code(), "HELPER_UNAVAILABLE");
+    assert_eq!(device.count("release_all"), 1);
+
+    // Pressing down still waits for the helper to recover.
+    let device = blocked().await;
+    let err = device.client().send_input_fast(&[down], None, None, None, false).await.unwrap_err();
+    assert_eq!(err.code(), "HELPER_UNAVAILABLE");
+    assert_eq!((device.count("input_fast_start"), device.count("release_all")), (0, 0));
+
+    // A helper that cannot be started cannot lift anything, and says so.
+    let device = blocked().await;
+    device.kill_helper();
+    assert!(device.client().send_input_fast(&[up], None, None, None, false).await.is_err());
 }

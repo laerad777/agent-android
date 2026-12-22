@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use agent_android_protocol::{
     AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN,
-    INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
+    INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
     InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult,
     ScreenGeometry, android_key_to_hid_usage, ascii_to_hid_chord, discover_usb_aoa_devices,
     encode_aoa_keyboard_report, encode_aoa_mouse_report, resolve_key_spec,
@@ -1696,7 +1696,7 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
-        if !events.is_empty() && events.iter().all(is_input_release) {
+        if !events.is_empty() && events.iter().all(InputFastEvent::is_release) {
             let res = self.release_input_fast(events, target_opt).await;
             self.finish_mutation_for_serial(
                 "send_input_fast",
@@ -1931,7 +1931,7 @@ impl AndroidClient {
             // it without completing the gesture.
             let releases: Vec<InputFastEvent> = events
                 .iter()
-                .filter(|e| is_input_release(e))
+                .filter(|e| e.is_release())
                 .cloned()
                 .map(|mut ev| {
                     ev.action = INPUT_FAST_ACTION_CANCEL;
@@ -2817,13 +2817,6 @@ impl AndroidClient {
     }
 }
 
-/// UP and CANCEL of a touch or key, and RELEASE_ALL.
-fn is_input_release(ev: &InputFastEvent) -> bool {
-    ev.kind == INPUT_FAST_KIND_RELEASE_ALL
-        || (matches!(ev.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
-            && matches!(ev.action, INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL))
-}
-
 fn is_input_down(ev: &InputFastEvent) -> bool {
     matches!(ev.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
         && ev.action == INPUT_FAST_ACTION_DOWN
@@ -2837,7 +2830,7 @@ fn ends_earlier_press(events: &[InputFastEvent]) -> bool {
             pressed.push((ev.kind, ev.pointer_id));
         }
         ev.kind == INPUT_FAST_KIND_RELEASE_ALL
-            || (is_input_release(ev) && !pressed.contains(&(ev.kind, ev.pointer_id)))
+            || (ev.is_release() && !pressed.contains(&(ev.kind, ev.pointer_id)))
     })
 }
 
