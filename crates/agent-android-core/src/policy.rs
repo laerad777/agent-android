@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use agent_android_protocol::AxNode;
+use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
 use android_core_platform::{fold_confusables, match_sensitive_text, rejoin_spaced_letters};
 use chrono::Utc;
 use regex::Regex;
@@ -795,6 +795,27 @@ fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
         matched,
         package: (!node.package.is_empty()).then(|| node.package.clone()),
     })
+}
+
+/// Whether the screen shows a payment, a transfer or authentication, so that pressing the same
+/// thing over and over may cost money or try a secret.
+pub(crate) fn is_sensitive_screen(nodes: &[AxNode]) -> bool {
+    nodes.iter().any(|n| n.password || sensitive_node_risk(n).is_some())
+}
+
+/// Bounds of the button at the point. A finger that stays on them presses it.
+pub(crate) fn pressed_control(
+    nodes: &[AxNode],
+    (x, y): (i32, i32),
+    screen: ScreenGeometry,
+) -> Option<AxBounds> {
+    // A clickable page or map is not a button.
+    let limit = f64::from(screen.width) * f64::from(screen.height) * TAP_SCOPE_MAX_AREA_RATIO;
+    nodes
+        .iter()
+        .filter(|n| n.clickable && node_contains_point(n, x, y) && (n.bounds.area() as f64) < limit)
+        .map(|n| n.bounds)
+        .min_by_key(AxBounds::area)
 }
 
 /// Whether the node tells the user to slide it (`밀어서 결제`, `Slide to pay`).

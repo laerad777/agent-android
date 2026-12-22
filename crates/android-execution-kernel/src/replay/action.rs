@@ -37,7 +37,7 @@ pub enum ActionKind {
     Recents,
     /// Explicit idle wait.
     Wait { ms: u64 },
-    /// Device command that presses nothing (rotate, push a file, stop an app).
+    /// Command or key that presses nothing (rotate, push a file, TAB, volume).
     Command { name: String },
 }
 
@@ -166,6 +166,9 @@ pub struct ActionEvent {
     /// Hash of the arguments [`ActionKind`] does not carry (hold time, mouse
     /// button, touch plan). Events with different details are not repeats.
     pub detail: u64,
+    /// The screen asks for a payment, a transfer or authentication, or nobody
+    /// knows what it asks for.
+    pub sensitive_screen: bool,
 }
 
 impl ActionEvent {
@@ -175,11 +178,17 @@ impl ActionEvent {
             timestamp_ms,
             action,
             detail: 0,
+            sensitive_screen: false,
         }
     }
 
     pub fn with_detail(mut self, detail: u64) -> Self {
         self.detail = detail;
+        self
+    }
+
+    pub fn on_sensitive_screen(mut self, sensitive: bool) -> Self {
+        self.sensitive_screen = sensitive;
         self
     }
 }

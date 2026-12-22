@@ -162,7 +162,7 @@ async fn the_third_identical_press_text_or_key_still_stops() {
     let repeated = [
         AndroidAction { x: Some(500.0), y: Some(900.0), ..action("tap") },
         AndroidAction { text: Some("hello".to_string()), ..action("type_text") },
-        AndroidAction { key: Some("TAB".to_string()), ..action("press_key") },
+        AndroidAction { key: Some("ENTER".to_string()), ..action("press_key") },
         AndroidAction { button: Some("left".to_string()), ..action("uhid_mouse") },
     ];
     for request in repeated {
@@ -428,5 +428,167 @@ async fn the_app_that_would_really_start_is_the_one_that_is_judged() {
         ] {
             device_with(strict_block).act(&launch(package, component)).await.unwrap();
         }
+    }
+}
+
+fn with_key(name: &str, key: &str) -> AndroidAction {
+    AndroidAction { key: Some(key.to_string()), ..action(name) }
+}
+
+#[tokio::test]
+async fn keys_that_press_nothing_and_scrolls_repeat_freely() {
+    let mut requests: Vec<AndroidAction> = ["volume_up", "volume_down", "recents"]
+        .map(|button| AndroidAction { button: Some(button.to_string()), ..action("press_button") })
+        .into();
+    for key in ["TAB", "DEL", "FORWARD_DEL", "0", "w", "DPAD_DOWN", "PAGE_DOWN", "MOVE_END", "ESCAPE", "volume_up"] {
+        requests.push(with_key("press_key", key));
+    }
+    requests.push(with_key("uhid_key", "TAB"));
+    for request in requests {
+        let device = device();
+        for attempt in 0..5 {
+            let result = device.act(&request).await;
+            assert!(result.is_ok(), "{request:?} #{attempt}: {result:?}");
+        }
+    }
+
+    let scroll = [
+        touch(DOWN, 500.0, 1500.0),
+        touch(MOVE, 500.0, 1100.0),
+        touch(UP, 500.0, 700.0),
+    ];
+    let mut streams: Vec<Vec<InputFastEvent>> = vec![scroll.to_vec()];
+    for keycode in [4, 3, 61, 67, 7, 51, 24] {
+        streams.push(vec![key(keycode, DOWN), key(keycode, UP)]);
+    }
+    for events in streams {
+        let device = device();
+        for _ in 0..5 {
+            device.stream(&events).await;
+        }
+        let device = self::device();
+        for attempt in 0..5 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let result = device.client.send_input_fast(&events, None, None, None, false).await;
+            assert!(result.is_ok(), "{events:?} #{attempt}: {result:?}");
+        }
+    }
+
+    let device = device();
+    for attempt in 0..5 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let result = device.client.otg_op("key", Some("TAB"), 0, 0, 0, Some(SERIAL)).await;
+        assert!(result.is_ok(), "#{attempt}: {result:?}");
+    }
+}
+
+/// A 1080x2400 page with `label` on a button centred on (540, 1000), which holds the focus.
+fn device_showing(texts: &str, label: &str) -> Device {
+    let device = device();
+    device.backend.state.lock().unwrap().custom_ax_xml = Some(format!(
+        r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.notes" bounds="[0,0][1080,2400]">
+        <node text="{texts}" class="android.widget.TextView" package="com.example.notes" bounds="[40,100][1040,200]"/>
+        <node text="{label}" class="android.widget.Button" clickable="true" focused="true" package="com.example.notes" bounds="[40,900][1040,1100]"/>
+        </node></hierarchy>"#
+    ));
+    device
+}
+
+/// Approved presses of the button centred on (540, 1000).
+const REPEATED_PRESSES: &[&str] = &[
+    "tap", "slide", "enter", "digit", "mouse", "fast_tap", "fast_tap_streamed", "fast_drag_on_button",
+    "fast_enter", "fast_digit", "otg_tap", "otg_enter",
+];
+
+async fn approved_press(device: &Device, how: &str) -> Result<(), CoreError> {
+    let at = |name: &str| AndroidAction { x: Some(540.0), y: Some(1000.0), ..action(name) };
+    let fast = async |events: &[InputFastEvent]| {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        device.client.send_input_fast(events, None, None, None, true).await.map(drop)
+    };
+    let otg = async |name, text| {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        device
+            .client
+            .otg_op_with_options(name, Some(text), 0, 0, 0, None, None, None, true)
+            .await
+            .map(drop)
+    };
+    let (down, up) = (touch(DOWN, 540.0, 1000.0), touch(UP, 540.0, 1000.0));
+    let request = match how {
+        "tap" => at("tap"),
+        "slide" => AndroidAction { x2: Some(900.0), y2: Some(1000.0), ..at("swipe") },
+        "enter" => with_key("press_key", "ENTER"),
+        "digit" => with_key("press_key", "0"),
+        "mouse" => AndroidAction { buttons: Some(1), ..action("uhid_mouse") },
+        "fast_tap" => return fast(&[down, up]).await,
+        "fast_tap_streamed" => {
+            fast(&[down]).await?;
+            return fast(&[up]).await;
+        }
+        "fast_drag_on_button" => return fast(&[down, touch(MOVE, 700.0, 1000.0), touch(UP, 900.0, 1000.0)]).await,
+        "fast_enter" => return fast(&[key(66, DOWN), key(66, UP)]).await,
+        "fast_digit" => return fast(&[key(7, DOWN), key(7, UP)]).await,
+        "otg_tap" => return otg("tap", "16383,13653").await,
+        "otg_enter" => return otg("key", "ENTER").await,
+        other => unreachable!("{other}"),
+    };
+    device.act(&AndroidAction { confirm_risky: true, ..request }).await.map(drop)
+}
+
+/// Presses the button three times with `between` after each press. The third must stop.
+async fn third_press_stops(texts: &str, label: &str, how: &str, between: Option<&str>) {
+    let device = device_showing(texts, label);
+    for attempt in 0..3 {
+        let result = approved_press(&device, how).await;
+        let case = format!("{label} / {how} / {between:?} #{attempt}: {result:?}");
+        if attempt == 2 {
+            assert_eq!(result.expect_err(&case).code(), "ACTION_GUARD_BLOCKED", "{case}");
+            return;
+        }
+        assert!(result.is_ok(), "{case}");
+        let result = match between {
+            None => continue,
+            Some("rotate") => {
+                let direction = Some(["portrait", "landscape"][attempt].to_string());
+                device.act(&AndroidAction { direction, ..action("rotate") }).await
+            }
+            Some("fast_tab") => {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                device.client.send_input_fast(&[key(61, DOWN)], None, None, None, false).await
+            }
+            Some(name) => device.act(&with_key("press_key", name)).await,
+        };
+        assert!(result.is_ok(), "{between:?}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_third_press_on_a_payment_transfer_or_auth_screen_stops_even_when_approved() {
+    let mut cases = tokio::task::JoinSet::new();
+    for (texts, label) in [
+        ("주문서", "결제하기"),
+        ("받는 분 확인", "송금하기"),
+        ("인증번호 입력", "확인"),
+        ("이체 금액", "다음"),
+    ] {
+        for how in REPEATED_PRESSES {
+            // Things that press nothing do not make the next press a new one.
+            for between in [None, Some("rotate"), Some("TAB"), Some("volume_up"), Some("fast_tab")] {
+                cases.spawn(third_press_stops(texts, label, how, between));
+            }
+        }
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn on_an_ordinary_screen_a_command_in_between_makes_the_next_press_a_new_one() {
+    let device = device_showing("메모", "새로고침");
+    for attempt in 0..4 {
+        approved_press(&device, "tap").await.unwrap_or_else(|err| panic!("#{attempt}: {err}"));
+        device.act(&with_key("press_key", "TAB")).await.unwrap();
     }
 }

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use agent_android_protocol::{
     AxBounds, AxDumpResult, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
-    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_BACK, KEYCODE_ESCAPE, KEYCODE_HOME,
+    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_ESCAPE,
     KeyStroke, ScreenGeometry,
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
-    resolve_key_spec, scroll_swipe_coords,
+    resolve_button_keycode, resolve_key_spec, scroll_swipe_coords,
 };
 use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
@@ -21,8 +21,8 @@ use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
     detect_hidden_secure_keypad, is_on_silent_web_page, may_press_silent_web_page, screen_content,
     inspect_slide_risk, inspect_slider_risk, inspect_tap_risk_with_packages,
-    inspect_untargeted_press_risk, match_financial_action_label,
-    match_irreversible_destructive_label, sensitive_packages_by_area,
+    inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
+    match_irreversible_destructive_label, pressed_control, sensitive_packages_by_area,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
@@ -662,6 +662,8 @@ impl AndroidClient {
             "tap" | "double_tap" | "long_press" | "fill" | "set_slider" | "multi_touch"
         );
         let clicks = act_name == "uhid_mouse" && mouse_buttons(req) != 0;
+        let mut sensitive_screen = (presses_point || clicks)
+            && (screen_unreadable.is_some() || is_sensitive_screen(&resolved_ax_nodes));
         if tap_risk.is_none() && clicks {
             tap_risk = inspect_untargeted_press_risk(&resolved_ax_nodes, false);
         }
@@ -707,12 +709,20 @@ impl AndroidClient {
         } else {
             None
         };
+        let mut stays_on_control = false;
         if tap_risk.is_none() {
             let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
-            tap_risk = self
-                .indirect_press_risk(&act_name, req, path, serial_opt)
-                .await;
+            let press = self.indirect_press(&act_name, req, path, serial_opt).await;
+            tap_risk = press.risk;
+            sensitive_screen |= press.sensitive_screen;
+            stays_on_control = press.stays_on_control;
         }
+        // An approved slide of such a control presses it, however far it goes.
+        stays_on_control |= tap_risk.as_ref().is_some_and(|risk| risk.label().is_some());
+        sensitive_screen |= tap_risk.is_some()
+            || effective_fg_pkgs
+                .iter()
+                .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -1183,7 +1193,16 @@ impl AndroidClient {
             None => self.effective_quarantine_serial(None),
         };
         let mut guard_screen = super::verified_screen_context(&effective_fg_pkgs);
-        let guard_action = action_kind_from_android_action(&act_name, req, resolved_xy);
+        let guard_action = match &gesture {
+            // A slide along one button on such a screen presses it.
+            Some(Ok(path)) if sensitive_screen && stays_on_control => {
+                android_execution_kernel::replay::ActionKind::Tap {
+                    x: path.from.0.max(0),
+                    y: path.from.1.max(0),
+                }
+            }
+            _ => action_kind_from_android_action(&act_name, req, resolved_xy, sensitive_screen),
+        };
         let is_escape = matches!(
             guard_action,
             android_execution_kernel::replay::ActionKind::Home
@@ -1196,6 +1215,7 @@ impl AndroidClient {
             &guard_serial,
             guard_action,
             action_detail(&act_name, req, resolved_xy),
+            sensitive_screen,
             &guard_screen,
         )?;
 
@@ -2090,21 +2110,24 @@ impl AndroidClient {
 
     /// Risk of actions that press a control without naming it: a swipe or scroll that stays on one
     /// button or slides a control, and ENTER / SPACE / D-pad center on the focused control.
-    async fn indirect_press_risk(
+    async fn indirect_press(
         &self,
         act_name: &str,
         req: &AndroidAction,
         path: Option<&GesturePath>,
         serial: Option<&str>,
-    ) -> Option<TapRisk> {
-        if path.is_none() && !presses_focused_control(act_name, req) {
-            return None;
+    ) -> IndirectPress {
+        let presses = path.is_some() || presses_focused_control(act_name, req);
+        if !presses && !types_character(act_name, req) {
+            return IndirectPress::default();
         }
         // The knob and the track of a slider are often nodes without any text.
         let PressScreen { nodes, unreadable, .. } = self
             .read_press_screen(serial, req.display_id, path.is_some())
             .await;
-        match path {
+        let sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
+        let risk = match path {
+            _ if !presses => None,
             None => inspect_untargeted_press_risk(&nodes, true).or_else(|| {
                 unreadable
                     .or_else(|| {
@@ -2113,7 +2136,12 @@ impl AndroidClient {
                     .map(TapRisk::screen_unreadable)
             }),
             Some(path) => path.risk(&nodes, unreadable),
-        }
+        };
+        let stays_on_control = path.is_some_and(|path| {
+            pressed_control(&nodes, path.from, path.geom)
+                .is_some_and(|control| point_in_ax_bounds(path.to.0, path.to.1, control))
+        });
+        IndirectPress { risk, sensitive_screen, stays_on_control }
     }
 
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
@@ -2714,6 +2742,15 @@ impl AndroidClient {
     }
 }
 
+/// See [`AndroidClient::indirect_press`].
+#[derive(Default)]
+struct IndirectPress {
+    risk: Option<TapRisk>,
+    sensitive_screen: bool,
+    /// The gesture begins and ends on one button.
+    stays_on_control: bool,
+}
+
 /// See [`AndroidClient::read_press_screen`].
 pub(super) struct PressScreen {
     pub(super) nodes: Vec<AxNode>,
@@ -3013,6 +3050,7 @@ fn action_kind_from_android_action(
     act_name: &str,
     req: &AndroidAction,
     resolved_xy: Option<(i32, i32)>,
+    sensitive_screen: bool,
 ) -> android_execution_kernel::replay::ActionKind {
     use android_execution_kernel::replay::ActionKind;
     match act_name {
@@ -3076,18 +3114,16 @@ fn action_kind_from_android_action(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            match btn.as_str() {
-                "home" => ActionKind::Home,
-                "back" => ActionKind::Back,
-                _ => ActionKind::KeyPress { key: btn },
+            match resolve_button_keycode(&btn) {
+                Ok(keycode) => key_action(keycode, btn, sensitive_screen),
+                Err(_) => ActionKind::KeyPress { key: btn },
             }
         }
         "press_key" | "uhid_key" => {
             let key = req.key.as_deref().or(req.button.as_deref()).unwrap_or("").trim();
-            match resolve_key_spec(key).map(|stroke| stroke.keycode) {
-                Ok(KEYCODE_HOME) => ActionKind::Home,
-                Ok(KEYCODE_BACK) => ActionKind::Back,
-                _ => ActionKind::KeyPress { key: key.to_string() },
+            match resolve_key_spec(key) {
+                Ok(stroke) => key_action(stroke.keycode, key.to_string(), sensitive_screen),
+                Err(_) => ActionKind::KeyPress { key: key.to_string() },
             }
         }
         "uhid_mouse" => {

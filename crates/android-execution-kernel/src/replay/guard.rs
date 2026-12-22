@@ -90,6 +90,8 @@ pub struct ActionGuard {
     audit: AuditLog,
     allowed_count: u64,
     blocked_count: u64,
+    /// Something that presses nothing came after the last press.
+    commanded: bool,
 }
 
 impl Default for ActionGuard {
@@ -107,6 +109,7 @@ impl ActionGuard {
             audit: AuditLog::new(config.audit_capacity),
             allowed_count: 0,
             blocked_count: 0,
+            commanded: false,
         }
     }
 
@@ -133,6 +136,11 @@ impl ActionGuard {
 
     pub fn policy(&self) -> &PolicyEngine {
         &self.policy
+    }
+
+    /// The last press turned out to be a scroll. The next action repeats nothing.
+    pub fn interrupt_repeat(&mut self) {
+        self.loops.interrupt();
     }
 
     /// Evaluate one event against screen context.
@@ -190,6 +198,15 @@ impl ActionGuard {
         }
 
         let summary = summarize_action(&event.action);
+        if let ActionKind::Command { .. } = event.action {
+            self.commanded = true;
+            return self.allow(event, screen, &summary);
+        }
+        // A command makes the next press a new one, except where a repeated press costs money or
+        // tries a secret: there it stays the third press of the same button.
+        if std::mem::take(&mut self.commanded) && !event.sensitive_screen {
+            self.loops.interrupt();
+        }
         let mut fp =
             action_fingerprint(&event.action) ^ event.detail.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
         if is_repeatable_navigation(&event.action) {
@@ -215,6 +232,15 @@ impl ActionGuard {
             return GuardDecision::block(vec![GuardReason::Loop(breach)]);
         }
 
+        self.allow(event, screen, &summary)
+    }
+
+    fn allow(
+        &mut self,
+        event: &ActionEvent,
+        screen: &ScreenContext,
+        summary: &str,
+    ) -> GuardDecision {
         self.allowed_count = self.allowed_count.saturating_add(1);
         self.audit.record(
             event.timestamp_ms,
@@ -228,8 +254,8 @@ impl ActionGuard {
     }
 }
 
-/// Paging through a list, leaving a screen, opening apps and device commands
-/// repeat on purpose; the loop breaker watches only presses, text and keys.
+/// Paging through a list, leaving a screen and opening apps repeat on purpose;
+/// the loop breaker watches only presses, text and keys.
 /// A zero scroll carries no movement (it stands for a pointer click).
 fn is_repeatable_navigation(action: &ActionKind) -> bool {
     matches!(
@@ -238,7 +264,6 @@ fn is_repeatable_navigation(action: &ActionKind) -> bool {
             | ActionKind::Back
             | ActionKind::Home
             | ActionKind::OpenApp { .. }
-            | ActionKind::Command { .. }
     ) || matches!(action, ActionKind::Scroll { dx, dy } if (*dx, *dy) != (0, 0))
 }
 

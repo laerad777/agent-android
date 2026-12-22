@@ -22,7 +22,7 @@ use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
     inspect_slide_start, inspect_tap_risk_with_packages, inspect_untargeted_press_risk,
-    is_on_silent_web_page, may_press_silent_web_page,
+    is_on_silent_web_page, is_sensitive_screen, may_press_silent_web_page, pressed_control,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::quarantine::HIDInputQuarantine;
@@ -1697,7 +1697,12 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
+        let guard_serial = match serial {
+            Some(s) => s.trim().to_string(),
+            None => self.effective_quarantine_serial(None),
+        };
         if !events.is_empty() && events.iter().all(InputFastEvent::is_release) {
+            self.follow_fingers(&guard_serial, events);
             let res = self.release_input_fast(events, target_opt).await;
             self.finish_mutation_for_serial(
                 "send_input_fast",
@@ -1730,6 +1735,7 @@ impl AndroidClient {
             let geom = self.press_screen_size(target_opt, display_id).await;
             let (sw, sh) = (geom.width, geom.height);
             let nodes = screen.nodes;
+            let mut sensitive_screen = screen.unreadable.is_some() || is_sensitive_screen(&nodes);
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
@@ -1824,6 +1830,10 @@ impl AndroidClient {
                         .map(TapRisk::screen_unreadable);
                 }
             }
+            sensitive_screen |= tap_risk.is_some()
+                || fg_pkgs
+                    .iter()
+                    .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
             let audit_args = json!({ "event_count": events.len() });
             let mut policy_res = self.policy.check_action(
                 "send_input_fast",
@@ -1875,32 +1885,42 @@ impl AndroidClient {
                     "event_count": events.len(),
                 }));
             }
-            let guard_serial = match serial {
-                Some(s) => s.trim().to_string(),
-                None => self.effective_quarantine_serial(None),
-            };
             let mut guard_screen = super::verified_screen_context(&fg_pkgs);
             if !self.policy.strict_block && !guard_screen.package.trim().is_empty() {
                 guard_screen.package = "com.android.policy_exempt".to_string();
             }
-            // Only a touch or key going down starts a press; moves belong to the press before them.
-            if let Some(down) = events.iter().find(|e| is_input_down(e)) {
-                let guard_action = if down.kind == INPUT_FAST_KIND_TOUCH {
+            // Only a touch or key going down starts a press. Whether a touch was one shows when the
+            // finger comes up.
+            let slop = (geom.density_dpi / 20).max(8) as i32;
+            for ev in events {
+                self.follow_fingers(&guard_serial, std::slice::from_ref(ev));
+                if !is_input_down(ev) {
+                    continue;
+                }
+                let at = (ev.x.round() as i32, ev.y.round() as i32);
+                let guard_action = if ev.kind == INPUT_FAST_KIND_TOUCH {
                     android_execution_kernel::replay::ActionKind::Tap {
-                        x: (down.x.round() as i32).max(0),
-                        y: (down.y.round() as i32).max(0),
+                        x: at.0.max(0),
+                        y: at.1.max(0),
                     }
                 } else {
-                    android_execution_kernel::replay::ActionKind::KeyPress {
-                        key: format!("input_fast:{}", down.pointer_id),
-                    }
+                    let name = format!("input_fast:{}", ev.pointer_id);
+                    key_action(ev.pointer_id, name, sensitive_screen)
                 };
                 self.fence_device_action_auto(
                     &guard_serial,
                     guard_action,
-                    input_events_detail(events),
+                    u64::from(ev.meta as u32),
+                    sensitive_screen,
                     &guard_screen,
                 )?;
+                if ev.kind == INPUT_FAST_KIND_TOUCH {
+                    let control = sensitive_screen.then(|| pressed_control(&nodes, at, geom)).flatten();
+                    let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+                    if let Some(state) = guards.get_mut(&guard_serial) {
+                        state.put_finger(ev, slop, control);
+                    }
+                }
             }
             let send_res = self
                 .backend
@@ -1993,6 +2013,13 @@ impl AndroidClient {
             0,
         )
         .map(drop)
+    }
+
+    fn follow_fingers(&self, serial: &str, events: &[InputFastEvent]) {
+        let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+        if let Some(state) = guards.get_mut(serial) {
+            events.iter().for_each(|ev| state.follow_finger(ev));
+        }
     }
 
     /// Lift fingers and keys. Nothing but read-only mode stops this: refusing it (pause, E-STOP,
@@ -2168,7 +2195,9 @@ impl AndroidClient {
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
+            let mut sensitive_screen = false;
             if let Some(PressScreen { nodes, unreadable, .. }) = screen {
+                sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
                 let geom = self.press_screen_size(target_opt, None).await;
                 let (sw, sh) = (geom.width, geom.height);
                 let mut unreadable = unreadable;
@@ -2230,6 +2259,11 @@ impl AndroidClient {
                 }
                 tap_risk = tap_risk.or_else(|| unreadable.map(TapRisk::screen_unreadable));
             }
+
+            sensitive_screen |= tap_risk.is_some()
+                || fg_pkgs
+                    .iter()
+                    .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
 
             let audit_args = json!({
                 "action": act,
@@ -2397,12 +2431,16 @@ impl AndroidClient {
                 "key" => {
                     let chord_bytes: Vec<u8> =
                         key_chords.iter().flat_map(|&(m, u)| [m, u]).collect();
-                    android_execution_kernel::replay::ActionKind::KeyPress {
-                        key: format!(
-                            "otg_key:{:016x}:n={}",
-                            super::fnv64_meta(&chord_bytes),
-                            key_chords.len()
-                        ),
+                    let name = format!(
+                        "otg_key:{:016x}:n={}",
+                        super::fnv64_meta(&chord_bytes),
+                        key_chords.len()
+                    );
+                    match resolve_key_spec(text_or_key.unwrap_or_default()) {
+                        Ok(stroke) => key_action(stroke.keycode, name, sensitive_screen),
+                        Err(_) => {
+                            android_execution_kernel::replay::ActionKind::KeyPress { key: name }
+                        }
                     }
                 }
                 "mouse" if buttons != 0 => android_execution_kernel::replay::ActionKind::KeyPress {
@@ -2423,6 +2461,7 @@ impl AndroidClient {
                 &guard_serial,
                 guard_action,
                 u64::from(buttons),
+                sensitive_screen,
                 &guard_screen,
             )?;
 
@@ -2777,6 +2816,7 @@ impl AndroidClient {
         serial: &str,
         action: android_execution_kernel::replay::ActionKind,
         detail: u64,
+        sensitive_screen: bool,
         screen: &android_execution_kernel::replay::ScreenContext,
     ) -> CoreResult<()> {
         self.estop.check_fast()?;
@@ -2815,7 +2855,8 @@ impl AndroidClient {
         let ts_ms = now_ms.max(state.last_ts_ms.saturating_add(1));
         state.last_ts_ms = ts_ms;
         let event = android_execution_kernel::replay::ActionEvent::new(seq, ts_ms, action)
-            .with_detail(detail);
+            .with_detail(detail)
+            .on_sensitive_screen(sensitive_screen);
         let dec = state.guard.process(&event, screen);
         if dec.is_allowed() {
             Ok(())
@@ -2872,17 +2913,6 @@ fn input_slide_risk(
         Some(to) => GesturePath::new(from, to, geom).risk(nodes, None),
         None => inspect_slide_start(nodes, from),
     }
-}
-
-fn input_events_detail(events: &[InputFastEvent]) -> u64 {
-    let mut bytes = Vec::with_capacity(events.len() * 18);
-    for ev in events {
-        bytes.extend_from_slice(&[ev.kind, ev.action]);
-        for field in [ev.pointer_id, ev.x.round() as i32, ev.y.round() as i32, ev.meta] {
-            bytes.extend_from_slice(&field.to_le_bytes());
-        }
-    }
-    super::fnv64_meta(&bytes)
 }
 
 fn execute_aoa_hid_action<T: AoaControlTransport>(

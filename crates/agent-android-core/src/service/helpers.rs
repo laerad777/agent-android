@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use agent_android_protocol::{
-    AxBounds, AxNode, ScreenGeometry, resolve_button_keycode, resolve_key_spec,
+    AxBounds, AxNode, KEYCODE_BACK, KEYCODE_HOME, ScreenGeometry, resolve_button_keycode,
+    resolve_key_spec,
 };
 use agent_android_vision::{
     BBox, CoordinateSpace, ScreenDimensions, UiElement, logical_to_physical_point,
@@ -81,6 +82,62 @@ pub(super) fn is_press_keycode(keycode: i32) -> bool {
         keycode,
         66 | 62 | 23 | 160 | 149 | 96 | 98..=101 | 106..=108 | 188..=203
     )
+}
+
+/// Digits, letters, punctuation and their numpad twins.
+fn is_character_keycode(keycode: i32) -> bool {
+    matches!(
+        keycode,
+        7..=18 | 29..=56 | 68..=77 | 81 | 144..=148 | 150..=159 | 161..=163
+    )
+}
+
+/// Keys that move the focus, the cursor or the page, delete, or change volume and brightness.
+/// Unlisted keys are treated as presses.
+fn is_harmless_keycode(keycode: i32) -> bool {
+    matches!(
+        keycode,
+        19..=22 // arrows
+            | 24 | 25 | 164 // volume
+            | 57..=61 // ALT, SHIFT, TAB
+            | 67 | 112 // delete
+            | 82 | 109 // menu
+            | 92 | 93 | 122 | 123 // page and line ends
+            | 97 | 110 // gamepad B and MODE, which fall back to BACK and HOME
+            | 111 // ESCAPE
+            | 113..=119 // CTRL, locks, META, FN
+            | 187 // recents
+            | 220 | 221 // brightness
+            | 268..=271 // diagonals
+    )
+}
+
+/// How the repeat guard sees a key. Typing is counted only where the same character over and over
+/// makes an amount or a passcode.
+pub(super) fn key_action(
+    keycode: i32,
+    name: String,
+    sensitive_screen: bool,
+) -> android_execution_kernel::replay::ActionKind {
+    use android_execution_kernel::replay::ActionKind;
+    match keycode {
+        KEYCODE_HOME => ActionKind::Home,
+        KEYCODE_BACK => ActionKind::Back,
+        _ if is_harmless_keycode(keycode)
+            || (is_character_keycode(keycode) && !sensitive_screen) =>
+        {
+            ActionKind::Command { name }
+        }
+        _ => ActionKind::KeyPress { key: name },
+    }
+}
+
+/// Whether the action types a character with a key.
+pub(super) fn types_character(act_name: &str, req: &AndroidAction) -> bool {
+    matches!(act_name, "press_key" | "uhid_key")
+        && req.key.as_deref().is_some_and(|key| {
+            resolve_key_spec(key).is_ok_and(|stroke| is_character_keycode(stroke.keycode))
+        })
 }
 
 /// Whether a key name, or text sent as keystrokes, presses the focused control.
