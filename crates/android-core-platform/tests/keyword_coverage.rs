@@ -5,7 +5,9 @@
 //! can never again be weaker than either guard, next to everyday shop screens
 //! that must stay usable.
 
-use android_core_platform::{Reason, ScreenSafetyVerdict, SensitiveKind, evaluate_screen_safety};
+use android_core_platform::{
+    Reason, ScreenSafetyVerdict, SensitiveKind, evaluate_screen_safety, fold_confusables,
+};
 
 fn verdict(label: &str) -> ScreenSafetyVerdict {
     evaluate_screen_safety("com.example.shop", "com.example.shop.MainActivity", &[label])
@@ -118,6 +120,105 @@ fn halts_on_spaced_obfuscated_and_embedded_purchase_labels() {
         "com.example.shop:id/btnbuynow",
         "com.example.shop:id/faceIdButton",
     ]);
+}
+
+/// Split precomposed Hangul into conjoining jamo, as Unicode NFD does.
+fn decompose(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        let u = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&u) {
+            let index = u - 0xAC00;
+            let trailing = index % 28;
+            out.extend(char::from_u32(0x1100 + index / 588));
+            out.extend(char::from_u32(0x1161 + index % 588 / 28));
+            if trailing > 0 {
+                out.extend(char::from_u32(0x11A7 + trailing));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn separate(text: &str, separator: &str) -> String {
+    let letters: Vec<String> = text.chars().map(String::from).collect();
+    letters.join(separator)
+}
+
+fn fullwidth(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            ' ' => '\u{3000}',
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap(),
+            _ => c,
+        })
+        .collect()
+}
+
+/// The same label in every spelling that looks alike on screen.
+fn disguises(label: &str) -> Vec<String> {
+    let decomposed = decompose(label);
+    vec![
+        fullwidth(label),
+        separate(label, "\u{200B}"),
+        separate(label, "\u{3164}"),
+        separate(label, "\u{1}"),
+        separate(&decomposed, "\u{200D}"),
+        decomposed,
+    ]
+}
+
+#[test]
+fn disguised_labels_get_the_same_verdict_as_plain_ones() {
+    let halting = [
+        "결제", "결제하기", "구매하기", "바로 구매", "주문하기", "15,000원 결제하기", "송금",
+        "비밀번호", "본인인증", "얼굴 인식", "캡차", "로봇이 아닙니다", "Pay now", "Buy now",
+        "Checkout", "Face ID", "2FA", "Authenticator",
+    ];
+    assert_halts(&halting);
+    let usable = [
+        "주문 내역", "주문/배송 조회", "배송 조회", "구매 후기", "구매 목록", "내 주문",
+        "장바구니", "암호화 설정", "얼굴 필터", "매출 금액", "Order history", "Purchase history",
+        "Check out our new arrivals", "surface id",
+    ];
+    assert_allows(&usable);
+    for label in halting.iter().chain(&usable) {
+        for disguised in disguises(label) {
+            assert_eq!(verdict(&disguised), verdict(label), "{label}: {disguised:?}");
+        }
+    }
+}
+
+#[test]
+fn halts_on_labels_spelled_one_letter_at_a_time() {
+    for label in [
+        "결제하기", "구매하기", "주문하기", "비밀번호", "캡차", "Buy now", "Pay now", "Face ID",
+        "Checkout", "Authenticator",
+    ] {
+        for separator in [" ", "\u{2003}", "."] {
+            assert_halts(&[
+                separate(label, separator).as_str(),
+                separate(&decompose(label), separator).as_str(),
+            ]);
+        }
+    }
+    assert_allows(&["주 문 내 역", "배 송 조 회", "구 매 후 기"]);
+}
+
+#[test]
+fn standalone_letters_form_syllables_but_chat_letters_do_not() {
+    assert_halts(&[
+        "ㄱㅕㄹㅈㅔㅎㅏㄱㅣ",
+        "ㄱㅜㅁㅐㅎㅏㄱㅣ",
+        "\u{FFA1}\u{FFCA}\u{FFA9}\u{FFB8}\u{FFC7}",
+        "결제ㅋㅋ",
+    ]);
+    assert_allows(&["네ㅋㅋㅋ", "ㅠㅠ", "ㅇㅇ", "ㅎㅏㅎㅏ", "후기ㅎㅎ"]);
+    assert_eq!(fold_confusables("결제ㅋㅋ"), "결제ㅋㅋ");
+    assert_eq!(fold_confusables("ㄷㅏㄹㄱㅏㄴ"), "달간");
+    assert_eq!(fold_confusables(&decompose("값 닭 가각힣")), "값 닭 가각힣");
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! Zero-copy Android accessibility UI stream classifier.
 //!
 //! The scanner walks `&str` slices in place and returns field slices pointing
-//! into the caller's input. No per-node heap allocation is performed.
+//! into the caller's input. Visible text is scanned a second time in the folded
+//! form shared with the screen policy, so decomposed, fullwidth, zero-width or
+//! letter-spaced wording is recognized too. Only screen signals come from that
+//! pass; amounts and card details are always read from the text as shown.
 //!
 //! Supported inputs:
 //! * XML: standard `uiautomator dump` `<node ... />` tags.
@@ -11,6 +14,8 @@
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+
+use android_core_platform::normalize::{fold_confusables, rejoin_spaced_letters};
 
 /// Classified screen kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +104,8 @@ pub struct UiClassification<'a> {
     pub card_last4: Option<&'a str>,
     /// Whether the safe-number (안심번호) checkbox is checked.
     pub safe_number_checked: bool,
-    /// Slice of the signal that decided the screen classification.
+    /// Signal that decided the screen classification: a slice of the input, or
+    /// the matched keyword itself when only the folded text matched.
     pub matched_signal: Option<&'a str>,
 }
 
@@ -336,6 +342,38 @@ struct KeywordEntry {
     text: &'static str,
     kind: KeywordKind,
 }
+
+/// Keywords without inner spaces, for text whose spacing cannot be trusted.
+#[derive(Debug)]
+struct SqueezedKeyword {
+    text: String,
+    entry: KeywordEntry,
+    /// Long enough that two unrelated neighbouring words cannot spell it, unlike
+    /// `지문` in "페이지 문의".
+    matches_across_words: bool,
+}
+
+static SQUEEZED_INDEX: LazyLock<HashMap<char, Vec<SqueezedKeyword>>> = LazyLock::new(|| {
+    let mut buckets: HashMap<char, Vec<SqueezedKeyword>> = HashMap::new();
+    for entry in SIGNAL_INDEX.values().flatten() {
+        // A folded issuer name must not stand in for the card label on screen.
+        if entry.kind == KeywordKind::Issuer {
+            continue;
+        }
+        let text = entry.text.replace(' ', "").to_ascii_lowercase();
+        let Some(first) = text.chars().next() else {
+            continue;
+        };
+        buckets.entry(first).or_default().push(SqueezedKeyword {
+            matches_across_words: !text.is_ascii()
+                && text.chars().count() >= 4
+                && entry.kind != KeywordKind::Complete,
+            text,
+            entry: *entry,
+        });
+    }
+    buckets
+});
 
 static SIGNAL_INDEX: LazyLock<HashMap<char, Vec<KeywordEntry>>> = LazyLock::new(|| {
     let mut buckets: HashMap<char, Vec<KeywordEntry>> = HashMap::new();
@@ -824,73 +862,91 @@ impl<'a> Scanner<'a> {
                 continue;
             };
             for entry in entries {
-                let Some(slice) = match_keyword_at(text, index, entry) else {
-                    continue;
-                };
-                match entry.kind {
-                    KeywordKind::Auth => {
-                        outcome.auth = Some(slice);
+                if let Some(slice) = match_keyword_at(text, index, entry) {
+                    self.record(entry, slice, &text[index..], &mut outcome);
+                    if outcome.auth.is_some() {
                         return outcome;
-                    }
-                    KeywordKind::Complete => {
-                        if self.complete.is_none() {
-                            self.complete = Some(slice);
-                        }
-                    }
-                    KeywordKind::SoldOut => {
-                        if self.sold_out.is_none() {
-                            self.sold_out = Some(slice);
-                        }
-                    }
-                    KeywordKind::StrongPayment => {
-                        if self.strong_payment.is_none() {
-                            self.strong_payment = Some(slice);
-                        }
-                    }
-                    KeywordKind::OrderForm => {
-                        if self.order_form.is_none() {
-                            self.order_form = Some(slice);
-                        }
-                    }
-                    KeywordKind::GenericPayment => {
-                        if self.generic_payment.is_none() {
-                            self.generic_payment = Some(slice);
-                        }
-                    }
-                    KeywordKind::Cart => {
-                        if self.cart.is_none() {
-                            let skip = entry.text == "장바구니" && {
-                                let tail = text[index + entry.text.len()..].trim_start();
-                                tail.starts_with("담기") || tail.starts_with("에 담기")
-                            };
-                            if !skip {
-                                self.cart = Some(slice);
-                            }
-                        }
-                    }
-                    KeywordKind::Option => {
-                        if self.option.is_none() {
-                            self.option = Some(slice);
-                        }
-                    }
-                    KeywordKind::Product => {
-                        if self.product.is_none() {
-                            self.product = Some(slice);
-                        }
-                    }
-                    KeywordKind::PayTier(tier) => match outcome.pay {
-                        Some((current, _)) if current >= tier => {}
-                        _ => outcome.pay = Some((tier, slice)),
-                    },
-                    KeywordKind::Issuer => {
-                        if outcome.issuer.is_none() {
-                            outcome.issuer = Some(slice);
-                        }
                     }
                 }
             }
         }
+        self.scan_folded(text, &mut outcome);
         outcome
+    }
+
+    /// Repeat the scan on the folded text, then without trusting its spacing.
+    fn scan_folded(&mut self, text: &str, outcome: &mut ScanOutcome<'a>) {
+        let folded = fold_confusables(text);
+        if !folded.eq_ignore_ascii_case(text) {
+            for (index, ch) in folded.char_indices() {
+                for entry in SIGNAL_INDEX.get(&ch).into_iter().flatten() {
+                    if entry.kind != KeywordKind::Issuer
+                        && match_keyword_at(&folded, index, entry).is_some()
+                    {
+                        self.record(entry, entry.text, &folded[index..], outcome);
+                    }
+                }
+            }
+        }
+        let rejoined = rejoin_spaced_letters(&folded);
+        self.scan_squeezed(&rejoined, false, outcome);
+        if !folded.is_ascii() && folded.contains(char::is_whitespace) {
+            let squeezed: String = folded.split_whitespace().collect();
+            self.scan_squeezed(&squeezed, true, outcome);
+        }
+    }
+
+    fn scan_squeezed(&mut self, view: &str, across_words: bool, outcome: &mut ScanOutcome<'a>) {
+        for (index, ch) in view.char_indices() {
+            for keyword in SQUEEZED_INDEX.get(&ch).into_iter().flatten() {
+                if (keyword.matches_across_words || !across_words)
+                    && view[index..].starts_with(&keyword.text)
+                {
+                    self.record(&keyword.entry, keyword.entry.text, &view[index..], outcome);
+                }
+            }
+        }
+    }
+
+    /// Keep the first signal of each kind. `tail` is the scanned text from the
+    /// match onwards.
+    fn record(
+        &mut self,
+        entry: &KeywordEntry,
+        signal: &'a str,
+        tail: &str,
+        outcome: &mut ScanOutcome<'a>,
+    ) {
+        let slot = match entry.kind {
+            KeywordKind::Auth => &mut outcome.auth,
+            KeywordKind::Complete => &mut self.complete,
+            KeywordKind::SoldOut => &mut self.sold_out,
+            KeywordKind::StrongPayment => &mut self.strong_payment,
+            KeywordKind::OrderForm => &mut self.order_form,
+            KeywordKind::GenericPayment => &mut self.generic_payment,
+            KeywordKind::Cart => {
+                let is_add_button = entry.text == "장바구니"
+                    && tail.strip_prefix(entry.text).is_some_and(|after| {
+                        let after = after.trim_start();
+                        let after = after.strip_prefix('에').unwrap_or(after).trim_start();
+                        after.starts_with("담기")
+                    });
+                if is_add_button {
+                    return;
+                }
+                &mut self.cart
+            }
+            KeywordKind::Option => &mut self.option,
+            KeywordKind::Product => &mut self.product,
+            KeywordKind::PayTier(tier) => {
+                if outcome.pay.is_none_or(|(current, _)| current < tier) {
+                    outcome.pay = Some((tier, signal));
+                }
+                return;
+            }
+            KeywordKind::Issuer => &mut outcome.issuer,
+        };
+        slot.get_or_insert(signal);
     }
 
     /// Consume one node. Returns `Some(halt)` immediately on auth screens.

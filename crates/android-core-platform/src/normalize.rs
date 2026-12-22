@@ -111,6 +111,12 @@ fn is_combining_mark(ch: char) -> bool {
     )
 }
 
+/// Control and annotation characters that render as nothing. Tabs and line
+/// breaks separate words, so they stay.
+fn is_stray_control(ch: char) -> bool {
+    (ch.is_control() && !ch.is_whitespace()) || matches!(ch as u32, 0xFFF9..=0xFFFB)
+}
+
 /// Base ASCII letter of a precomposed Latin letter such as `á` or `Ñ`.
 fn latin_base(ch: char) -> Option<char> {
     let lower = ch.to_lowercase().next().unwrap_or(ch);
@@ -156,7 +162,7 @@ fn math_alphanumeric(ch: char) -> Option<char> {
 /// Map a single character for confusable-folded scanning: strips invisibles,
 /// folds fullwidth ASCII and dash/tilde/space variants, and maps homoglyphs.
 fn fold_char(ch: char) -> Option<char> {
-    if is_invisible(ch) || is_combining_mark(ch) {
+    if is_invisible(ch) || is_combining_mark(ch) || is_stray_control(ch) {
         return None;
     }
     let folded = match ch as u32 {
@@ -170,6 +176,7 @@ fn fold_char(ch: char) -> Option<char> {
         other => other,
     };
     let mapped = homoglyph(folded)
+        .or_else(|| halfwidth_jamo(folded))
         .or_else(|| math_alphanumeric(folded))
         .or_else(|| latin_base(folded))
         .unwrap_or(folded);
@@ -180,9 +187,98 @@ fn fold_char(ch: char) -> Option<char> {
     }
 }
 
-/// Fold confusable characters (zero-width/invisible characters, combining marks,
-/// fullwidth ASCII, dash/tilde/space variants, accented and mathematical Latin
-/// letters, and Cyrillic/Greek homoglyphs) and lowercase.
+/// Compatibility jamo behind a halfwidth one (`\u{FFA1}` is `ㄱ`).
+fn halfwidth_jamo(ch: char) -> Option<char> {
+    let u = ch as u32;
+    let compat = match u {
+        0xFFA1..=0xFFBE => u - 0xFFA1 + 0x3131,
+        0xFFC2..=0xFFC7 => u - 0xFFC2 + 0x314F,
+        0xFFCA..=0xFFCF => u - 0xFFCA + 0x3155,
+        0xFFD2..=0xFFD7 => u - 0xFFD2 + 0x315B,
+        0xFFDA..=0xFFDC => u - 0xFFDA + 0x3161,
+        _ => return None,
+    };
+    char::from_u32(compat)
+}
+
+/// Compatibility consonants in the order of the leading and trailing indices
+/// used by precomposed syllables.
+const LEADING_JAMO: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+const TRAILING_JAMO: &str = "ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ";
+
+fn jamo_index(order: &str, ch: char) -> Option<u32> {
+    order.chars().zip(0..).find_map(|(c, i)| (c == ch).then_some(i))
+}
+
+fn leading_index(ch: char) -> Option<u32> {
+    match ch as u32 {
+        u @ 0x1100..=0x1112 => Some(u - 0x1100),
+        0x3131..=0x314E => jamo_index(LEADING_JAMO, ch),
+        _ => None,
+    }
+}
+
+fn vowel_index(ch: char) -> Option<u32> {
+    match ch as u32 {
+        u @ 0x1161..=0x1175 => Some(u - 0x1161),
+        u @ 0x314F..=0x3163 => Some(u - 0x314F),
+        _ => None,
+    }
+}
+
+/// Build precomposed syllables from decomposed Hangul: conjoining jamo as in
+/// Unicode NFD, and standalone letters (`ㄱㅕㄹㅈㅔ`).
+///
+/// A standalone consonant closes a syllable only when that syllable was itself
+/// spelled with standalone letters, so chat text such as `결제ㅋㅋ` is unchanged.
+pub(crate) fn compose_hangul(text: String) -> String {
+    if !text
+        .chars()
+        .any(|c| matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x3163))
+    {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.chars();
+    while let Some(ch) = rest.next() {
+        let mut ahead = rest.clone();
+        let next = ahead.next();
+        let (base, standalone) = match (leading_index(ch), next.and_then(vowel_index)) {
+            (Some(lead), Some(vowel)) => {
+                rest = ahead;
+                let base = 0xAC00 + (lead * 21 + vowel) * 28;
+                (base, matches!(ch as u32, 0x3131..=0x314E))
+            }
+            _ => match ch as u32 {
+                u @ 0xAC00..=0xD7A3 if (u - 0xAC00) % 28 == 0 => (u, false),
+                _ => {
+                    out.push(ch);
+                    continue;
+                }
+            },
+        };
+        let mut ahead = rest.clone();
+        let trailing = ahead.next().and_then(|c| match c as u32 {
+            u @ 0x11A8..=0x11C2 => Some(u - 0x11A7),
+            0x3131..=0x314E if standalone => {
+                let starts_next = ahead.clone().next().and_then(vowel_index).is_some();
+                let index = jamo_index(TRAILING_JAMO, c)?;
+                (!starts_next).then_some(index + 1)
+            }
+            _ => None,
+        });
+        if trailing.is_some() {
+            rest = ahead;
+        }
+        out.extend(char::from_u32(base + trailing.unwrap_or(0)));
+    }
+    out
+}
+
+/// Fold text to the form every keyword comparison uses: drop zero-width and
+/// control characters and combining marks, fold fullwidth ASCII, dash/tilde/space
+/// variants, accented and mathematical Latin letters and Cyrillic/Greek
+/// homoglyphs, lowercase, and compose decomposed Hangul.
 pub fn fold_confusables(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for raw in input.chars() {
@@ -195,33 +291,46 @@ pub fn fold_confusables(input: &str) -> String {
             }
         }
     }
-    out
+    compose_hangul(out)
 }
 
 /// Normalize text for case-insensitive keyword matching: fold confusables,
 /// collapse all whitespace runs to a single ASCII space, and trim.
 pub fn normalize_for_matching(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for raw in input.chars() {
-        let Some(mapped) = fold_char(raw) else {
-            continue;
-        };
-        for lower in mapped.to_lowercase() {
-            if is_invisible(lower) {
-                continue;
+    let folded = fold_confusables(input);
+    let mut out = String::with_capacity(folded.len());
+    for word in folded.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Words written one letter at a time (`결 제 하 기`, `o.t.p`), rejoined and
+/// separated by spaces. Text without such words yields an empty string.
+pub fn rejoin_spaced_letters(folded: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    let mut flush = |run: &mut String| {
+        if run.chars().nth(1).is_some() {
+            if !out.is_empty() {
+                out.push(' ');
             }
-            if lower.is_whitespace() {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
-                }
-            } else {
-                out.push(lower);
-            }
+            out.push_str(&compose_hangul(std::mem::take(run)));
+        }
+        run.clear();
+    };
+    for token in folded.split(|c: char| !c.is_alphanumeric()) {
+        let mut chars = token.chars();
+        match (chars.next(), chars.next()) {
+            (None, _) => {}
+            (Some(letter), None) => run.push(letter),
+            _ => flush(&mut run),
         }
     }
-    if out.ends_with(' ') {
-        out.pop();
-    }
+    flush(&mut run);
     out
 }
 

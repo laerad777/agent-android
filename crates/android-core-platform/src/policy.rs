@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::normalize::{fold_confusables, tokenize_with_leet};
+use crate::normalize::{compose_hangul, fold_confusables, tokenize_with_leet};
 
 /// Why a screen was halted.
 ///
@@ -550,24 +550,25 @@ fn find_text_keyword(text: &str) -> Option<Keyword> {
 
 fn find_keyword(norm: &str) -> Option<Keyword> {
     let tokens = tokenize_with_leet(norm);
-    let compact = tokens.concat();
+    // Composed again so that jamo spaced apart still meet here.
+    let compact = compose_hangul(tokens.concat());
+    let letter_runs = single_letter_runs(&tokens);
 
     first_match(KOREAN_KEYWORDS, |k| compact.contains(k))
         .or_else(|| find_ambiguous_korean(norm, &compact))
         .or_else(|| first_match(ASCII_PHRASES, |k| has_sensitive_phrase(&tokens, k)))
         .or_else(|| {
             first_match(ASCII_IN_TOKEN_KEYWORDS, |k| {
-                tokens.iter().any(|t| t.contains(k))
+                tokens.iter().chain(&letter_runs).any(|t| t.contains(k))
             })
         })
         // The compacted form also catches spaced letters with mixed separators.
         .or_else(|| first_match(ASCII_SUBSTRING_KEYWORDS, |k| compact.contains(k)))
         .or_else(|| {
             // Includes one-character token runs such as "P I N" or "O.T.P".
-            let runs = single_letter_runs(&tokens);
             first_match(ASCII_TOKEN_KEYWORDS, |k| {
                 compact == k
-                    || runs.iter().any(|run| run == k)
+                    || letter_runs.iter().any(|run| run == k)
                     || tokens.iter().any(|t| token_is_keyword(t, k))
             })
         })
@@ -591,9 +592,11 @@ fn find_ambiguous_korean(norm: &str, compact: &str) -> Option<Keyword> {
         // Only spacing and list separators may sit inside a benign compound, so
         // a stem split by other punctuation is counted in `compact` alone.
         let squeezed = squeezed.get_or_insert_with(|| {
-            norm.chars()
-                .filter(|c| !c.is_whitespace() && !matches!(c, '/' | '·' | '・' | '&'))
-                .collect()
+            compose_hangul(
+                norm.chars()
+                    .filter(|c| !c.is_whitespace() && !matches!(c, '/' | '·' | '・' | '&'))
+                    .collect(),
+            )
         });
         if rule.benign_labels.contains(&squeezed.as_str()) {
             continue;
