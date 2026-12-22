@@ -756,12 +756,3 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
   `agent-android` (no live device required; use `--mock` and temp dirs). Only then open the single
   consolidated Draft PR from `feat/consolidate-pr3-pr9`; do not merge to `main` or touch #3–#9
   without coordinator approval.
-
-## 8. Phase 1 Safety Attestation
-
-- Repository: public `laerad777/agent-android` only, worktree
-  `/Users/mose/orca/workspaces/agent-android/aa-pr3-9-design`.
-- No parent checkout touched; `origin/main` unchanged; PRs #3–#9 untouched; no PR opened/edited.
-- No `~/.config/agent-android/*` access, no live Android device (G7/S21+/S8), no real SMS/KakaoTalk/PII,
-  no `adb` command executed; all fixtures/tests above are synthetic or temp-dir based.
-- Phase 1 writes only this document; code changes begin in Phase 2 under the slice ownership above.
