@@ -208,23 +208,10 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
     let effective_dir =
         resolve_mux_lease_dir(req.lease_dir, req.runtime_dir, req.mock, req.restrict_paths)?;
     let meta_path = mux_lease_session_meta_path(&effective_dir, serial);
-    let meta_path_for_probe = meta_path.clone();
+    // A session is not a process: its lease lives until it is released or the lock file expires.
     let mgr = AdbLeaseManager::new(&effective_dir, Duration::from_millis(req.ttl_ms))
-        .with_pid_probe(move |pid| {
-            if (pid & 0x8000_0000) != 0 {
-                if let Ok(Some(bytes)) = read_private_bytes(&meta_path_for_probe)
-                    && let Ok(meta) = serde_json::from_slice::<MuxLeaseSessionMeta>(&bytes)
-                {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    return meta.owner_id == pid && meta.expires_at_ms > now_ms;
-                }
-                false
-            } else {
-                agent_android_adb_mux::default_pid_alive(pid)
-            }
+        .with_pid_probe(|pid| {
+            (pid & 0x8000_0000) != 0 || agent_android_adb_mux::default_pid_alive(pid)
         });
 
     if op == "status" {
@@ -279,6 +266,8 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
         })?;
     let owner_hash = hash_mux_session_key(raw_session_key);
     let session_oid = session_owner_id(&owner_hash);
+    // The lock file and the session record change together, one process at a time.
+    let _op_lock = lock_private_file(&meta_path.with_extension("gate"))?;
 
     match op.as_str() {
         "acquire" => {

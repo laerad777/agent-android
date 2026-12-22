@@ -316,3 +316,43 @@ fn mux_lease_gates_control_and_routes_distinct_devices_and_primary_fail_closed()
     let bad_audit_val: Value = serde_json::from_slice(&bad_audit.stdout).unwrap();
     assert_eq!(bad_audit_val["error"], "UNSAFE_OUTPUT_PATH");
 }
+
+fn lease(tmp: &TempDir, session: &str, operation: &str, serial: &str) -> Command {
+    let mut cmd = Command::new(cli_bin());
+    cmd.env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .env("ILUX_CORE_MODE", "off")
+        .args(["--allow-control", "--session", session, "mux", "lease", operation])
+        .args(["--serial", serial])
+        .stdout(std::process::Stdio::piped());
+    cmd
+}
+
+#[test]
+fn concurrent_sessions_get_a_device_lease_exactly_once() {
+    let tmp = TempDir::new().unwrap();
+    for round in 0..30 {
+        let serial = format!("SYNTH-RACE-{round}");
+        let children: Vec<_> = (0..8)
+            .map(|n| lease(&tmp, &format!("session-{n}"), "acquire", &serial).spawn().unwrap())
+            .collect();
+        let mut winners = Vec::new();
+        for (n, child) in children.into_iter().enumerate() {
+            let out = child.wait_with_output().unwrap();
+            if out.status.success() {
+                winners.push(n);
+            } else {
+                let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(reply["error"], "DEVICE_BUSY", "{reply}");
+            }
+        }
+        assert_eq!(winners.len(), 1, "round {round}: sessions {winners:?}");
+
+        // The winner, and nobody else, can give the device back.
+        let winner = winners[0];
+        let other = format!("session-{}", (winner + 1) % 8);
+        assert!(!lease(&tmp, &other, "release", &serial).output().unwrap().status.success());
+        let released = lease(&tmp, &format!("session-{winner}"), "release", &serial).output().unwrap();
+        assert!(released.status.success(), "{}", String::from_utf8_lossy(&released.stdout));
+        assert!(lease(&tmp, &other, "acquire", &serial).output().unwrap().status.success());
+    }
+}
