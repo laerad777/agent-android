@@ -946,16 +946,6 @@ async fn a_refused_step_ends_the_batch_even_when_errors_are_to_be_skipped() {
         assert_eq!(res["error"], "APPROVAL_REQUIRED", "{res}");
         assert_eq!(pressed(&device), [json!(8)], "{res}");
         assert_eq!(res["results"].as_array().unwrap().len(), 4, "{res}");
-
-        // Refused for coming too fast: the amount would miss a digit.
-        let device = device_with_keypad("송금 금액", |d| format!(r#"text="{d}""#));
-        let steps = [digit.clone(), digit.clone(), tap_step(NEXT, false)];
-        let run = device.client.batch(&steps, None, stop_on_error, false, false, None, None);
-        let res = run.await.unwrap();
-        if res["ok"] == false {
-            assert_eq!(res["error"], "RATE_LIMITED", "{res}");
-            assert!(!pressed(&device).contains(&json!([NEXT.0, NEXT.1])), "{res}");
-        }
     }
     // A step that merely fails is still skipped on request.
     let device = device_showing("메모", "새로고침");
@@ -963,4 +953,27 @@ async fn a_refused_step_ends_the_batch_even_when_errors_are_to_be_skipped() {
     let res = batch(&device, &[missing, digit], false).await;
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(pressed(&device), [json!(8)], "{res}");
+}
+
+/// A digit that comes too fast is refused, and the amount would miss it.
+#[tokio::test]
+async fn a_rate_limited_step_ends_the_batch() {
+    // So many that one comes too fast even on a machine that is slow to run them.
+    const DIGITS: usize = 20;
+    for stop_on_error in [false, true] {
+        let device = device_with_keypad("송금 금액", |d| format!(r#"text="{d}""#));
+        let mut steps = vec![json!({ "action": "press_key", "key": "8" }); DIGITS];
+        // The button itself does not come too fast.
+        steps.push(json!({ "action": "sleep", "duration": 0.1 }));
+        steps.push(tap_step(NEXT, false));
+        let run = device.client.batch(&steps, None, stop_on_error, false, false, None, None);
+        let res = run.await.unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["error"], "RATE_LIMITED", "{res}");
+        let results = res["results"].as_array().unwrap();
+        assert!(results.len() <= DIGITS, "{res}");
+        assert_eq!(results.last().unwrap()["error"], "RATE_LIMITED", "{res}");
+        // Every digit before the refused one, and nothing after it.
+        assert_eq!(pressed(&device), vec![json!(8); results.len() - 1], "{res}");
+    }
 }
