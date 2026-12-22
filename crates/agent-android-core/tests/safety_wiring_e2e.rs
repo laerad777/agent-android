@@ -147,14 +147,14 @@ async fn production_act_batch_and_hid_otg_routes_enforce_action_guard_without_do
         tokio::time::sleep(std::time::Duration::from_millis(70)).await;
         assert!(
             client
-                .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None)
+                .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None, false)
                 .await
                 .is_ok()
         );
     }
     tokio::time::sleep(std::time::Duration::from_millis(70)).await;
     let fast_err = client
-        .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None)
+        .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None, false)
         .await
         .unwrap_err();
     assert_eq!(fast_err.code(), "ACTION_GUARD_BLOCKED");

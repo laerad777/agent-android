@@ -59,7 +59,7 @@ impl Device {
     async fn stream(&self, events: &[InputFastEvent]) {
         for (index, event) in events.iter().enumerate() {
             tokio::time::sleep(Duration::from_millis(60)).await;
-            let result = self.client.send_input_fast(std::slice::from_ref(event), None, None, None).await;
+            let result = self.client.send_input_fast(std::slice::from_ref(event), None, None, None, false).await;
             assert!(result.is_ok(), "event #{index} {event:?}: {result:?}");
         }
     }
@@ -246,7 +246,7 @@ async fn releases_are_never_refused() {
             let send = async || {
                 device
                     .client
-                    .send_input_fast(std::slice::from_ref(&release), None, None, None)
+                    .send_input_fast(std::slice::from_ref(&release), None, None, None, false)
                     .await
             };
             match obstacle {
@@ -301,14 +301,14 @@ async fn a_refused_batch_still_lifts_the_finger_pressed_before_it() {
     );
     tokio::time::sleep(Duration::from_millis(60)).await;
     let batch = [touch(MOVE, 540.0, 1000.0), touch(UP, 540.0, 1000.0)];
-    let err = device.client.send_input_fast(&batch, None, None, None).await.unwrap_err();
+    let err = device.client.send_input_fast(&batch, None, None, None, false).await.unwrap_err();
     assert_eq!(err.code(), "APPROVAL_REQUIRED");
     assert_eq!(device.delivered(), [json!([1, DOWN]), json!([1, CANCEL])]);
 
     // A whole tap that is refused never reaches the device at all.
     tokio::time::sleep(Duration::from_millis(60)).await;
     let tap = [touch(DOWN, 540.0, 1000.0), touch(UP, 540.0, 1000.0)];
-    assert!(device.client.send_input_fast(&tap, None, None, None).await.is_err());
+    assert!(device.client.send_input_fast(&tap, None, None, None, false).await.is_err());
     assert_eq!(device.delivered().len(), 2);
 }
 

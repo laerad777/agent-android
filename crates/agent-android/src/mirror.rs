@@ -1672,9 +1672,13 @@ async fn handle_ws_text_message(shared: &Shared, raw: &str) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let control_epoch = val.get("control_epoch").and_then(Value::as_u64);
+    let confirm_risky = val
+        .get("confirm_risky")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match shared
         .client
-        .send_input_fast(&[ev], None, session_key, control_epoch)
+        .send_input_fast(&[ev], None, session_key, control_epoch, confirm_risky)
         .await
     {
         Ok(res) => json!({

@@ -803,6 +803,8 @@ pub struct OtgParams {
     pub x: Option<u16>,
     /// Absolute Y coordinate (`0..=32767`) for `action="abs_touch"|"tap"`.
     pub y: Option<u16>,
+    /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+    pub confirm_risky: Option<bool>,
     pub serial: Option<String>,
     /// Optional `control_epoch` from `control_lock`; stale epochs fail closed with EPOCH_MISMATCH.
     pub control_epoch: Option<u64>,

@@ -15,12 +15,13 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
+use super::act::{PressScreen, SILENT_WEB_PAGE};
 use super::*;
 use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLockOptions};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
-    BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad, inspect_tap_risk_with_packages,
-    inspect_untargeted_press_risk,
+    ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
+    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, is_on_silent_web_page,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::quarantine::HIDInputQuarantine;
@@ -1684,13 +1685,14 @@ impl AndroidClient {
 
     /// High-frequency 30B binary `InputFast` event dispatch (`localabstract:<sock>_input`),
     /// strictly gated by `allow_control`, `!is_paused()`, `preflight_mutation`, and live
-    /// foreground sensitive-app checks.
+    /// foreground sensitive-app checks. `confirm_risky` approves a press that needs approval.
     pub async fn send_input_fast(
         &self,
         events: &[InputFastEvent],
         serial: Option<&str>,
         session_key: Option<&str>,
         control_epoch: Option<u64>,
+        confirm_risky: bool,
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
@@ -1717,31 +1719,13 @@ impl AndroidClient {
                 .await
                 .map(|fg| fg.visible_packages)
                 .unwrap_or_default();
-            let live_ax = match self
-                .backend
-                .dump_ax_tree(target_opt, false, false, None, Some(Duration::from_secs(4)))
-                .await
-            {
-                Ok((dump, _)) => {
-                    let (sw, sh) = self
-                        .backend
-                        .get_geometry(target_opt, None)
-                        .await
-                        .map(|g| (g.width, g.height))
-                        .unwrap_or((1080, 2400));
-                    Some((dump.nodes, sw, sh))
-                }
-                Err(_) => self
-                    .last_obs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
-            };
+            let screen = self.read_press_screen(target_opt, None).await;
+            let (sw, sh) = self.press_screen_size(target_opt).await;
+            let nodes = screen.nodes;
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
-            if let Some((nodes, sw, sh)) = live_ax {
+            {
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
                     &nodes,
@@ -1806,15 +1790,30 @@ impl AndroidClient {
                         }
                     }
                 }
+                let presses = events.iter().any(|e| {
+                    is_input_down(e)
+                        && (e.kind == INPUT_FAST_KIND_TOUCH || is_press_keycode(e.pointer_id))
+                });
+                if tap_risk.is_none() && presses {
+                    let on_silent_web_page = events.iter().any(|e| {
+                        e.kind == INPUT_FAST_KIND_TOUCH
+                            && is_input_down(e)
+                            && is_on_silent_web_page(&nodes, e.x.round() as i32, e.y.round() as i32)
+                    });
+                    tap_risk = screen
+                        .unreadable
+                        .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
+                        .map(TapRisk::screen_unreadable);
+                }
             }
             let audit_args = json!({ "event_count": events.len() });
             let mut policy_res = self.policy.check_action(
                 "send_input_fast",
                 None,
                 &fg_pkgs,
-                tap_risk.as_ref().map(|r| r.matched.as_str()),
+                tap_risk.as_ref().and_then(TapRisk::label),
                 None,
-                false,
+                confirm_risky,
             );
             if policy_res.is_ok()
                 && let Some(err) = hidden_keypad_err
@@ -1826,21 +1825,10 @@ impl AndroidClient {
             {
                 policy_res = Err(err);
             }
-            if policy_res.is_ok() {
-                if let Some(risk) = tap_risk {
-                    policy_res = Err(CoreError::policy_with_details(
-                        "APPROVAL_REQUIRED",
-                        format!(
-                            "Action 'send_input_fast' targets risky control ({}: {:?}); explicit approval required.",
-                            risk.kind, risk.matched
-                        ),
-                        json!({
-                            "risk_kind": risk.kind,
-                            "matched": risk.matched,
-                            "package": risk.package,
-                        }),
-                    ));
-                }
+            if policy_res.is_ok()
+                && let Some(risk) = tap_risk
+            {
+                policy_res = self.gate_risky_press("send_input_fast", &risk, confirm_risky);
             }
             if let Err(err) = policy_res {
                 self.policy.record_policy_refusal();
@@ -1958,6 +1946,33 @@ impl AndroidClient {
         res
     }
 
+    /// Screen size for the shared press checks.
+    async fn press_screen_size(&self, serial: Option<&str>) -> (u32, u32) {
+        self.backend
+            .get_geometry(serial, None)
+            .await
+            .map_or((1080, 2400), |g| (g.width, g.height))
+    }
+
+    /// Approval of a risky press on the routes that carry a confirm flag but no receipt. Under
+    /// `broker_required` and `deny_all` the flag alone is not enough.
+    fn gate_risky_press(&self, action: &str, risk: &TapRisk, confirm_risky: bool) -> CoreResult<()> {
+        if self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag && !confirm_risky {
+            return Err(risk.approval_required(action));
+        }
+        let package = risk.package.as_deref().unwrap_or("");
+        crate::policy::evaluate_risky_action_gate(
+            self.policy.approval_mode,
+            confirm_risky,
+            None,
+            None,
+            "",
+            package,
+            0,
+        )
+        .map(drop)
+    }
+
     /// Lift fingers and keys. Nothing but read-only mode stops this: refusing it (pause, E-STOP,
     /// lease, rate limit, approval, repeat guard) would leave the device pressed.
     async fn release_input_fast(
@@ -2002,7 +2017,7 @@ impl AndroidClient {
         buttons: u8,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
-        self.otg_op_with_options(action, text_or_key, dx, dy, buttons, serial, None, None)
+        self.otg_op_with_options(action, text_or_key, dx, dy, buttons, serial, None, None, false)
             .await
     }
 
@@ -2018,6 +2033,7 @@ impl AndroidClient {
         serial: Option<&str>,
         session_key: Option<&str>,
         control_epoch: Option<u64>,
+        confirm_risky: bool,
     ) -> CoreResult<Value> {
         let act = action.trim().to_ascii_lowercase();
         if act == "probe" || act.is_empty() {
@@ -2121,28 +2137,8 @@ impl AndroidClient {
                 None
             };
 
-            let live_ax = if matches!(act.as_str(), "abs_touch" | "tap" | "mouse" | "key") {
-                match self
-                    .backend
-                    .dump_ax_tree(target_opt, false, false, None, Some(Duration::from_secs(4)))
-                    .await
-                {
-                    Ok((dump, _)) => {
-                        let (sw, sh) = self
-                            .backend
-                            .get_geometry(target_opt, None)
-                            .await
-                            .map(|g| (g.width, g.height))
-                            .unwrap_or((1080, 2400));
-                        Some((dump.nodes, sw, sh))
-                    }
-                    Err(_) => self
-                        .last_obs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
-                }
+            let screen = if matches!(act.as_str(), "abs_touch" | "tap" | "mouse" | "key") {
+                Some(self.read_press_screen(target_opt, None).await)
             } else {
                 None
             };
@@ -2150,7 +2146,9 @@ impl AndroidClient {
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
-            if let Some((nodes, sw, sh)) = live_ax {
+            if let Some(PressScreen { nodes, unreadable, .. }) = screen {
+                let (sw, sh) = self.press_screen_size(target_opt).await;
+                let mut unreadable = unreadable;
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
                     &nodes,
@@ -2192,11 +2190,18 @@ impl AndroidClient {
                         }
                     }
                     tap_risk = r;
+                    if unreadable.is_none() && is_on_silent_web_page(&nodes, px, py) {
+                        unreadable = Some(SILENT_WEB_PAGE.to_string());
+                    }
                 } else if act == "mouse" && buttons != 0 {
                     tap_risk = inspect_untargeted_press_risk(&nodes, false);
                 } else if act == "key" && text_or_key.is_some_and(keys_press_focus) {
                     tap_risk = inspect_untargeted_press_risk(&nodes, true);
+                } else {
+                    // Moving the pointer and typing letters press nothing.
+                    unreadable = None;
                 }
+                tap_risk = tap_risk.or_else(|| unreadable.map(TapRisk::screen_unreadable));
             }
 
             let audit_args = json!({
@@ -2210,9 +2215,9 @@ impl AndroidClient {
                 &format!("otg_{act}"),
                 None,
                 &fg_pkgs,
-                tap_risk.as_ref().map(|r| r.matched.as_str()),
+                tap_risk.as_ref().and_then(TapRisk::label),
                 None,
-                false,
+                confirm_risky,
             );
             if policy_res.is_ok()
                 && let Some(err) = hidden_keypad_err
@@ -2227,20 +2232,11 @@ impl AndroidClient {
             if policy_res.is_ok()
                 && let Some(risk) = tap_risk
             {
-                policy_res = Err(CoreError::policy_with_details(
-                    "APPROVAL_REQUIRED",
-                    format!(
-                        "Action 'otg_{act}' targets risky control ({}: {:?}); explicit approval required.",
-                        risk.kind, risk.matched
-                    ),
-                    json!({
-                        "risk_kind": risk.kind,
-                        "matched": risk.matched,
-                        "package": risk.package,
-                    }),
-                ));
+                policy_res = self.gate_risky_press(&format!("otg_{act}"), &risk, confirm_risky);
             }
-            if policy_res.is_ok() && act == "key" {
+            let approved = confirm_risky
+                && matches!(self.policy.approval_mode, ApprovalPolicyMode::ConfirmFlag);
+            if policy_res.is_ok() && act == "key" && !approved {
                 if let Some(raw_untrimmed) = text_or_key {
                     // Reject embedded newline / carriage-return in multi-char OTG key text inside
                     // messenger apps (would emit HID Enter and send messages without approval).

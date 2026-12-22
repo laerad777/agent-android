@@ -6706,6 +6706,8 @@ pub struct MockState {
     pub mock_audio_pcm: Option<Vec<u8>>,
     pub mock_webview_cdp_eval_json: Option<String>,
     pub mock_ax_fail: bool,
+    /// Error code of a failing AX dump; `None` means `UIAUTOMATION_CONFLICT`.
+    pub mock_ax_fail_code: Option<&'static str>,
 }
 
 impl Default for MockState {
@@ -6751,6 +6753,7 @@ impl Default for MockState {
             mock_audio_pcm: None,
             mock_webview_cdp_eval_json: None,
             mock_ax_fail: false,
+            mock_ax_fail_code: None,
         }
     }
 }
@@ -7049,7 +7052,7 @@ impl AndroidBackend for MockAndroidBackend {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if st.mock_ax_fail {
             return Err(CoreError::coded(
-                "UIAUTOMATION_CONFLICT",
+                st.mock_ax_fail_code.unwrap_or("UIAUTOMATION_CONFLICT"),
                 "Mock AX dump failed",
             ));
         }

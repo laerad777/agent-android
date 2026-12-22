@@ -79,9 +79,14 @@ const PRESSES: &[&str] = &[
 ];
 
 async fn press(screen: &Screen, how: &str) -> Result<(), CoreError> {
+    press_with(screen, how, false).await
+}
+
+async fn press_with(screen: &Screen, how: &str, confirm_risky: bool) -> Result<(), CoreError> {
     let client = &screen.client;
     let act = |action: &str| AndroidAction {
         action: action.to_string(),
+        confirm_risky,
         ..Default::default()
     };
     let at = |action: &str, x: f64, y: f64| AndroidAction {
@@ -93,6 +98,12 @@ async fn press(screen: &Screen, how: &str) -> Result<(), CoreError> {
         x2: Some(x2),
         y2: Some(1010.0),
         ..at(action, 100.0, 1000.0)
+    };
+    let otg = async |action, text, buttons| {
+        client
+            .otg_op_with_options(action, text, 0, 0, buttons, None, None, None, confirm_risky)
+            .await
+            .map(drop)
     };
     let request = match how {
         "tap_xy" => at("tap", 540.0, 1000.0),
@@ -143,7 +154,9 @@ async fn press(screen: &Screen, how: &str) -> Result<(), CoreError> {
             ..at("uhid_mouse", 540.0, 150.0)
         },
         "batch" => {
-            let steps = [json!({ "action": "tap", "x": 540.0, "y": 1000.0 })];
+            let steps = [
+                json!({ "action": "tap", "x": 540.0, "y": 1000.0, "confirm_risky": confirm_risky }),
+            ];
             let report = client
                 .batch(&steps, None, true, false, false, Some(SERIAL), None)
                 .await?;
@@ -156,17 +169,17 @@ async fn press(screen: &Screen, how: &str) -> Result<(), CoreError> {
         }
         "input_fast_touch" => {
             let events = [InputFastEvent::touch(0, 0, 0, 540.0, 1000.0, 1.0, 0)];
-            return client.send_input_fast(&events, None, None, None).await.map(drop);
+            return client.send_input_fast(&events, None, None, None, confirm_risky).await.map(drop);
         }
         "input_fast_key" => {
             let events = [InputFastEvent::key(0, 66, 0, 0, 0)];
-            return client.send_input_fast(&events, None, None, None).await.map(drop);
+            return client.send_input_fast(&events, None, None, None, confirm_risky).await.map(drop);
         }
         "otg_tap" => {
-            return client.otg_op("tap", Some("16383,13653"), 0, 0, 0, None).await.map(drop);
+            return otg("tap", Some("16383,13653"), 0).await;
         }
-        "otg_mouse" => return client.otg_op("mouse", None, 0, 0, 1, None).await.map(drop),
-        "otg_key" => return client.otg_op("key", Some("ENTER"), 0, 0, 0, None).await.map(drop),
+        "otg_mouse" => return otg("mouse", None, 1).await,
+        "otg_key" => return otg("key", Some("ENTER"), 0).await,
         "press_key_enter" => AndroidAction {
             key: Some("ENTER".to_string()),
             ..act("press_key")
@@ -293,4 +306,150 @@ async fn postal_app_works_while_its_payment_screens_and_postal_finance_apps_stay
         let err = press(&screen(finance, "배송 조회", true), "tap_xy").await.unwrap_err();
         assert_eq!(err.code(), "ACTION_GUARD_BLOCKED", "{finance}");
     }
+}
+
+/// Ways in which the screen content can be missing when a press is about to be sent.
+const UNREADABLE: &[(&str, &str)] = &[
+    ("read_error", "UIAUTOMATION_CONFLICT"),
+    ("timeout", "ADB_TIMEOUT"),
+    ("no_nodes", "no text or controls"),
+    ("game_surface", "no text or controls"),
+    ("only_status_bar", "no text or controls"),
+];
+
+fn blind(screen: &Screen, how: &str) {
+    let mut state = screen.backend.state.lock().unwrap();
+    let page = |nodes: &str| Some(format!("<hierarchy>{nodes}</hierarchy>"));
+    match how {
+        "read_error" => state.mock_ax_fail = true,
+        "timeout" => {
+            state.mock_ax_fail = true;
+            state.mock_ax_fail_code = Some("ADB_TIMEOUT");
+        }
+        "no_nodes" => state.custom_ax_xml = page(""),
+        "game_surface" => {
+            state.custom_ax_xml = page(&format!(
+                r#"<node class="android.widget.FrameLayout" package="{SHOP}" resource-id="android:id/content" bounds="[0,0][1080,2400]"><node class="android.view.SurfaceView" package="{SHOP}" resource-id="{SHOP}:id/surface" clickable="true" bounds="[0,0][1080,2400]"/></node>"#
+            ));
+        }
+        "only_status_bar" => {
+            state.custom_ax_xml = page(
+                r#"<node text="12:34" class="android.widget.TextView" package="com.android.systemui" bounds="[40,10][200,80]"/>"#,
+            );
+        }
+        other => unreachable!("{other}"),
+    }
+}
+
+/// Presses that name their target by content fail on their own when there is none.
+fn needs_content(how: &str) -> bool {
+    how == "tap_selector"
+}
+
+#[tokio::test]
+async fn nothing_is_pressed_on_an_unreadable_screen_until_it_is_approved() {
+    for (cause, reason) in UNREADABLE {
+        for how in PRESSES.iter().filter(|how| !needs_content(how)) {
+            let screen = screen(SHOP, "장바구니", true);
+            blind(&screen, cause);
+            let err = press(&screen, how).await.expect_err(how);
+            assert_eq!(err.code(), "APPROVAL_REQUIRED", "{cause} / {how}: {err}");
+            if *how != "batch" {
+                let message = err.to_string();
+                assert!(message.contains("could not be read"), "{cause} / {how}: {message}");
+                assert!(message.contains(reason), "{cause} / {how}: {message}");
+            }
+            assert!(screen.backend.state.lock().unwrap().action_log.is_empty(), "{cause} / {how}");
+
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let approved = press_with(&screen, how, true).await;
+            assert!(approved.is_ok(), "{cause} / {how}: {approved:?}");
+            // The mock keeps no log of USB input and of typed text.
+            let logged = usize::from(!how.starts_with("otg") && *how != "type_text_newline");
+            let sent = screen.backend.state.lock().unwrap().action_log.len();
+            assert_eq!(sent, logged, "{cause} / {how}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_look_at_the_screen_does_not_clear_a_press() {
+    let screen = screen(SHOP, "장바구니", true);
+    screen.client.observe(&Default::default()).await.unwrap();
+    blind(&screen, "read_error");
+    let err = press(&screen, "tap_xy").await.unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_REQUIRED", "{err}");
+    assert!(err.to_string().contains("could not be read"), "{err}");
+}
+
+#[tokio::test]
+async fn an_unreadable_screen_stops_presses_only() {
+    let act = |action: &str| AndroidAction {
+        action: action.to_string(),
+        ..Default::default()
+    };
+    let requests = [
+        act("home"),
+        act("back"),
+        AndroidAction { text: Some(String::new()), clear: true, ..act("type_text") },
+        AndroidAction { text: Some("hello".to_string()), ..act("type_text") },
+        AndroidAction { key: Some("TAB".to_string()), ..act("press_key") },
+        AndroidAction { direction: Some("down".to_string()), ..act("scroll") },
+        AndroidAction { direction: Some("up".to_string()), ..act("swipe") },
+        AndroidAction { dx: Some(5), dy: Some(5), ..act("uhid_mouse") },
+        AndroidAction { wheel: Some(1), ..act("uhid_mouse") },
+    ];
+    for (cause, _) in UNREADABLE {
+        for request in &requests {
+            let screen = screen(SHOP, "장바구니", true);
+            blind(&screen, cause);
+            let result = screen.client.act(request).await;
+            assert!(result.is_ok(), "{cause} / {request:?}: {result:?}");
+        }
+        for event in [
+            InputFastEvent::touch(0, 0, 1, 540.0, 1000.0, 1.0, 0),
+            InputFastEvent::touch(0, 0, 2, 540.0, 1000.0, 1.0, 0),
+            InputFastEvent::key(0, 29, 0, 0, 0),
+            InputFastEvent::key(0, 66, 1, 0, 0),
+            InputFastEvent::release_all(0, 0),
+        ] {
+            let screen = screen(SHOP, "장바구니", true);
+            blind(&screen, cause);
+            let result = screen.client.send_input_fast(&[event], None, None, None, false).await;
+            assert!(result.is_ok(), "{cause}: {result:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_web_page_that_exposes_nothing_is_unreadable_where_it_lies() {
+    let screen = screen(SHOP, "unused", false);
+    screen.backend.state.lock().unwrap().custom_ax_xml = Some(format!(
+        r#"<hierarchy><node class="android.widget.FrameLayout" package="{SHOP}" bounds="[0,0][1080,2400]">
+        <node text="장바구니" class="android.widget.Button" clickable="true" package="{SHOP}" bounds="[40,100][1040,200]"/>
+        <node class="android.webkit.WebView" package="{SHOP}" resource-id="{SHOP}:id/web" bounds="[0,300][1080,2400]"/>
+        </node></hierarchy>"#
+    ));
+    let err = press(&screen, "tap_xy").await.unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_REQUIRED", "{err}");
+    assert!(err.to_string().contains("web page"), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let beside = AndroidAction {
+        action: "tap".to_string(),
+        x: Some(500.0),
+        y: Some(150.0),
+        ..Default::default()
+    };
+    screen.client.act(&beside).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_open_notification_shade_can_be_read() {
+    let screen = screen(SHOP, "unused", false);
+    screen.backend.state.lock().unwrap().custom_ax_xml = Some(
+        r#"<hierarchy><node text="12:34" class="android.widget.TextView" package="com.android.systemui" bounds="[40,10][200,80]"/>
+        <node text="배송이 시작되었습니다" class="android.widget.TextView" clickable="true" package="com.android.systemui" bounds="[40,900][1040,1100]"/></hierarchy>"#
+            .to_string(),
+    );
+    press(&screen, "tap_xy").await.unwrap();
 }

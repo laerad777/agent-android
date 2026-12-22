@@ -294,6 +294,106 @@ pub struct TapRisk {
     pub package: Option<String>,
 }
 
+/// [`TapRisk::kind`] of a press on a screen nobody could look at.
+const SCREEN_UNREADABLE: &str = "screen_unreadable";
+
+impl TapRisk {
+    pub(crate) fn screen_unreadable(reason: String) -> Self {
+        Self {
+            kind: SCREEN_UNREADABLE,
+            matched: reason,
+            package: None,
+        }
+    }
+
+    /// The label to judge the press by. A reason for not reading the screen is not a label.
+    pub(crate) fn label(&self) -> Option<&str> {
+        (self.kind != SCREEN_UNREADABLE).then_some(self.matched.as_str())
+    }
+
+    /// Refusal of an unapproved press, saying what stopped it.
+    pub(crate) fn approval_required(&self, action: &str) -> CoreError {
+        let message = if self.kind == SCREEN_UNREADABLE {
+            format!(
+                "Action '{action}' was not sent: the screen could not be read ({}), so there is no telling what it would press. Read the screen again, or approve the press with --confirm-risky (confirm_risky=true).",
+                self.matched
+            )
+        } else {
+            format!(
+                "Action '{action}' targets risky control ({}: {:?}); pass --confirm-risky (confirm_risky=true) to proceed.",
+                self.kind, self.matched
+            )
+        };
+        CoreError::policy_with_details(
+            "APPROVAL_REQUIRED",
+            message,
+            json!({
+                "risk_kind": self.kind,
+                "matched": self.matched,
+                "package": self.package,
+            }),
+        )
+    }
+}
+
+/// How much of an accessibility dump is about the app rather than the bars around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenContent {
+    /// The app shows text or controls.
+    App,
+    /// Only the system UI does: an open notification shade, or just the status bar.
+    SystemUi {
+        top: i32,
+        bottom: i32,
+    },
+    /// Nothing does, as in a game that draws its own picture.
+    Blank,
+}
+
+pub(crate) fn screen_content(nodes: &[AxNode]) -> ScreenContent {
+    let page_area = f64::from(nodes.iter().map(|n| n.bounds.x2()).max().unwrap_or(0).max(1))
+        * f64::from(nodes.iter().map(|n| n.bounds.y2()).max().unwrap_or(0).max(1));
+    let says_something = |n: &&AxNode| {
+        n.password
+            || n.role == "input"
+            || [&n.text, &n.content_desc, &n.label, &n.hint]
+                .into_iter()
+                .any(|s| !s.trim().is_empty())
+            // An icon button is known by its id. The surface a game draws on may have one too.
+            || (n.clickable
+                && !n.resource_id.is_empty()
+                && (n.bounds.area() as f64) < page_area * 0.5)
+    };
+    let mut system_ui: Option<(i32, i32)> = None;
+    for n in nodes.iter().filter(says_something) {
+        if n.package != "com.android.systemui" {
+            return ScreenContent::App;
+        }
+        let (top, bottom) = system_ui.unwrap_or((i32::MAX, i32::MIN));
+        system_ui = Some((top.min(n.bounds.y), bottom.max(n.bounds.y2())));
+    }
+    match system_ui {
+        Some((top, bottom)) => ScreenContent::SystemUi { top, bottom },
+        None => ScreenContent::Blank,
+    }
+}
+
+/// Whether the point lies on a web page whose content the app does not expose.
+pub(crate) fn is_on_silent_web_page(nodes: &[AxNode], x: i32, y: i32) -> bool {
+    nodes.iter().any(|web| {
+        web.class_name.contains("WebView")
+            && web.child_count == 0
+            && node_contains_point(web, x, y)
+            && [&web.text, &web.content_desc].into_iter().all(|s| s.trim().is_empty())
+            && !nodes.iter().any(|n| {
+                !std::ptr::eq(n, web)
+                    && !n.label.trim().is_empty()
+                    && node_contains_point(n, x, y)
+                    && node_inside(n, web)
+            })
+    })
+}
+
 const SAFETY_HITBOX_MARGIN_PX: i32 = 12;
 
 fn node_contains_point(node: &AxNode, x: i32, y: i32) -> bool {

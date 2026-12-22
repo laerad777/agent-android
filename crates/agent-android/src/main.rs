@@ -473,6 +473,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Scroll up/down/left/right, optionally `--until <selector>` (--allow-control).
     Scroll {
@@ -548,6 +551,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Tap a target (`@eN` or selector) and type Korean/Unicode text (--allow-control).
     Fill {
@@ -616,6 +622,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Press a hardware/navigation button (--allow-control).
     Button {
@@ -1084,6 +1093,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Execute a declarative multi-engine Vision DAG JSON file against redacted screen state.
     VisionDag {
@@ -2593,6 +2605,7 @@ fn cli_to_daemon_rpc(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let mut act = AndroidAction {
                 action: "swipe".into(),
@@ -2602,6 +2615,7 @@ fn cli_to_daemon_rpc(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -2707,6 +2721,7 @@ fn cli_to_daemon_rpc(
             verify,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let act = AndroidAction {
                 action: "type_text".into(),
@@ -2718,6 +2733,7 @@ fn cli_to_daemon_rpc(
                 verify: *verify,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -2806,6 +2822,7 @@ fn cli_to_daemon_rpc(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let act = AndroidAction {
                 action: "press_key".into(),
@@ -2816,6 +2833,7 @@ fn cli_to_daemon_rpc(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -3295,6 +3313,7 @@ fn cli_to_daemon_rpc(
             x,
             y,
             control_epoch,
+            confirm_risky,
         } => Some(Ok((
             "otg",
             json!({
@@ -3308,6 +3327,7 @@ fn cli_to_daemon_rpc(
                 "serial": cli.serial,
                 "session_key": sk,
                 "control_epoch": control_epoch,
+                "confirm_risky": confirm_risky,
             }),
         ))),
         Commands::VisionDag {
@@ -3940,6 +3960,7 @@ async fn dispatch_command(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let mut act = AndroidAction {
                 action: "swipe".into(),
@@ -3949,6 +3970,7 @@ async fn dispatch_command(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: session_key.map(ToString::to_string),
                 ..Default::default()
             };
@@ -4084,6 +4106,7 @@ async fn dispatch_command(
             verify,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             run_cli_act(
                 &client,
@@ -4098,6 +4121,7 @@ async fn dispatch_command(
                     verify: *verify,
                     observe_after: *observe_after,
                     control_epoch: *control_epoch,
+                    confirm_risky: *confirm_risky,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -4175,6 +4199,7 @@ async fn dispatch_command(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             run_cli_act(
                 &client,
@@ -4188,6 +4213,7 @@ async fn dispatch_command(
                     display_id: *display_id,
                     observe_after: *observe_after,
                     control_epoch: *control_epoch,
+                    confirm_risky: *confirm_risky,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -4888,6 +4914,7 @@ async fn dispatch_command(
             x,
             y,
             control_epoch,
+            confirm_risky,
         } => {
             let text_eff = text.clone().or_else(|| match (*x, *y) {
                 (Some(xv), Some(yv)) => Some(format!("{xv},{yv}")),
@@ -4903,6 +4930,7 @@ async fn dispatch_command(
                     serial,
                     session_key,
                     *control_epoch,
+                    *confirm_risky,
                 )
                 .await
         }
@@ -5369,10 +5397,11 @@ mod tests {
 
     #[tokio::test]
     async fn cli_presses_on_payment_and_auth_controls_need_approval() {
-        let press = |label: &'static str, args: &'static [&'static str]| async move {
+        let press = |label: &'static str, args: Vec<&'static str>| async move {
             let backend = Arc::new(agent_android_core::MockAndroidBackend::new());
             {
                 let mut state = backend.state.lock().unwrap();
+                state.mock_ax_fail = label == "unreadable";
                 state.foreground_package = "com.example.shop".to_string();
                 state.custom_ax_xml = Some(format!(
                     r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.shop" bounds="[0,0][1080,2400]">
@@ -5392,7 +5421,7 @@ mod tests {
                 tmp.path().to_path_buf(),
             ));
             let mut argv = vec!["agent-android", "--mock", "--no-daemon", "--allow-control"];
-            argv.extend_from_slice(args);
+            argv.extend(args);
             let cli = parse_cli(argv).unwrap();
             let result = dispatch_command(client, &cli, None).await;
             let sent = backend.state.lock().unwrap().action_log.len();
@@ -5406,21 +5435,30 @@ mod tests {
             &["swipe", "100", "1000", "1000", "1000"],
             &["key", "enter"],
             &["key", "space"],
+            &["type", "\n"],
             &["otg", "tap", "--x", "16383", "--y", "13653"],
             &["otg", "mouse", "--buttons", "1"],
             &["otg", "key", "--text", "ENTER"],
         ];
-        for args in presses.iter().copied() {
-            for label in ["Checkout", "입금", "Face ID", "2FA", "구매하기"] {
-                let (result, sent) = press(label, args).await;
+        for args in presses {
+            for label in ["Checkout", "입금", "Face ID", "2FA", "구매하기", "unreadable"] {
+                let (result, sent) = press(label, args.to_vec()).await;
                 let err = result.expect_err(label);
                 assert_eq!(err.code(), "APPROVAL_REQUIRED", "{label} {args:?}: {err}");
+                assert_eq!(
+                    err.to_string().contains("could not be read"),
+                    label == "unreadable",
+                    "{args:?}: {err}"
+                );
                 assert_eq!(sent, 0, "{label} {args:?}");
+                let approved = args.iter().copied().chain(["--confirm-risky"]).collect();
+                let (result, _) = press(label, approved).await;
+                assert!(result.is_ok(), "{label} {args:?}: {result:?}");
             }
-            let (result, _) = press("장바구니", args).await;
+            let (result, _) = press("장바구니", args.to_vec()).await;
             assert!(result.is_ok(), "{args:?}: {result:?}");
         }
-        let (approved, sent) = press("Checkout", &["tap", "540", "1000", "--confirm-risky"]).await;
+        let (approved, sent) = press("Checkout", vec!["tap", "540", "1000", "--confirm-risky"]).await;
         assert!(approved.is_ok(), "{approved:?}");
         assert_eq!(sent, 1);
     }

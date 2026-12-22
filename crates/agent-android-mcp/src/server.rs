@@ -3088,6 +3088,7 @@ impl McpServer {
                             p.serial.as_deref(),
                             sk.as_deref(),
                             p.control_epoch,
+                            p.confirm_risky.unwrap_or(false),
                         )
                         .await?,
                     None,

@@ -1,5 +1,6 @@
 //! What happens around a helper session that drops: emergency stop, dumps of a
-//! secondary display, and requests that were waiting for the same session.
+//! secondary display, requests that were waiting for the same session, and
+//! presses when no dump is left to look at.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_android_core::{AdbBackend, AndroidBackend, AndroidClient};
+use agent_android_core::{AdbBackend, AndroidAction, AndroidBackend, AndroidClient};
 use agent_android_protocol::{AdbClient, AdbServerRpc};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -43,8 +44,9 @@ impl Device {
                 r#"#!/bin/sh
 case "$*" in
   *--once*) exit 1 ;;
+  *screencap*) cat "{dir}/screen.png" ;;
   *--socket*) [ -f "{dir}/dead" ] && exit 1; echo "READY helper"; exec cat >/dev/null ;;
-  *"uiautomator dump"*) echo '<hierarchy><node text="DEFAULT_DISPLAY" bounds="[0,0][100,100]"/></hierarchy>' ;;
+  *"uiautomator dump"*) [ -f "{dir}/blind" ] && exit 1; echo '<hierarchy><node text="DEFAULT_DISPLAY" bounds="[0,0][100,100]"/></hierarchy>' ;;
 esac
 "#,
                 dir = dir.path().display()
@@ -78,6 +80,10 @@ esac
         std::fs::write(self.dir.path().join("dead"), "").unwrap();
     }
 
+    fn blind(&self) {
+        std::fs::write(self.dir.path().join("blind"), "").unwrap();
+    }
+
     fn count(&self, command: &str) -> usize {
         self.seen.lock().unwrap().iter().filter(|(_, c)| c == command).count()
     }
@@ -90,8 +96,8 @@ esac
         self.backend.tap(10, 10, Some(SERIAL), false, 0.04, None).await.is_ok()
     }
 
-    async fn estop(&self) -> serde_json::Value {
-        let client = AndroidClient::with_backend(
+    fn client(&self) -> AndroidClient {
+        AndroidClient::with_backend(
             self.backend.clone(),
             Some(SERIAL.to_string()),
             true,
@@ -99,8 +105,11 @@ esac
             false,
             None,
             self.dir.path().join("runtime"),
-        );
-        client.estop_trigger(None, "test", None).await.unwrap()
+        )
+    }
+
+    async fn estop(&self) -> serde_json::Value {
+        self.client().estop_trigger(None, "test", None).await.unwrap()
     }
 }
 
@@ -224,16 +233,7 @@ async fn emergency_stop_admits_that_nothing_was_released() {
 async fn emergency_stop_releases_inputs_even_when_its_record_cannot_be_written() {
     let device = Device::new(|_, _| OK).await;
     std::fs::create_dir_all(device.dir.path().join("runtime/estop.json")).unwrap();
-    let client = AndroidClient::with_backend(
-        device.backend.clone(),
-        Some(SERIAL.to_string()),
-        true,
-        true,
-        false,
-        None,
-        device.dir.path().join("runtime"),
-    );
-    assert!(client.estop_trigger(None, "test", None).await.is_err());
+    assert!(device.client().estop_trigger(None, "test", None).await.is_err());
     assert_eq!(device.count("release_all"), 1);
 }
 
@@ -290,4 +290,24 @@ async fn two_drops_in_a_row_stop_the_helper_from_being_restarted_for_a_while() {
     // The next tap goes through plain `adb shell input` instead.
     assert!(device.tap().await);
     assert_eq!((device.sessions(), device.count("inject_tap")), (2, 2));
+}
+
+#[tokio::test]
+async fn a_tap_by_ref_stops_when_the_screen_can_no_longer_be_read() {
+    let device = Device::new(drops_taps).await;
+    device.kill_helper();
+    image::DynamicImage::new_rgb8(100, 100)
+        .save(device.dir.path().join("screen.png"))
+        .unwrap();
+    let client = device.client();
+    client.observe(&Default::default()).await.unwrap();
+    device.blind();
+    let tap = AndroidAction {
+        action: "tap".to_string(),
+        element_ref: Some("@e1".to_string()),
+        ..Default::default()
+    };
+    let err = client.act(&tap).await.unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_REQUIRED", "{err}");
+    assert!(err.to_string().contains("could not be read"), "{err}");
 }

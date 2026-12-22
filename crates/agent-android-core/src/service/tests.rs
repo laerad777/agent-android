@@ -3566,7 +3566,7 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
         InputFastEvent::touch(0, 1, 1, 300.0, 500.0, 0.0, 0),
     ];
     assert_eq!(
-        ro.send_input_fast(&events, None, None, None)
+        ro.send_input_fast(&events, None, None, None, false)
             .await
             .unwrap_err()
             .code(),
@@ -3574,14 +3574,14 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
     );
     mock.state.lock().unwrap().foreground_package = "viva.republica.toss".into();
     assert_eq!(
-        rw.send_input_fast(&events, None, None, None)
+        rw.send_input_fast(&events, None, None, None, false)
             .await
             .unwrap_err()
             .code(),
         "BLOCKED_SENSITIVE_APP"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
-    let fast_res = rw.send_input_fast(&events, None, None, None).await.unwrap();
+    let fast_res = rw.send_input_fast(&events, None, None, None, false).await.unwrap();
     assert_eq!(fast_res["ok"], true);
     assert_eq!(fast_res["transport"], "helper_input_fast");
     assert_eq!(fast_res["event_count"], 2);
@@ -5390,7 +5390,7 @@ async fn v091_default_autonomy_allows_apps_without_hardcoded_blocklist() {
         InputFastEvent::touch(0, 1, 1, 300.0, 500.0, 0.0, 0),
     ];
     let fast = client
-        .send_input_fast(&events, None, None, None)
+        .send_input_fast(&events, None, None, None, false)
         .await
         .unwrap();
     assert_eq!(fast["ok"], true);
