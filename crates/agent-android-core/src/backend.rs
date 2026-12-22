@@ -1762,7 +1762,9 @@ impl AdbBackend {
                 let cb = breakers.entry(serial.to_string()).or_default();
                 cb.record_failure(err.code(), watchdog, &err.to_string());
             }
-            self.teardown_helper_session(serial).await;
+            if !is_dropped_session(err) {
+                self.teardown_helper_session(serial).await;
+            }
         }
     }
 
@@ -4042,6 +4044,7 @@ impl AndroidBackend for AdbBackend {
             ));
         }
         if let Some(helper) = helper {
+            let dropped_before = helper.dropped_sessions();
             match helper
                 .dump_ax_full(false, display_id, dump_interactive_only, include_empty, dur)
                 .await
@@ -4116,8 +4119,12 @@ impl AndroidBackend for AdbBackend {
                     self.record_helper_failure(&target, &err).await;
                     // Disconnect helper's UiAutomation AND invalidate dependent cached channels
                     // BEFORE falling back to uiautomator so they never collide or desync!
-                    self.teardown_helper_session(&target).await;
-                    helper.close().await;
+                    // A dropped session holds neither, and closing the client then would end
+                    // whatever session another request has opened since.
+                    if helper.dropped_sessions() == dropped_before {
+                        self.teardown_helper_session(&target).await;
+                        helper.close().await;
+                    }
                 }
                 Ok(_) => {
                     self.record_helper_success(&target, &helper);

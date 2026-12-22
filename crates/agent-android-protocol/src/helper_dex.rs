@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -293,6 +294,7 @@ pub struct HelperDexClient {
     last_socket: Arc<StdMutex<Option<String>>>,
     last_secret: Arc<StdMutex<Option<[u8; 32]>>>,
     last_auth_token: Arc<StdMutex<Option<String>>>,
+    dropped_sessions: Arc<AtomicU64>,
 }
 
 fn decode_helper_secret(token: &str) -> Option<[u8; 32]> {
@@ -321,6 +323,7 @@ impl HelperDexClient {
             last_socket: Arc::new(StdMutex::new(None)),
             last_secret: Arc::new(StdMutex::new(None)),
             last_auth_token: Arc::new(StdMutex::new(None)),
+            dropped_sessions: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -335,6 +338,12 @@ impl HelperDexClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// How many sessions were discarded because a request on them failed. When this moves during
+    /// a request, the session now open (if any) belongs to somebody else.
+    pub fn dropped_sessions(&self) -> u64 {
+        self.dropped_sessions.load(Ordering::SeqCst)
     }
 
     /// Active 32-byte binary channel handshake secret (never logged/serialized).
@@ -430,6 +439,7 @@ impl HelperDexClient {
             last_socket: Arc::new(StdMutex::new(Some(socket_label.to_string()))),
             last_secret: Arc::new(StdMutex::new(secret_bytes)),
             last_auth_token: Arc::new(StdMutex::new(stored_token)),
+            dropped_sessions: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -828,6 +838,7 @@ impl HelperDexClient {
                 // Drop `self.conn` mutex BEFORE awaiting teardown so concurrent `release_all` /
                 // `close` callers are never blocked behind a hung socket shutdown.
                 let old = guard.take();
+                self.dropped_sessions.fetch_add(1, Ordering::SeqCst);
                 drop(guard);
                 if let Some(old) = old {
                     self.teardown_conn(old).await;

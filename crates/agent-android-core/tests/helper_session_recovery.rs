@@ -82,6 +82,10 @@ esac
         self.seen.lock().unwrap().iter().filter(|(_, c)| c == command).count()
     }
 
+    fn sessions(&self) -> usize {
+        self.seen.lock().unwrap().iter().map(|(s, _)| *s).max().unwrap_or(0)
+    }
+
     async fn tap(&self) -> bool {
         self.backend.tap(10, 10, Some(SERIAL), false, 0.04, None).await.is_ok()
     }
@@ -245,4 +249,45 @@ async fn a_secondary_display_is_never_answered_with_the_default_one() {
         let (ax, _) = dump(default_display).await.unwrap();
         assert_eq!(ax.nodes[0].text, "DEFAULT_DISPLAY");
     }
+}
+
+#[tokio::test]
+async fn cleaning_up_after_a_dropped_session_leaves_the_next_one_alone() {
+    for dropped in ["inject_tap", "dump"] {
+        let device = Device::new(move |session, command| {
+            if session == 1 && command == dropped {
+                Reply::HangUp(Duration::from_millis(300))
+            } else {
+                OK
+            }
+        })
+        .await;
+        let first = async {
+            if dropped == "dump" {
+                let _ = device.backend.dump_ax_tree(Some(SERIAL), false, false, None, None).await;
+            } else {
+                device.tap().await;
+            }
+        };
+        // Queues behind the first request and opens the next session itself.
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            device.backend.vdisplay_op("create", None, 100, 100, 160, Some(SERIAL)).await.unwrap();
+        };
+        tokio::join!(first, second);
+        let seen = device.seen.lock().unwrap().clone();
+        assert!(seen.contains(&(2, "vdisplay_create".to_string())), "{dropped}: {seen:?}");
+        assert!(!seen.contains(&(2, "quit".to_string())), "{dropped}: {seen:?}");
+    }
+}
+
+#[tokio::test]
+async fn two_drops_in_a_row_stop_the_helper_from_being_restarted_for_a_while() {
+    let device = Device::new(drops_taps).await;
+    assert!(!device.tap().await);
+    assert!(!device.tap().await);
+    assert_eq!(device.sessions(), 2);
+    // The next tap goes through plain `adb shell input` instead.
+    assert!(device.tap().await);
+    assert_eq!((device.sessions(), device.count("inject_tap")), (2, 2));
 }
