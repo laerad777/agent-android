@@ -477,7 +477,7 @@ Wiring points in `server.rs`:
 slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned ONLY by Slice 0;
 `Cargo.lock` is owned ONLY by Slice 5. No slice runs a full workspace build; scoped commands only.
 
-### Slice 0 — Foundation (sequential prerequisite; `macbook`)
+### Slice 0 — Foundation (sequential prerequisite; macOS)
 
 - **Owned (create/edit):**
   - `Cargo.toml` (root: add the four `[workspace.dependencies]` entries in §2.2; nothing else)
@@ -505,7 +505,7 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
 - **Estimated risk:** marker/format changes vs PR #7 tests; update PR #7 assertions to canonical
   markers and keep §3 vectors as the truth.
 
-### Slice 1 — Execution kernel (`macbook` / parallel)
+### Slice 1 — Execution kernel (macOS / parallel)
 
 - **Owned:**
   - `crates/android-execution-kernel/Cargo.toml`
@@ -537,7 +537,7 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
 - **Dependency:** Slice 0 merged first. If running concurrently in separate worktrees, rebase on
   Slice 0 before compiling.
 
-### Slice 2 — Screen diff + guard (`macbook` / parallel)
+### Slice 2 — Screen diff + guard (macOS / parallel)
 
 - **Owned:**
   - `crates/agent-android-screen-diff/Cargo.toml`
@@ -560,7 +560,7 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
   - `cargo clippy -p agent-android-screen-diff --all-targets -- -D warnings`
   - `cargo test -p agent-android-screen-diff --test guard_parity --test public_api`
 
-### Slice 3 — ADB mux (`macbook` / parallel)
+### Slice 3 — ADB mux (macOS / parallel)
 
 - **Owned:**
   - `crates/agent-android-adb-mux/Cargo.toml`
@@ -590,7 +590,7 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
   - `cargo clippy -p agent-android-adb-mux --all-targets -- -D warnings`
   - `cargo test -p agent-android-adb-mux --test lease_parity`
 
-### Slice 4 — Redaction delegation in ilux + core privacy (`macbook` / parallel)
+### Slice 4 — Redaction delegation in ilux + core privacy (macOS / parallel)
 
 - **Owned:**
   - `crates/android-ilux-cutover/Cargo.toml`
@@ -625,7 +625,7 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
 - **Dependency:** Slice 0 first (same as Slices 1–3). Note: `agent-android-core` test target compiles
   core, which also depends on `protocol`/`vision`/`ilux`; no live device is touched by these tests.
 
-### Slice 5 — Final integration (`macbook` + Windows check on `home1`)
+### Slice 5 — Final integration (macOS + Windows check)
 
 - **Owned (edit only; no kernel files):**
   - `Cargo.lock`
@@ -669,8 +669,8 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
   OCR falls back to Tesseract/ONNX. `agent-android-core` has Windows named-pipe IPC and
   `anti_self_approval` Windows CIM branch; `secrets` OS keychain returns `SECRET_DENIED` on Windows
   (unchanged). `agent-android/build.rs` sets an 8 MiB Windows stack and CLI argv parsing uses a
-  16 MiB helper thread. No Windows target is installed on this `macbook`, so Windows compilation
-  must be run on `home1` (`rustup target add x86_64-pc-windows-msvc` or GNU toolchain as configured).
+  16 MiB helper thread. No Windows target is installed on this machine, so Windows compilation
+  must be run on a Windows machine (`rustup target add x86_64-pc-windows-msvc` or GNU toolchain as configured).
 
 ## 6. Pre-Implementation Audit Findings & Constraints
 
@@ -713,14 +713,14 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
   call carries a scoped allowance). Other platform gates: `ipc.rs` Windows named pipes, `anti_self_approval`
   Linux/macOS/Windows branches, `secrets.rs` macOS `security` / Linux `secret-tool` with
   `SECRET_DENIED` fallback, `agent-android/build.rs` Windows stack link args, `parse_cli_args`
-  16 MiB stack thread. No Windows target installed on this `macbook` (`rustup target list
+  16 MiB stack thread. No Windows target installed on this machine (`rustup target list
   --installed`: `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
   `aarch64-linux-android`, `wasm32-unknown-unknown`, `x86_64-linux-android`).
 - No full workspace build was run in Phase 1. `cargo metadata --no-deps` confirms the six current
   workspace members (`agent-android`, `agent-android-core`, `agent-android-mcp`,
   `agent-android-protocol`, `agent-android-vision`, `android-ilux-cutover`). `crates/agent-android`
   is expected to compile on macOS from manifest/cfg inspection (objc2 target-gated); the Windows
-  check is deferred to `home1`.
+  check is deferred to a Windows machine.
 
 ### 6.2 Existing `main` behavior that must remain wired
 
@@ -752,7 +752,7 @@ slice's files. Shared contract is this ADR §2–§4. Root `Cargo.toml` is owned
   `--allow-control`/`--strict-block`/`CONTROL_DISABLED`, never bypasses `ILUX_CORE_MODE=primary`
   lease authority, and never logs raw PII/secrets (`050*`, cards, phones, RRN, credentials).
 - **Rollout:** Slice 0 → Slices 1–4 in parallel → Slice 5 integration → re-run all scoped checks on
-  `macbook`, then Windows compile/test on `home1` for `agent-android-core`, kernels, and
+  macOS, then compile/test on Windows for `agent-android-core`, kernels, and
   `agent-android` (no live device required; use `--mock` and temp dirs). Only then open the single
   consolidated Draft PR from `feat/consolidate-pr3-pr9`; do not merge to `main` or touch #3–#9
   without coordinator approval.
