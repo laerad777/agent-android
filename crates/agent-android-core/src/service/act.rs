@@ -14,6 +14,7 @@ use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
 
 use super::*;
+use crate::backend::{is_valid_android_component, resolve_app_alias};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
@@ -222,11 +223,19 @@ impl AndroidClient {
             req.label.clone()
         };
 
+        // Every gate below judges the app that would really start.
+        let launch_package = if act_name == "launch_app" {
+            launch_target(req)?
+        } else {
+            None
+        };
+        let target_package = launch_package.as_deref().or(req.package.as_deref());
+
         // Fail-closed static policy preflight BEFORE ANY backend call (`banner_guard`, IME,
         // `get_status`, `get_foreground_state`, `dump_ax_tree`, etc.): ZERO device mutations!
         if let Err(err) = self.policy.check_action_preflight(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &[],
             initial_label.as_deref(),
             req.uri.as_deref(),
@@ -237,7 +246,7 @@ impl AndroidClient {
             if err.code() != "APPROVAL_RECEIPT_REQUIRED" {
                 let early_risk = self.policy.assess_action_risk_with_uri(
                     &act_name,
-                    req.package.as_deref(),
+                    target_package,
                     &[],
                     initial_label.as_deref(),
                     req.uri.as_deref(),
@@ -293,7 +302,7 @@ impl AndroidClient {
         };
         if let Err(err) = self.policy.check_action_preflight(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &fg_pkgs,
             initial_label.as_deref(),
             req.uri.as_deref(),
@@ -302,7 +311,7 @@ impl AndroidClient {
             if err.code() != "APPROVAL_RECEIPT_REQUIRED" {
                 let fg_risk = self.policy.assess_action_risk_with_uri(
                     &act_name,
-                    req.package.as_deref(),
+                    target_package,
                     &fg_pkgs,
                     initial_label.as_deref(),
                     req.uri.as_deref(),
@@ -732,7 +741,7 @@ impl AndroidClient {
         // Assess monotonic `(floor, ceiling)` risk for both enforcement and redacted audit logging
         let risk_assessment = self.policy.assess_action_risk_with_uri(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &effective_fg_pkgs,
             resolved_label.as_deref(),
             req.uri.as_deref(),
@@ -741,7 +750,7 @@ impl AndroidClient {
         // Enforce ALL fail-closed ControlPolicy gates STRICTLY BEFORE any banner_guard or IME dismissal
         let mut policy_res = self.policy.check_action(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &effective_fg_pkgs,
             resolved_label.as_deref(),
             req.uri.as_deref(),
@@ -869,9 +878,7 @@ impl AndroidClient {
             let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
             let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
             let sess_id = req.session_key.as_deref().unwrap_or("");
-            let expected_pkg = req
-                .package
-                .as_deref()
+            let expected_pkg = target_package
                 .or_else(|| effective_fg_pkgs.first().map(String::as_str))
                 .unwrap_or("");
             let binding = crate::approval::ApprovalBinding::new(
@@ -2856,6 +2863,37 @@ fn estimate_pct_along_geometry(geom: SliderGeometry, pt: (i32, i32)) -> f64 {
     (proj * 100.0).clamp(0.0, 100.0)
 }
 
+/// Package that `launch_app` would start: the one of `component` when that is given, because it is
+/// what `am start -n` runs. `None` for a bare link.
+fn launch_target(req: &AndroidAction) -> CoreResult<Option<String>> {
+    let package = req.package.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    // The backend starts friendly names ("설정") under the same package.
+    let package = package.map(|p| {
+        if p.contains('.') { p } else { resolve_app_alias(p).unwrap_or(p) }
+    });
+    let Some(component) = req.component.as_deref() else {
+        return Ok(package.map(str::to_string));
+    };
+    let Some((started, _)) = component
+        .split_once('/')
+        .filter(|_| component.trim() == component && is_valid_android_component(component))
+    else {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("launch_app needs `component` as 'package/.Activity', got '{component}'."),
+        ));
+    };
+    if let Some(package) = package.filter(|p| *p != started) {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "launch_app was not sent: `component` would start '{started}', but `package` names '{package}'."
+            ),
+        ));
+    }
+    Ok(Some(started.to_string()))
+}
+
 /// Scrub `req.text` (zeroizing its buffer) and secret fields BEFORE `serde_json::to_value` so
 /// raw typed text / secret payloads never enter an unzeroized `serde_json::Value`.
 fn sanitized_audit_params(req: &AndroidAction) -> Value {
@@ -3067,15 +3105,8 @@ fn action_kind_from_android_action(
         }
         "multi_touch" => ActionKind::Tap { x: 0, y: 0 },
         "launch_app" => {
-            let component_pkg = req.component.as_deref().and_then(|c| c.split('/').next());
-            let package = req
-                .package
-                .as_deref()
-                .or(component_pkg)
-                .map(str::trim)
-                .filter(|p| !p.is_empty());
-            match package {
-                Some(package) => ActionKind::OpenApp { package: package.to_string() },
+            match launch_target(req).ok().flatten() {
+                Some(package) => ActionKind::OpenApp { package },
                 // A link names no app; the URI policy has already judged it.
                 None => ActionKind::Command { name: act_name.to_string() },
             }

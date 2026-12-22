@@ -390,3 +390,43 @@ async fn an_everyday_word_in_an_app_name_does_not_make_it_a_finance_app() {
         assert!(device_with(true).act(&open(bank, true)).await.is_err(), "{bank}");
     }
 }
+
+#[tokio::test]
+async fn the_app_that_would_really_start_is_the_one_that_is_judged() {
+    let launch = |package: Option<&str>, component: Option<&str>| AndroidAction {
+        package: package.map(str::to_string),
+        component: component.map(str::to_string),
+        confirm_risky: true,
+        ..action("launch_app")
+    };
+    for strict_block in [true, false] {
+        for finance in ["com.epost.psf.sdsi", "com.epost.psf.ss", "com.epost.insu", "com.kakaobank.channel"] {
+            let main = format!("{finance}/.Main");
+            for (package, component) in [
+                (Some("com.example.ok"), Some(main.as_str())),
+                (Some(finance), Some("com.example.ok/.Main")),
+                (Some(finance), Some(main.as_str())),
+                (Some(finance), None),
+                (None, Some(main.as_str())),
+            ] {
+                let device = device_with(strict_block);
+                let result = device.act(&launch(package, component)).await;
+                assert!(result.is_err(), "{package:?} {component:?}: {result:?}");
+                assert!(device.backend.state.lock().unwrap().action_log.is_empty());
+            }
+        }
+        for component in ["com.example.other/.Main", "com.example.ok", "com.example.ok/.Main -n com.epost.insu/.Main"] {
+            let device = device_with(strict_block);
+            let err = device.act(&launch(Some("com.example.ok"), Some(component))).await.unwrap_err();
+            assert_eq!(err.code(), "INVALID_PARAMS", "{component}");
+            assert!(device.backend.state.lock().unwrap().action_log.is_empty());
+        }
+        for (package, component) in [
+            (Some("com.example.ok"), Some("com.example.ok/com.example.other.Main")),
+            (Some("설정"), Some("com.android.settings/.Settings")),
+            (None, Some("com.example.ok/.Main")),
+        ] {
+            device_with(strict_block).act(&launch(package, component)).await.unwrap();
+        }
+    }
+}
