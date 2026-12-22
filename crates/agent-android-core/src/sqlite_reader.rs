@@ -558,8 +558,17 @@ pub fn query_sqlite_bytes(db_bytes: &[u8], sql: &str) -> CoreResult<SqliteQueryR
         .collect::<CoreResult<_>>()?;
 
     let raw_rows = read_table_rows(db_bytes, &header, schema.root_page)?;
+    // LIMIT applies to the rows of the answer. A count is one row over all matches.
+    let limit = parsed.limit.unwrap_or(usize::MAX);
+    let max_matches = match parsed.projection {
+        SelectProjection::CountAll => usize::MAX,
+        _ => limit,
+    };
     let mut matching_rows: Vec<Vec<SqliteValue>> = Vec::new();
     for (rowid, mut vals) in raw_rows {
+        if matching_rows.len() >= max_matches {
+            break;
+        }
         if vals.len() > schema.columns.len() {
             return Err(unsupported_schema(&schema.name, "its rows store more values than it has columns"));
         }
@@ -592,21 +601,20 @@ pub fn query_sqlite_bytes(db_bytes: &[u8], sql: &str) -> CoreResult<SqliteQueryR
             .all(|(w, &idx)| value_matches(&vals[idx], &w.op));
         if matches {
             matching_rows.push(vals);
-            if let Some(lim) = parsed.limit {
-                if matching_rows.len() >= lim {
-                    break;
-                }
-            }
         }
     }
 
     match parsed.projection {
-        SelectProjection::CountAll => Ok(SqliteQueryResult {
-            table: schema.name,
-            columns: vec!["COUNT(*)".to_string()],
-            rows: vec![vec![SqliteValue::Integer(matching_rows.len() as i64)]],
-            row_count: 1,
-        }),
+        SelectProjection::CountAll => {
+            let mut rows = vec![vec![SqliteValue::Integer(matching_rows.len() as i64)]];
+            rows.truncate(limit);
+            Ok(SqliteQueryResult {
+                table: schema.name,
+                columns: vec!["COUNT(*)".to_string()],
+                row_count: rows.len(),
+                rows,
+            })
+        }
         SelectProjection::All => {
             let row_count = matching_rows.len();
             Ok(SqliteQueryResult {
@@ -1923,5 +1931,29 @@ mod tests {
             let err = read(default, sql).unwrap_err();
             assert_eq!(err.code(), "SQLITE_UNSUPPORTED_SCHEMA", "{sql}");
         }
+    }
+
+    #[test]
+    fn limit_bounds_the_rows_of_the_answer() {
+        let sql = "CREATE TABLE t (id INTEGER, u TEXT, mid INT, last)";
+        let db = db_with_table(sql, &[row(Some(7)), row(Some(8)), row(Some(9))]);
+        for (query, ids) in [
+            ("SELECT id FROM t", &[7, 8, 9][..]),
+            ("SELECT id FROM t LIMIT 0", &[]),
+            ("SELECT id FROM t WHERE mid = 30 LIMIT 0", &[]),
+            ("SELECT id FROM t LIMIT 1", &[7]),
+            ("SELECT id FROM t WHERE id != 7 LIMIT 1", &[8]),
+            ("SELECT id FROM t LIMIT 5", &[7, 8, 9]),
+            ("SELECT COUNT(*) FROM t LIMIT 0", &[]),
+            ("SELECT COUNT(*) FROM t LIMIT 1", &[3]),
+            ("SELECT COUNT(*) FROM t WHERE id != 7 LIMIT 1", &[2]),
+        ] {
+            let res = query_sqlite_bytes(&db, query).unwrap();
+            let expected: Vec<_> = ids.iter().map(|&id| vec![SqliteValue::Integer(id)]).collect();
+            assert_eq!(res.rows, expected, "{query}");
+            assert_eq!(res.row_count, ids.len(), "{query}");
+        }
+        let all = query_sqlite_bytes(&db, "SELECT * FROM t LIMIT 0").unwrap();
+        assert_eq!((all.columns.len(), all.rows.len()), (4, 0));
     }
 }
