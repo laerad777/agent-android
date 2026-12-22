@@ -10498,4 +10498,13 @@ mod tests {
     async fn a_read_only_session_cannot_take_tools_away_from_another_one() {
         assert_eq!(tools_another_session_loses(false).await, Vec::<String>::new());
     }
+
+    #[tokio::test]
+    async fn no_session_can_turn_off_pause_and_emergency_stop() {
+        let lost = tools_another_session_loses(true).await;
+        assert!(lost.contains(&"android_act".to_string()), "{lost:?}");
+        for tool in ["android_pause", "android_estop", "android_manage_workflows"] {
+            assert!(!lost.contains(&tool.to_string()), "{tool}");
+        }
+    }
 }
