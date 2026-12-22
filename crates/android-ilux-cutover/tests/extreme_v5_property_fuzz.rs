@@ -1032,7 +1032,7 @@ fn fuzz_redaction_12000_cases_zero_panic_idempotent_zero_pii_leak() {
         let len = 1 + rng.range(18);
         let mut input = String::new();
         for _ in 0..len {
-            input.push_str(rng.pick(&chaos_tokens));
+            input.push_str(rng.pick::<&str>(&chaos_tokens));
         }
         let once = redact(&input);
         let twice = redact(&once);
@@ -1384,7 +1384,7 @@ fn fuzz_json_6000_cases_deep_nesting_surrogates_and_malformed_escapes() {
                         closers.push('}');
                     }
                 }
-                s.push_str(rng.pick(&["null", "true", "123", r#""\uD83D\uDCF1""#, r#""\uD800""#]));
+                s.push_str(rng.pick::<&str>(&["null", "true", "123", r#""\uD83D\uDCF1""#, r#""\uD800""#]));
                 for c in closers.into_iter().rev() {
                     s.push(c);
                 }
@@ -1395,7 +1395,7 @@ fn fuzz_json_6000_cases_deep_nesting_surrogates_and_malformed_escapes() {
                 let n = 1 + rng.range(24);
                 let mut s = String::from("\"");
                 for _ in 0..n {
-                    s.push_str(rng.pick(&fragments));
+                    s.push_str(rng.pick::<&str>(&fragments));
                 }
                 if rng.chance(3, 4) {
                     s.push('"');
@@ -1407,7 +1407,7 @@ fn fuzz_json_6000_cases_deep_nesting_surrogates_and_malformed_escapes() {
                 let n = 1 + rng.range(32);
                 let mut s = String::new();
                 for _ in 0..n {
-                    s.push_str(rng.pick(&fragments));
+                    s.push_str(rng.pick::<&str>(&fragments));
                 }
                 s
             }

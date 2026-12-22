@@ -1156,7 +1156,7 @@ impl AdbServerRpc {
         op: &str,
     ) -> ProtocolResult<Vec<u8>> {
         let mut raw = Vec::new();
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
         loop {
             let n = stream
                 .read(&mut buf)
@@ -1882,7 +1882,7 @@ impl AdbClient {
         cmd: &str,
         timeout: Duration,
     ) -> ProtocolResult<ShellV2Output> {
-        let conn = self.direct_connection(serial, timeout).await?;
+        let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
         if conn.has_feature("shell_v2") || conn.features().is_empty() {
             match conn.shell_v2(cmd, timeout).await {
                 Err(err) if err.code() == "ADB_RPC_FAILED" => {}
@@ -1908,13 +1908,13 @@ impl AdbClient {
     ) -> ProtocolResult<BoxedAdbStream> {
         if self.direct_mode {
             if Self::is_direct_tcp_target(serial) {
-                let conn = self.direct_connection(serial, timeout).await?;
+                let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
                 return Ok(BoxedAdbStream::new(
                     conn.open_service(service, timeout).await?,
                 ));
             }
             if Self::is_direct_usb_target(serial) {
-                let conn = self.direct_usb_connection(serial, timeout).await?;
+                let conn = Box::pin(self.direct_usb_connection(serial, timeout)).await?;
                 return Ok(BoxedAdbStream::new(
                     conn.open_service(service, timeout).await?,
                 ));
@@ -1928,7 +1928,7 @@ impl AdbClient {
             Err(err)
                 if rpc_error_allows_cli_fallback(&err) && Self::is_direct_tcp_target(serial) =>
             {
-                let Ok(conn) = self.direct_connection(serial, timeout).await else {
+                let Ok(conn) = Box::pin(self.direct_connection(serial, timeout)).await else {
                     return Err(err);
                 };
                 Ok(BoxedAdbStream::new(
@@ -2329,18 +2329,18 @@ impl AdbClient {
         timeout: Duration,
     ) -> ProtocolResult<ShellV2Output> {
         if self.uses_direct_transport(serial) {
-            return self.direct_shell(serial, cmd, timeout).await;
+            return Box::pin(self.direct_shell(serial, cmd, timeout)).await;
         }
-        match self.rpc_shell(serial, cmd, timeout).await {
+        match Box::pin(self.rpc_shell(serial, cmd, timeout)).await {
             Ok(out) => Ok(out),
             Err(err) if rpc_error_allows_cli_fallback(&err) => {
-                match self.cli_shell(serial, cmd, timeout).await {
+                match Box::pin(self.cli_shell(serial, cmd, timeout)).await {
                     Ok(out) => Ok(out),
                     Err(cli_err)
                         if cli_err.code() == "ADB_NOT_FOUND"
                             && Self::is_direct_tcp_target(serial) =>
                     {
-                        self.direct_shell(serial, cmd, timeout).await
+                        Box::pin(self.direct_shell(serial, cmd, timeout)).await
                     }
                     Err(cli_err) => Err(cli_err),
                 }
@@ -2430,10 +2430,10 @@ impl AdbClient {
     ) -> ProtocolResult<Vec<u8>> {
         let joined = join_shell_args(args);
         if self.uses_direct_transport(serial) {
-            let conn = self.direct_connection(serial, timeout).await?;
+            let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
             return conn.exec(&joined, timeout).await;
         }
-        match self.rpc.exec_raw(serial, &joined, timeout).await {
+        match Box::pin(self.rpc.exec_raw(serial, &joined, timeout)).await {
             Ok(raw) => return Ok(raw),
             Err(err) if !rpc_error_allows_cli_fallback(&err) => return Err(err),
             Err(_) => {}
@@ -2441,7 +2441,7 @@ impl AdbClient {
         let mut full = Self::cli_target_args(serial);
         full.push("exec-out".into());
         full.push(joined.clone());
-        match self.run_bytes(&full, timeout).await {
+        match Box::pin(self.run_bytes(&full, timeout)).await {
             Ok((out, err, code)) => {
                 if code != 0 {
                     return Err(Self::map_adb_failure(&full, code, &err));
@@ -2449,7 +2449,7 @@ impl AdbClient {
                 Ok(out)
             }
             Err(err) if err.code() == "ADB_NOT_FOUND" && Self::is_direct_tcp_target(serial) => {
-                let conn = self.direct_connection(serial, timeout).await?;
+                let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
                 conn.exec(&joined, timeout).await
             }
             Err(err) => Err(err),
@@ -2807,7 +2807,7 @@ impl AdbClient {
 
         let data = tokio::fs::read(local_path).await?;
         let method = if self.uses_direct_transport(serial) {
-            let conn = self.direct_connection(serial, timeout).await?;
+            let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
             conn.sync_send(&remote, opts.mode, &data, timeout).await?;
             "direct_sync"
         } else {
@@ -2835,7 +2835,7 @@ impl AdbClient {
                             if err.code() == "ADB_NOT_FOUND"
                                 && Self::is_direct_tcp_target(serial) =>
                         {
-                            let conn = self.direct_connection(serial, timeout).await?;
+                            let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
                             conn.sync_send(&remote, opts.mode, &data, timeout).await?;
                             "direct_sync"
                         }
@@ -2980,7 +2980,7 @@ impl AdbClient {
         }
 
         if self.uses_direct_transport(serial) {
-            let conn = self.direct_connection(serial, timeout).await?;
+            let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
             let bytes = conn.sync_recv(&remote, MAX_PUSH_BYTES, timeout).await?;
             write_private_file(local_path, &bytes)?;
             return Ok(bytes.len() as u64);
@@ -3042,7 +3042,7 @@ impl AdbClient {
             }
             Err(err) if err.code() == "ADB_NOT_FOUND" && Self::is_direct_tcp_target(serial) => {
                 let _ = std::fs::remove_dir_all(&stage_dir);
-                let conn = self.direct_connection(serial, timeout).await?;
+                let conn = Box::pin(self.direct_connection(serial, timeout)).await?;
                 let bytes = conn.sync_recv(&remote, MAX_PUSH_BYTES, timeout).await?;
                 write_private_file(local_path, &bytes)?;
                 return Ok(bytes.len() as u64);

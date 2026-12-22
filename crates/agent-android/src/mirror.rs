@@ -4641,7 +4641,7 @@ mod tests {
         assert!(host_header_allowed("127.0.0.1", 80));
         assert!(!origin_header_allowed("http://127.0.0.1:8080/path", 8080));
         assert!(!origin_header_allowed("http://user@127.0.0.1:8080", 8080));
-        assert!(!validate_loopback_bind("   ").is_ok());
+        assert!(validate_loopback_bind("   ").is_err());
         assert!(validate_loopback_bind(" 127.0.0.1 ").is_ok());
         assert!(validate_loopback_bind("[::1]").is_ok());
         // Bracket trimming is liberal (`[[::1]]` bare-parses as `::1`); it still only

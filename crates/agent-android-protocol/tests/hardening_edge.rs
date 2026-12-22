@@ -71,7 +71,7 @@ fn dumpsys_parsers_are_total_on_empty_and_garbage() {
 
     assert!(parse_notifications("").is_empty());
     let unclosed = parse_notifications("NotificationRecord({unclosed");
-    assert!(unclosed.iter().all(|e| !e.package.is_empty() || e.key.is_empty() || true));
+    assert!(unclosed.iter().all(|e| !e.package.is_empty() || e.key.is_empty()));
     let _ = unclosed;
     assert!(parse_notifications("\u{0} pkg=com.x key=k").is_empty());
 

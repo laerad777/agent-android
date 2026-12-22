@@ -1489,7 +1489,7 @@ impl AdbBackend {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = streams.get(&slot_key).cloned() {
                 let matches = match (&want_key, configs.get(&slot_key)) {
-                    (None, Some((_, _, cam))) => cam.is_none() == !is_camera,
+                    (None, Some((_, _, cam))) => cam.is_none() != is_camera,
                     (None, None) => !is_camera,
                     (Some(want), Some(cur)) => cur == want,
                     (Some(_), None) => false,
