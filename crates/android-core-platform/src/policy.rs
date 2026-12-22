@@ -18,19 +18,45 @@ use crate::normalize::{fold_confusables, tokenize_with_leet};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Reason {
     /// Package belongs to a restricted financial / card / authentication app.
-    RestrictedPackage(String),
+    RestrictedPackage(&'static str),
     /// Activity name suggests a sensitive flow.
-    RestrictedActivity(String),
+    RestrictedActivity(Keyword),
     /// On-screen text contains a sensitive keyword after normalization.
-    SensitiveKeyword(String),
+    SensitiveKeyword(Keyword),
+}
+
+/// What a matched keyword protects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SensitiveKind {
+    /// Payment, purchase, order placement, or money movement.
+    Payment,
+    /// Password, PIN, or security card.
+    Credential,
+    /// One-time code, second factor, or identity verification.
+    Otp,
+    /// Fingerprint, face, iris, or passkey prompt.
+    Biometric,
+    /// CAPTCHA image challenge.
+    Captcha,
+    /// "I am not a robot" style check.
+    RobotCheck,
+}
+
+/// A static keyword rule and what it protects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Keyword {
+    /// Rule identifier; never derived from screen text.
+    pub name: &'static str,
+    /// Category of the rule.
+    pub kind: SensitiveKind,
 }
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RestrictedPackage(rule) => write!(f, "restricted package rule: {rule}"),
-            Self::RestrictedActivity(keyword) => write!(f, "restricted activity: {keyword}"),
-            Self::SensitiveKeyword(keyword) => write!(f, "sensitive keyword: {keyword}"),
+            Self::RestrictedActivity(keyword) => write!(f, "restricted activity: {}", keyword.name),
+            Self::SensitiveKeyword(keyword) => write!(f, "sensitive keyword: {}", keyword.name),
         }
     }
 }
@@ -58,67 +84,257 @@ impl ScreenSafetyVerdict {
     }
 }
 
-const KOREAN_KEYWORDS: &[&str] = &[
-    "결제",
-    "송금",
-    "비밀번호",
-    "인증번호",
-    "보안카드",
-    "간편비밀번호",
-    "생체인증",
-    "이체",
-    "지문",
-    "홍채",
-    "얼굴인식",
-    "보안코드",
-    "인증",
-    "캡차",
-    "캡챠",
-    "보안문자",
-    "로봇이아닙니다",
-    "로봇이아닌",
-    "로봇이아님",
-    "로봇확인",
-    "사람인지확인",
+use self::SensitiveKind::{Biometric, Captcha, Credential, Otp, Payment, RobotCheck};
+
+/// Korean keywords matched anywhere in the compacted text.
+const KOREAN_KEYWORDS: &[(&str, SensitiveKind)] = &[
+    ("일회용비밀번호", Otp),
+    ("일회용코드", Otp),
+    ("결제", Payment),
+    ("송금", Payment),
+    ("이체", Payment),
+    ("충전하기", Payment),
+    ("카드등록", Payment),
+    ("구독하기", Payment),
+    ("비밀번호", Credential),
+    ("보안카드", Credential),
+    ("간편비밀번호", Credential),
+    ("패스워드", Credential),
+    ("패스코드", Credential),
+    ("핀번호", Credential),
+    ("비번", Credential),
+    ("생체인증", Biometric),
+    ("지문", Biometric),
+    ("홍채", Biometric),
+    ("얼굴인식", Biometric),
+    ("안면인식", Biometric),
+    ("인증번호", Otp),
+    ("보안코드", Otp),
+    ("인증", Otp),
+    ("캡차", Captcha),
+    ("캡챠", Captcha),
+    ("보안문자", Captcha),
+    ("로봇이아닙니다", RobotCheck),
+    ("로봇이아닌", RobotCheck),
+    ("로봇이아님", RobotCheck),
+    ("로봇확인", RobotCheck),
+    ("사람인지확인", RobotCheck),
+];
+
+/// A Korean word that is sensitive by default but also appears in harmless
+/// navigation or status labels. Every occurrence halts unless it is part of one
+/// of the `benign` compounds, or the whole label is one of `benign_labels`.
+struct AmbiguousStem {
+    stem: &'static str,
+    kind: SensitiveKind,
+    benign: &'static [&'static str],
+    benign_labels: &'static [&'static str],
+}
+
+const AMBIGUOUS_KOREAN_STEMS: &[AmbiguousStem] = &[
+    AmbiguousStem {
+        stem: "구매",
+        kind: Payment,
+        benign: &[
+            "구매내역",
+            "구매후기",
+            "구매리뷰",
+            "구매평",
+            "구매목록",
+            "구매이력",
+            "구매기록",
+            "구매일자",
+            "구매건수",
+            "구매가이드",
+            "구매중",
+            "구매했",
+            "구매한상품",
+            "구매하신상품",
+            "구매자리뷰",
+            "구매자평",
+        ],
+        benign_labels: &["내구매", "최근구매", "지난구매"],
+    },
+    AmbiguousStem {
+        stem: "주문",
+        kind: Payment,
+        benign: &[
+            "주문내역",
+            "주문목록",
+            "주문이력",
+            "주문기록",
+            "주문번호",
+            "주문일자",
+            "주문일시",
+            "주문건수",
+            "주문현황",
+            "주문상태",
+            "주문상세",
+            "주문조회",
+            "주문배송조회",
+            "주문배송현황",
+            "주문배송내역",
+            "주문배송상태",
+            "주문했",
+            "주문한상품",
+            "주문하신상품",
+        ],
+        benign_labels: &["내주문", "나의주문", "최근주문", "지난주문", "이전주문", "주문배송"],
+    },
+    AmbiguousStem {
+        stem: "입금",
+        kind: Payment,
+        benign: &["수입금"],
+        benign_labels: &[],
+    },
+    AmbiguousStem {
+        stem: "출금",
+        kind: Payment,
+        benign: &["매출금", "지출금"],
+        benign_labels: &[],
+    },
+    AmbiguousStem {
+        stem: "암호",
+        kind: Credential,
+        benign: &[
+            "암호화폐",
+            "암호화된",
+            "암호화됨",
+            "암호화설정",
+            "암호화통신",
+            "암호화연결",
+        ],
+        benign_labels: &["암호화", "종단간암호화"],
+    },
+    AmbiguousStem {
+        stem: "얼굴",
+        kind: Biometric,
+        benign: &["얼굴필터", "얼굴보정", "얼굴사진", "얼굴스티커"],
+        benign_labels: &[],
+    },
+    AmbiguousStem {
+        stem: "생체",
+        kind: Biometric,
+        benign: &["생체리듬", "생체시계", "생체신호"],
+        benign_labels: &[],
+    },
 ];
 
 /// Longer ASCII keywords may be matched as substrings of a token so that
 /// forms such as `PaymentActivity` or `password_reset` are caught.
-const ASCII_SUBSTRING_KEYWORDS: &[&str] = &[
-    "password",
-    "passcode",
-    "passwd",
-    "payment",
-    "transfer",
-    "verification",
-    "biometric",
-    "fingerprint",
-    "captcha",
+const ASCII_SUBSTRING_KEYWORDS: &[(&str, SensitiveKind)] = &[
+    ("password", Credential),
+    ("passcode", Credential),
+    ("passwd", Credential),
+    ("payment", Payment),
+    ("transfer", Payment),
+    ("verification", Otp),
+    ("biometric", Biometric),
+    ("fingerprint", Biometric),
+    ("captcha", Captcha),
+];
+
+/// Like [`ASCII_SUBSTRING_KEYWORDS`], but only inside a single token: joined
+/// across words these would hit phrases such as "check out our news".
+const ASCII_IN_TOKEN_KEYWORDS: &[(&str, SensitiveKind)] = &[
+    ("checkout", Payment),
+    ("buynow", Payment),
+    ("placeorder", Payment),
+    ("sendmoney", Payment),
+    ("passphrase", Credential),
+    ("authenticator", Otp),
+    ("twofactor", Otp),
+    ("multifactor", Otp),
+    ("passkey", Biometric),
+];
+
+/// Phrases matched against runs of whole tokens, so "face id", "face-id", and
+/// "f a c e i d" hit `faceid` while "surface id" does not.
+const ASCII_PHRASES: &[(&str, SensitiveKind)] = &[
+    ("onetimepassword", Otp),
+    ("onetimecode", Otp),
+    ("smscode", Otp),
+    ("smsauth", Otp),
+    ("smsauthentication", Otp),
+    ("phoneauth", Otp),
+    ("phoneauthentication", Otp),
+    ("verifyphonenumber", Otp),
+    ("verifyyourphone", Otp),
+    ("verifycode", Otp),
+    ("authcode", Otp),
+    ("authenticationcode", Otp),
+    ("sendcode", Otp),
+    ("resendcode", Otp),
+    ("requestcode", Otp),
+    ("2fa", Otp),
+    ("twofactor", Otp),
+    ("multifactor", Otp),
+    ("buy", Payment),
+    ("buynow", Payment),
+    ("paynow", Payment),
+    ("purchase", Payment),
+    ("checkout", Payment),
+    ("ordernow", Payment),
+    ("placeorder", Payment),
+    ("placeanorder", Payment),
+    ("placemyorder", Payment),
+    ("placeyourorder", Payment),
+    ("confirmorder", Payment),
+    ("confirmyourorder", Payment),
+    ("submitorder", Payment),
+    ("submityourorder", Payment),
+    ("completeorder", Payment),
+    ("completeyourorder", Payment),
+    ("sendmoney", Payment),
+    ("withdraw", Payment),
+    ("withdrawal", Payment),
+    ("deposit", Payment),
+    ("topup", Payment),
+    ("billing", Payment),
+    ("subscribe", Payment),
+    ("donate", Payment),
+    ("enterpin", Credential),
+    ("yourpin", Credential),
+    ("faceid", Biometric),
+    ("faceunlock", Biometric),
+    ("facerecognition", Biometric),
+    ("facialrecognition", Biometric),
+    ("touchid", Biometric),
+    ("iris", Biometric),
+    ("passkey", Biometric),
+    ("passkeys", Biometric),
 ];
 
 /// Multi-word human-verification and robot-check cues matched in compacted
 /// normalized form so benign single words like "robot" or "human" do not halt.
-const HUMAN_VERIFICATION_PHRASES: &[&str] = &[
-    "notarobot",
-    "verifyyouarehuman",
-    "verifythatyouarehuman",
-    "confirmyouarehuman",
-    "confirmyourehuman",
-    "proveyouarehuman",
-    "proveyourehuman",
-    "humanverification",
-    "areyouarobot",
-    "robotcheck",
-    "robotverification",
-    "securitycodeimage",
+const HUMAN_VERIFICATION_PHRASES: &[(&str, SensitiveKind)] = &[
+    ("notarobot", RobotCheck),
+    ("verifyyouarehuman", RobotCheck),
+    ("verifythatyouarehuman", RobotCheck),
+    ("confirmyouarehuman", RobotCheck),
+    ("confirmyourehuman", RobotCheck),
+    ("proveyouarehuman", RobotCheck),
+    ("proveyourehuman", RobotCheck),
+    ("humanverification", RobotCheck),
+    ("areyouarobot", RobotCheck),
+    ("robotcheck", RobotCheck),
+    ("robotverification", RobotCheck),
+    ("securitycodeimage", Captcha),
 ];
 
 /// Short ASCII keywords are matched as whole tokens (or as consecutive
 /// one-letter tokens) to avoid false positives such as `shipping`.
-const ASCII_TOKEN_KEYWORDS: &[&str] = &["pin", "otp", "pay"];
+const ASCII_TOKEN_KEYWORDS: &[(&str, SensitiveKind)] =
+    &[("pin", Credential), ("otp", Otp), ("pay", Payment)];
 
-const ACTIVITY_EXTRA_KEYWORDS: &[&str] =
-    &["checkout", "purchase", "signin", "login", "auth", "verify"];
+const ACTIVITY_EXTRA_KEYWORDS: &[(&str, SensitiveKind)] = &[
+    ("checkout", Payment),
+    ("purchase", Payment),
+    ("signin", Otp),
+    ("login", Otp),
+    ("auth", Otp),
+    ("verify", Otp),
+];
 
 const RESTRICTED_PACKAGE_PREFIXES: &[&str] = &[
     "com.kakaobank",
@@ -164,6 +380,10 @@ const FINANCE_SEGMENTS: &[&str] = &[
     "ibk",
     "nhbank",
     "nonghyup",
+    "epost",
+    "paisa",
+    "stripe",
+    "chime",
 ];
 
 const PACKAGE_SEGMENT_SUBSTRINGS: &[&str] = &[
@@ -174,9 +394,18 @@ const PACKAGE_SEGMENT_SUBSTRINGS: &[&str] = &[
     "finance",
     "securities",
     "insurance",
+    "fintech",
+    "authenticator",
 ];
 
 const PACKAGE_SEGMENT_PREFIXES: &[&str] = &[
+    "kbstar",
+    "woori",
+    "scfirst",
+    "revolut",
+    "monzo",
+    "phonepe",
+    "paytm",
     "kakaobank",
     "kakaopay",
     "shinhan",
@@ -204,19 +433,17 @@ pub fn evaluate_screen_safety(
 ) -> ScreenSafetyVerdict {
     let pkg = normalize_package(package);
     let activity_norm = fold_confusables(&expand_camel_case(activity));
-    let activity_tokens = tokenize_with_leet(&activity_norm);
 
     if let Some(rule) = matched_restricted_package_rule(&pkg) {
-        return ScreenSafetyVerdict::HaltHumanRequired(Reason::RestrictedPackage(rule.to_string()));
+        return ScreenSafetyVerdict::HaltHumanRequired(Reason::RestrictedPackage(rule));
     }
 
-    if let Some(keyword) = find_activity_keyword(&activity_norm, &activity_tokens) {
+    if let Some(keyword) = find_activity_keyword(&activity_norm) {
         return ScreenSafetyVerdict::HaltHumanRequired(Reason::RestrictedActivity(keyword));
     }
 
     for text in texts {
-        let norm = fold_confusables(text);
-        if let Some(keyword) = find_text_keyword(&norm) {
+        if let Some(keyword) = find_text_keyword(text) {
             return ScreenSafetyVerdict::HaltHumanRequired(Reason::SensitiveKeyword(keyword));
         }
     }
@@ -231,7 +458,7 @@ pub fn evaluate_screen_safety(
             || activity_norm.contains("checkout")
         {
             return ScreenSafetyVerdict::HaltHumanRequired(Reason::RestrictedPackage(
-                NHN_SEARCH_PACKAGE.to_string(),
+                NHN_SEARCH_PACKAGE,
             ));
         }
     }
@@ -286,94 +513,173 @@ fn matched_restricted_package_rule(pkg: &str) -> Option<&'static str> {
     None
 }
 
-fn find_activity_keyword(activity_norm: &str, tokens: &[String]) -> Option<String> {
+fn first_match(
+    rules: &'static [(&'static str, SensitiveKind)],
+    mut hit: impl FnMut(&str) -> bool,
+) -> Option<Keyword> {
+    rules
+        .iter()
+        .find(|(name, _)| hit(name))
+        .map(|&(name, kind)| Keyword { name, kind })
+}
+
+fn find_activity_keyword(activity_norm: &str) -> Option<Keyword> {
+    find_keyword(activity_norm).or_else(|| {
+        let compact = tokenize_with_leet(activity_norm).concat();
+        first_match(ACTIVITY_EXTRA_KEYWORDS, |k| compact.contains(k))
+    })
+}
+
+/// Scan the text as shown, then the readings an attacker or an identifier could
+/// hide a keyword behind: in-word symbols (`p@y`) and camelCase (`btnFaceId`).
+fn find_text_keyword(text: &str) -> Option<Keyword> {
+    let norm = fold_confusables(text);
+    find_keyword(&norm)
+        .or_else(|| find_keyword(&fold_symbol_leet(&norm)?))
+        .or_else(|| {
+            let has_camel = text
+                .chars()
+                .zip(text.chars().skip(1))
+                .any(|(a, b)| is_camel_boundary(a, b));
+            if !has_camel {
+                return None;
+            }
+            find_keyword(&fold_confusables(&expand_camel_case(text)))
+        })
+}
+
+fn find_keyword(norm: &str) -> Option<Keyword> {
+    let tokens = tokenize_with_leet(norm);
     let compact = tokens.concat();
-    for keyword in KOREAN_KEYWORDS {
-        if compact.contains(keyword) {
-            return Some((*keyword).to_string());
+
+    first_match(KOREAN_KEYWORDS, |k| compact.contains(k))
+        .or_else(|| find_ambiguous_korean(norm, &compact))
+        .or_else(|| first_match(ASCII_PHRASES, |k| has_sensitive_phrase(&tokens, k)))
+        .or_else(|| {
+            first_match(ASCII_IN_TOKEN_KEYWORDS, |k| {
+                tokens.iter().any(|t| t.contains(k))
+            })
+        })
+        // The compacted form also catches spaced letters with mixed separators.
+        .or_else(|| first_match(ASCII_SUBSTRING_KEYWORDS, |k| compact.contains(k)))
+        .or_else(|| {
+            // Includes one-character token runs such as "P I N" or "O.T.P".
+            let runs = single_letter_runs(&tokens);
+            first_match(ASCII_TOKEN_KEYWORDS, |k| {
+                compact == k
+                    || runs.iter().any(|run| run == k)
+                    || tokens.iter().any(|t| token_is_keyword(t, k))
+            })
+        })
+        .or_else(|| first_match(HUMAN_VERIFICATION_PHRASES, |k| compact.contains(k)))
+        // "order" is too common inside sentences, but alone it is a button.
+        .or_else(|| {
+            (compact == "order").then_some(Keyword {
+                name: "order",
+                kind: Payment,
+            })
+        })
+}
+
+fn find_ambiguous_korean(norm: &str, compact: &str) -> Option<Keyword> {
+    let mut squeezed: Option<String> = None;
+    for rule in AMBIGUOUS_KOREAN_STEMS {
+        let total = compact.matches(rule.stem).count();
+        if total == 0 {
+            continue;
         }
-    }
-    for keyword in ASCII_SUBSTRING_KEYWORDS {
-        if activity_norm.contains(keyword) {
-            return Some((*keyword).to_string());
+        // Only spacing and list separators may sit inside a benign compound, so
+        // a stem split by other punctuation is counted in `compact` alone.
+        let squeezed = squeezed.get_or_insert_with(|| {
+            norm.chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '/' | '·' | '・' | '&'))
+                .collect()
+        });
+        if rule.benign_labels.contains(&squeezed.as_str()) {
+            continue;
         }
-    }
-    let letter_runs = single_letter_runs(tokens);
-    for keyword in ASCII_TOKEN_KEYWORDS {
-        if tokens.iter().any(|t| token_is_keyword(t, keyword))
-            || letter_runs.iter().any(|run| run == keyword)
-        {
-            return Some((*keyword).to_string());
-        }
-    }
-    for keyword in ACTIVITY_EXTRA_KEYWORDS {
-        if tokens.iter().any(|t| t.contains(keyword)) || compact.contains(keyword) {
-            return Some((*keyword).to_string());
-        }
-    }
-    for phrase in HUMAN_VERIFICATION_PHRASES {
-        if compact.contains(phrase) {
-            return Some((*phrase).to_string());
+        let benign = squeezed
+            .match_indices(rule.stem)
+            .filter(|&(at, _)| {
+                rule.benign.iter().any(|compound| {
+                    compound
+                        .find(rule.stem)
+                        .and_then(|offset| at.checked_sub(offset))
+                        .and_then(|start| squeezed.get(start..))
+                        .is_some_and(|tail| tail.starts_with(compound))
+                })
+            })
+            .count();
+        if benign < total {
+            return Some(Keyword {
+                name: rule.stem,
+                kind: rule.kind,
+            });
         }
     }
     None
 }
 
-fn find_text_keyword(norm: &str) -> Option<String> {
-    let tokens = tokenize_with_leet(norm);
-    let compact = tokens.concat();
-
-    for keyword in KOREAN_KEYWORDS {
-        if compact.contains(keyword) {
-            return Some((*keyword).to_string());
-        }
-    }
-
-    for token in &tokens {
-        for keyword in ASCII_SUBSTRING_KEYWORDS {
-            if token.contains(keyword) {
-                return Some((*keyword).to_string());
+/// Whether consecutive whole tokens spell `phrase` in a sensitive use.
+fn has_sensitive_phrase(tokens: &[String], phrase: &str) -> bool {
+    (0..tokens.len()).any(|start| {
+        let mut rest = phrase;
+        for (index, token) in tokens.iter().enumerate().skip(start) {
+            let Some(tail) = rest.strip_prefix(token.as_str()) else {
+                return false;
+            };
+            rest = tail;
+            if rest.is_empty() {
+                let next = tokens.get(index + 1).map(String::as_str);
+                return !is_benign_phrase_use(phrase, index > start, next);
             }
         }
-        for keyword in ASCII_TOKEN_KEYWORDS {
-            if token_is_keyword(token, keyword) {
-                return Some((*keyword).to_string());
-            }
-        }
-    }
+        false
+    })
+}
 
-    // Consecutive one-character tokens such as "P I N" or "O.T.P".
-    for run in single_letter_runs(&tokens) {
-        for keyword in ASCII_TOKEN_KEYWORDS {
-            if run == *keyword {
-                return Some((*keyword).to_string());
-            }
+/// Harmless readings of otherwise sensitive phrases: "Purchase history", and
+/// the verb in "Check out our ...".
+fn is_benign_phrase_use(phrase: &str, multi_word: bool, next: Option<&str>) -> bool {
+    match (phrase, next) {
+        ("purchase", Some(next)) => {
+            matches!(next, "history" | "date" | "dates" | "record" | "records")
         }
-        for keyword in ASCII_SUBSTRING_KEYWORDS {
-            if run.contains(keyword) {
-                return Some((*keyword).to_string());
-            }
+        ("checkout", Some(next)) if multi_word => {
+            matches!(next, "our" | "these" | "how" | "what" | "whats" | "new")
         }
+        _ => false,
     }
+}
 
-    // Fully compacted form catches spaced letters with mixed separators.
-    for keyword in ASCII_SUBSTRING_KEYWORDS {
-        if compact.contains(keyword) {
-            return Some((*keyword).to_string());
-        }
-    }
-    for phrase in HUMAN_VERIFICATION_PHRASES {
-        if compact.contains(phrase) {
-            return Some((*phrase).to_string());
-        }
-    }
-    for keyword in ASCII_TOKEN_KEYWORDS {
-        if compact == *keyword {
-            return Some((*keyword).to_string());
-        }
-    }
-
-    None
+/// Read `@`, `$`, and `!` inside a word as the letters they imitate. Returns
+/// `None` when the text has no such symbol.
+fn fold_symbol_leet(norm: &str) -> Option<String> {
+    let chars: Vec<char> = norm.chars().collect();
+    let in_word = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '@' | '$' | '!'))
+    };
+    let mut changed = false;
+    let folded = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let letter = match c {
+                '@' => 'a',
+                '$' => 's',
+                '!' => 'i',
+                _ => return c,
+            };
+            if in_word(i.checked_sub(1)) && in_word(Some(i + 1)) {
+                changed = true;
+                letter
+            } else {
+                c
+            }
+        })
+        .collect();
+    changed.then_some(folded)
 }
 
 fn token_is_keyword(token: &str, keyword: &str) -> bool {
@@ -410,7 +716,7 @@ fn expand_camel_case(input: &str) -> String {
     let mut prev: Option<char> = None;
     for ch in input.chars() {
         if let Some(p) = prev {
-            if (p.is_lowercase() || p.is_ascii_digit()) && ch.is_uppercase() {
+            if is_camel_boundary(p, ch) {
                 out.push(' ');
             }
         }
@@ -418,4 +724,8 @@ fn expand_camel_case(input: &str) -> String {
         prev = Some(ch);
     }
     out
+}
+
+fn is_camel_boundary(prev: char, next: char) -> bool {
+    (prev.is_lowercase() || prev.is_ascii_digit()) && next.is_uppercase()
 }

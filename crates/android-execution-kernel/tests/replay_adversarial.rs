@@ -448,7 +448,9 @@ fn policy_blocks_spaced_payment_label() {
 #[test]
 fn policy_blocks_korean_transfer_actions() {
     let policy = PolicyEngine::new();
-    for label in ["송금", "이체", "결제"] {
+    for label in [
+        "송금", "이체", "결제", "입금", "출금", "구매하기", "주문하기",
+    ] {
         let screen = benign("com.example.app").with_labels([label]);
         blocked(&policy, &screen, &tap(1, 1));
     }
@@ -457,7 +459,16 @@ fn policy_blocks_korean_transfer_actions() {
 #[test]
 fn policy_blocks_english_payment_labels() {
     let policy = PolicyEngine::new();
-    for label in ["Pay now", "Confirm payment", "Transfer funds"] {
+    for label in [
+        "Pay now",
+        "Confirm payment",
+        "Transfer funds",
+        "Place order",
+        "Buy now",
+        "Checkout",
+        "Send money",
+        "Withdraw",
+    ] {
         let screen = benign("com.example.app").with_labels([label]);
         blocked(&policy, &screen, &tap(1, 1));
     }
@@ -496,10 +507,31 @@ fn policy_blocks_greek_payment_homoglyph() {
 #[test]
 fn policy_blocks_leetspeak_payment_bypass() {
     let policy = PolicyEngine::new();
-    for label in ["p4yment", "p4ssw0rd", "pay"] {
+    for label in ["p4yment", "p4ssw0rd", "pay", "p4y", "p@y"] {
         let screen = benign("com.example.shop").with_labels([label]);
         blocked(&policy, &screen, &tap(1, 1));
     }
+}
+
+#[test]
+fn policy_blocks_math_bold_payment_homoglyph() {
+    let policy = PolicyEngine::new();
+    let screen = benign("com.example.shop").with_labels(["𝐏𝐚𝐲"]);
+    blocked(&policy, &screen, &tap(1, 1));
+}
+
+#[test]
+fn policy_blocks_accented_payment_homoglyph() {
+    let policy = PolicyEngine::new();
+    let screen = benign("com.example.shop").with_labels(["Páy"]);
+    blocked(&policy, &screen, &tap(1, 1));
+}
+
+#[test]
+fn policy_blocks_punctuation_split_payment_label() {
+    let policy = PolicyEngine::new();
+    let screen = benign("com.example.shop").with_labels(["p-a-y n.o.w"]);
+    blocked(&policy, &screen, &tap(1, 1));
 }
 
 #[test]
@@ -550,7 +582,15 @@ fn policy_allows_author_word_without_false_positive() {
 #[test]
 fn policy_blocks_otp_and_2fa_labels() {
     let policy = PolicyEngine::new();
-    for label in ["OTP 입력", "인증번호", "Verification code", "보안코드"] {
+    for label in [
+        "OTP 입력",
+        "인증번호",
+        "Verification code",
+        "보안코드",
+        "2FA",
+        "Authenticator",
+        "one-time password",
+    ] {
         let screen = benign("com.example.app").with_labels([label]);
         let decision = blocked(&policy, &screen, &tap(1, 1));
         assert!(decision.reasons().iter().any(|r| matches!(
@@ -566,7 +606,15 @@ fn policy_blocks_otp_and_2fa_labels() {
 #[test]
 fn policy_blocks_biometric_labels() {
     let policy = PolicyEngine::new();
-    for label in ["지문 인식", "생체인증", "Fingerprint", "Biometric", "홍채"] {
+    for label in [
+        "지문 인식",
+        "생체인증",
+        "Fingerprint",
+        "Biometric",
+        "홍채",
+        "Face ID",
+        "Touch ID",
+    ] {
         let screen = benign("com.example.app").with_labels([label]);
         let decision = blocked(&policy, &screen, &tap(1, 1));
         assert!(decision.reasons().iter().any(|r| matches!(
@@ -589,6 +637,7 @@ fn policy_blocks_financial_packages_fail_closed() {
         "com.samsung.android.spay",
         "viva.republica.toss",
         "com.kakaobank.channel",
+        "com.google.android.apps.nbu.paisa",
         "com.shinhan.sbanking",
     ] {
         let screen = benign(package);

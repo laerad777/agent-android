@@ -1,7 +1,9 @@
 //! Fail-closed sensitive-screen policy engine delegating to
 //! [`android_core_platform::policy::evaluate_screen_safety`].
 
-use android_core_platform::policy::{Reason, ScreenSafetyVerdict, evaluate_screen_safety};
+use android_core_platform::policy::{
+    Reason, ScreenSafetyVerdict, SensitiveKind, evaluate_screen_safety,
+};
 
 pub use android_core_platform::normalize::normalize_for_matching;
 
@@ -90,18 +92,14 @@ pub fn is_financial_package(package: &str) -> bool {
     )
 }
 
-fn classify_keyword(keyword: &str) -> SensitiveCategory {
-    match keyword {
-        "비밀번호" | "간편비밀번호" | "password" | "passcode" | "passwd" | "pin" => {
-            SensitiveCategory::Credential
-        }
-        "인증번호" | "보안코드" | "인증" | "otp" | "verification" => {
+fn category_for(kind: SensitiveKind) -> SensitiveCategory {
+    match kind {
+        SensitiveKind::Payment => SensitiveCategory::Payment,
+        SensitiveKind::Credential => SensitiveCategory::Credential,
+        SensitiveKind::Biometric => SensitiveCategory::Biometric,
+        SensitiveKind::Otp | SensitiveKind::Captcha | SensitiveKind::RobotCheck => {
             SensitiveCategory::Otp
         }
-        "생체인증" | "지문" | "홍채" | "얼굴인식" | "biometric" | "fingerprint" => {
-            SensitiveCategory::Biometric
-        }
-        _ => SensitiveCategory::Payment,
     }
 }
 
@@ -151,8 +149,8 @@ impl PolicyEngine {
                 Reason::RestrictedActivity(kw) | Reason::SensitiveKeyword(kw) => {
                     out.push(BlockReason::SensitiveText {
                         source,
-                        category: classify_keyword(&kw),
-                        keyword: kw,
+                        category: category_for(kw.kind),
+                        keyword: kw.name.to_string(),
                     });
                 }
             }

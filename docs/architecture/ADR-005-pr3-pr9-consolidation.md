@@ -232,7 +232,7 @@ pub mod policy;    // pub fn evaluate_screen_safety(package: &str, activity: &st
                    //     -> ScreenSafetyVerdict;
                    // pub enum ScreenSafetyVerdict { Allow, HaltHumanRequired(Reason) }
                    // pub enum Reason { RestrictedPackage(String), RestrictedActivity(String),
-                   //                   SensitiveKeyword(String) }
+                   //                   SensitiveKeyword(Keyword { name, kind }) }
 pub mod audit;     // pub struct ActionSeq(pub u64); pub struct MonotonicMs(pub u64);
                    // pub struct BoundedAuditRing; push(ActionSeq, MonotonicMs, &str) -> Result<(), AuditError>;
                    // pub struct AuditEntry { seq, timestamp, message: Redacted<String> }

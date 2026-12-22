@@ -8,7 +8,9 @@
 
 use std::fmt;
 
-use android_core_platform::policy::{Reason, ScreenSafetyVerdict, evaluate_screen_safety};
+use android_core_platform::policy::{
+    Reason, ScreenSafetyVerdict, SensitiveKind, evaluate_screen_safety,
+};
 
 use crate::diff::{AxTreeNode, DiffError, DiffLimits};
 
@@ -140,79 +142,29 @@ impl fmt::Display for GuardHalt {
 
 impl std::error::Error for GuardHalt {}
 
-fn static_keyword(raw: &str, fallback: &'static str) -> &'static str {
-    match raw {
-        "결제" => "결제",
-        "송금" => "송금",
-        "비밀번호" => "비밀번호",
-        "인증번호" => "인증번호",
-        "보안카드" => "보안카드",
-        "간편비밀번호" => "간편비밀번호",
-        "생체인증" => "생체인증",
-        "이체" => "이체",
-        "지문" => "지문",
-        "홍채" => "홍채",
-        "얼굴인식" => "얼굴인식",
-        "보안코드" => "보안코드",
-        "인증" => "인증",
-        "password" => "password",
-        "passcode" => "passcode",
-        "passwd" => "passwd",
-        "payment" => "payment",
-        "transfer" => "transfer",
-        "verification" => "verification",
-        "biometric" => "biometric",
-        "fingerprint" => "fingerprint",
-        "pin" => "pin",
-        "otp" => "otp",
-        "pay" => "pay",
-        "checkout" => "checkout",
-        "purchase" => "purchase",
-        "signin" => "signin",
-        "login" => "login",
-        "auth" => "auth",
-        "verify" => "verify",
-        _ => fallback,
-    }
-}
-
-fn category_for_keyword(keyword: &str) -> SensitiveCategory {
-    match keyword {
-        "결제" | "송금" | "이체" | "payment" | "transfer" | "pay" | "checkout" | "purchase" => {
-            SensitiveCategory::Payment
-        }
-        "비밀번호" | "보안카드" | "간편비밀번호" | "password" | "passcode" | "passwd" | "pin" => {
-            SensitiveCategory::Pin
-        }
-        "생체인증" | "지문" | "홍채" | "얼굴인식" | "biometric" | "fingerprint" => {
-            SensitiveCategory::Biometric
-        }
-        "인증번호" | "보안코드" | "인증" | "verification" | "otp" | "verify" | "auth"
-        | "signin" | "login" => SensitiveCategory::AuthCodeSend,
-        _ => SensitiveCategory::Payment,
+fn category_for(kind: SensitiveKind) -> SensitiveCategory {
+    match kind {
+        SensitiveKind::Payment => SensitiveCategory::Payment,
+        SensitiveKind::Credential => SensitiveCategory::Pin,
+        SensitiveKind::Otp => SensitiveCategory::AuthCodeSend,
+        SensitiveKind::Biometric => SensitiveCategory::Biometric,
+        SensitiveKind::Captcha => SensitiveCategory::Captcha,
+        SensitiveKind::RobotCheck => SensitiveCategory::RobotCheck,
     }
 }
 
 fn map_reason(reason: Reason) -> SensitiveMatch {
-    match reason {
-        Reason::RestrictedPackage(_) => SensitiveMatch {
-            category: SensitiveCategory::Payment,
-            keyword: "restricted_package",
-            byte_start: 0,
-            byte_end: 0,
-        },
-        Reason::RestrictedActivity(ref kw) => SensitiveMatch {
-            category: category_for_keyword(kw),
-            keyword: static_keyword(kw, "restricted_activity"),
-            byte_start: 0,
-            byte_end: 0,
-        },
-        Reason::SensitiveKeyword(ref kw) => SensitiveMatch {
-            category: category_for_keyword(kw),
-            keyword: static_keyword(kw, "sensitive_keyword"),
-            byte_start: 0,
-            byte_end: 0,
-        },
+    let (category, keyword) = match reason {
+        Reason::RestrictedPackage(_) => (SensitiveCategory::Payment, "restricted_package"),
+        Reason::RestrictedActivity(kw) | Reason::SensitiveKeyword(kw) => {
+            (category_for(kw.kind), kw.name)
+        }
+    };
+    SensitiveMatch {
+        category,
+        keyword,
+        byte_start: 0,
+        byte_end: 0,
     }
 }
 

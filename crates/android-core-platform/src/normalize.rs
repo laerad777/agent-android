@@ -78,14 +78,85 @@ pub(crate) fn homoglyph(ch: char) -> Option<char> {
         'ℎ' => 'h',
         'Ⅰ' | 'ⅰ' => 'i',
         'ⅼ' | 'Ｌ' => 'l',
+        'ё' | 'Ё' => 'e',
+        'ї' | 'Ї' => 'i',
+        'ь' | 'Ь' => 'b',
+        'ς' => 's',
+        'ϲ' | 'Ϲ' => 'c',
+        // Letterlike symbols that fill gaps in the mathematical alphabets
+        'ℊ' => 'g',
+        'ℋ' | 'ℌ' | 'ℍ' => 'h',
+        'ℐ' | 'ℑ' => 'i',
+        'ℒ' | 'ℓ' => 'l',
+        'ℕ' => 'n',
+        '℘' | 'ℙ' => 'p',
+        'ℚ' => 'q',
+        'ℛ' | 'ℜ' | 'ℝ' => 'r',
+        'ℤ' | 'ℨ' => 'z',
+        'ℬ' => 'b',
+        'ℭ' | 'ℂ' => 'c',
+        'ℯ' | 'ℰ' => 'e',
+        'ℱ' => 'f',
+        'ℳ' => 'm',
+        'ℴ' => 'o',
         _ => return None,
     })
+}
+
+/// Combining marks that decorate a base letter without changing how it reads.
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+/// Base ASCII letter of a precomposed Latin letter such as `á` or `Ñ`.
+fn latin_base(ch: char) -> Option<char> {
+    let lower = ch.to_lowercase().next().unwrap_or(ch);
+    Some(match lower as u32 {
+        0x00E0..=0x00E5 | 0x0101 | 0x0103 | 0x0105 => 'a',
+        0x00E7 | 0x0107 | 0x0109 | 0x010B | 0x010D => 'c',
+        0x010F | 0x0111 => 'd',
+        0x00E8..=0x00EB | 0x0113 | 0x0115 | 0x0117 | 0x0119 | 0x011B => 'e',
+        0x011D | 0x011F | 0x0121 | 0x0123 => 'g',
+        0x0125 | 0x0127 => 'h',
+        0x00EC..=0x00EF | 0x0129 | 0x012B | 0x012D | 0x012F | 0x0131 => 'i',
+        0x013A | 0x013C | 0x013E | 0x0140 | 0x0142 => 'l',
+        0x00F1 | 0x0144 | 0x0146 | 0x0148 => 'n',
+        0x00F2..=0x00F6 | 0x00F8 | 0x014D | 0x014F | 0x0151 => 'o',
+        0x0155 | 0x0157 | 0x0159 => 'r',
+        0x015B | 0x015D | 0x015F | 0x0161 => 's',
+        0x0163 | 0x0165 | 0x0167 => 't',
+        0x00F9..=0x00FC | 0x0169 | 0x016B | 0x016D | 0x016F | 0x0171 | 0x0173 => 'u',
+        0x00FD | 0x00FF | 0x0177 => 'y',
+        0x017A | 0x017C | 0x017E => 'z',
+        _ => return None,
+    })
+}
+
+/// Plain letter or digit behind a Mathematical Alphanumeric Symbol (`𝐏`, `𝟏`).
+fn math_alphanumeric(ch: char) -> Option<char> {
+    let u = ch as u32;
+    match u {
+        // 13 Latin alphabets of 26 upper- then 26 lowercase letters.
+        0x1D400..=0x1D6A3 => {
+            let index = ((u - 0x1D400) % 52) as u8;
+            Some(char::from(if index < 26 {
+                b'A' + index
+            } else {
+                b'a' + index - 26
+            }))
+        }
+        0x1D7CE..=0x1D7FF => Some(char::from(b'0' + ((u - 0x1D7CE) % 10) as u8)),
+        _ => None,
+    }
 }
 
 /// Map a single character for confusable-folded scanning: strips invisibles,
 /// folds fullwidth ASCII and dash/tilde/space variants, and maps homoglyphs.
 fn fold_char(ch: char) -> Option<char> {
-    if is_invisible(ch) {
+    if is_invisible(ch) || is_combining_mark(ch) {
         return None;
     }
     let folded = match ch as u32 {
@@ -98,7 +169,10 @@ fn fold_char(ch: char) -> Option<char> {
         '~' | '\u{301C}' | '\u{223C}' | '\u{02DC}' => '-',
         other => other,
     };
-    let mapped = homoglyph(folded).unwrap_or(folded);
+    let mapped = homoglyph(folded)
+        .or_else(|| math_alphanumeric(folded))
+        .or_else(|| latin_base(folded))
+        .unwrap_or(folded);
     if is_invisible(mapped) {
         None
     } else {
@@ -106,8 +180,9 @@ fn fold_char(ch: char) -> Option<char> {
     }
 }
 
-/// Fold confusable characters (zero-width/invisible characters, fullwidth ASCII,
-/// dash/tilde/space variants, and Cyrillic/Greek homoglyphs) and lowercase.
+/// Fold confusable characters (zero-width/invisible characters, combining marks,
+/// fullwidth ASCII, dash/tilde/space variants, accented and mathematical Latin
+/// letters, and Cyrillic/Greek homoglyphs) and lowercase.
 pub fn fold_confusables(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for raw in input.chars() {

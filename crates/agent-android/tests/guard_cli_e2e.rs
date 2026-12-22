@@ -18,7 +18,7 @@ fn action_guard_allows_valid_and_blocks_replay_and_alternating_loops() {
     std::fs::write(
         &valid_path,
         json!({
-            "screen": { "package": "com.example.shop", "title": "Cart", "labels": ["Checkout"] },
+            "screen": { "package": "com.example.shop", "title": "Cart", "labels": ["Order history"] },
             "events": [
                 { "sequence": 1, "timestamp_ms": 100, "kind": "tap", "x": 100, "y": 200 },
                 { "sequence": 2, "timestamp_ms": 250, "kind": "scroll", "dx": 0, "dy": 300 },
@@ -84,7 +84,25 @@ fn action_guard_allows_valid_and_blocks_replay_and_alternating_loops() {
         .unwrap();
     assert_eq!(alt.status.code(), Some(3));
 
-    // 4. Malformed JSON fails cleanly
+    // 4. A checkout button on screen halts even for an otherwise valid sequence (exit 3)
+    let checkout_path = tmp.path().join("checkout.json");
+    std::fs::write(
+        &checkout_path,
+        json!({
+            "screen": { "package": "com.example.shop", "title": "Cart", "labels": ["Checkout"] },
+            "events": [{ "sequence": 1, "timestamp_ms": 100, "kind": "tap", "x": 100, "y": 200 }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let checkout = Command::new(cli_bin())
+        .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args(["action-guard", "check", "--stream", checkout_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(checkout.status.code(), Some(3));
+
+    // 5. Malformed JSON fails cleanly
     let bad_path = tmp.path().join("bad.json");
     std::fs::write(&bad_path, "{not-valid-json").unwrap();
     let bad = Command::new(cli_bin())
