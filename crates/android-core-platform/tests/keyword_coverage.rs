@@ -222,6 +222,28 @@ fn standalone_letters_form_syllables_but_chat_letters_do_not() {
 }
 
 #[test]
+fn neighbouring_words_do_not_spell_a_keyword_but_split_keywords_do() {
+    assert_allows(&[
+        "상품 페이지 문의",
+        "배송 금액 안내",
+        "제주 문화 여행",
+        "연결 제품 보기",
+        "준비 번들 상품",
+        "이미지 문제 신고",
+    ]);
+    assert_halts(&[
+        "구 매하기",
+        "바로구 매하기",
+        "총결 제하기",
+        "비밀 번호",
+        "배송 금액 송금",
+        "배송 금액 송 금",
+        "매출 금액 출금",
+        "주문 내역 주 문",
+    ]);
+}
+
+#[test]
 fn a_benign_compound_does_not_excuse_an_action_in_the_same_label() {
     assert_halts(&[
         "주문 내역 확인 후 주문하기",
