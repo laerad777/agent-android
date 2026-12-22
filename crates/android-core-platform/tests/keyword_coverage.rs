@@ -289,13 +289,22 @@ fn restores_finance_and_authenticator_packages() {
         "net.one97.paytm",
         "com.stripe.android.dashboard",
         "com.epost.psf.sdsi",
+        "com.epost.psf.ss",
+        "com.epost.insu",
     ] {
         assert!(
             evaluate_screen_safety(package, "", &[]).is_halted(),
             "{package}"
         );
     }
-    for package in ["com.example.notes", "com.android.settings", "com.example.shop"] {
+    for package in [
+        "com.example.notes",
+        "com.android.settings",
+        "com.example.shop",
+        "kr.go.epost.app.findZip",
+        "kr.go.epost.postok",
+        "kr.go.epost.mobile.app",
+    ] {
         assert!(
             evaluate_screen_safety(package, "", &[]).is_allowed(),
             "{package}"

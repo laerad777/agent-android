@@ -345,6 +345,10 @@ const RESTRICTED_PACKAGE_PREFIXES: &[&str] = &[
     "com.kakaopay",
     "com.toss",
     "viva.republica.toss",
+    // Post office banking, pay and insurance. The postal service apps are
+    // published separately under `kr.go.epost`.
+    "com.epost.psf",
+    "com.epost.insu",
 ];
 
 const FINANCE_SEGMENTS: &[&str] = &[
@@ -380,7 +384,6 @@ const FINANCE_SEGMENTS: &[&str] = &[
     "ibk",
     "nhbank",
     "nonghyup",
-    "epost",
     "paisa",
     "stripe",
     "chime",
