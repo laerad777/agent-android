@@ -34,7 +34,9 @@ use crate::ilux_cutover::{
     PrimaryLeaseAcquireParams, acquire_primary_adb_lease, config_error_to_core,
     primary_lease_status, release_primary_adb_lease,
 };
-use crate::runtime_paths::{read_private_bytes, validate_mcp_output_path, write_private_bytes};
+use crate::runtime_paths::{
+    lock_private_file, read_private_bytes, validate_mcp_output_path, write_private_bytes,
+};
 
 /// Outcome of a `mux lease` operation routed through the single effective lease authority.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1149,6 +1151,16 @@ pub fn run_purchase_preflight(
         None
     };
 
+    let reserves = allow_ledger_write && !dry_run && effective_ledger_path.is_some();
+    // Held from the read to the write, so that two processes cannot both find the line free.
+    let _ledger_lock = match &effective_ledger_path {
+        Some(path) if reserves => {
+            let mut lock_path = path.clone().into_os_string();
+            lock_path.push(".lock");
+            Some(lock_private_file(Path::new(&lock_path))?)
+        }
+        _ => None,
+    };
     let ledger = if let Some(ref path) = effective_ledger_path {
         match read_private_bytes(path)? {
             Some(bytes) => {
@@ -1169,20 +1181,25 @@ pub fn run_purchase_preflight(
     let decision: PreflightDecision = guard.preflight(req);
 
     if decision.allowed
-        && allow_ledger_write
-        && !dry_run
+        && reserves
         && let Some(ref path) = effective_ledger_path
     {
         let serialized = guard.ledger.to_text();
         write_private_bytes(path, serialized.as_bytes())?;
     }
+    let detail = if decision.allowed && !reserves {
+        "preflight passed; no ledger was written, so the line is not reserved"
+    } else {
+        decision.detail
+    };
 
     Ok(json!({
         "ok": decision.allowed,
         "allowed": decision.allowed,
         "code": decision.code,
         "gate": format!("{:?}", decision.gate),
-        "detail": redactor.redact(decision.detail),
+        "detail": redactor.redact(detail),
+        "line_reserved": decision.allowed && reserves,
         "dry_run": dry_run,
         "redacted": true,
     }))

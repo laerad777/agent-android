@@ -249,3 +249,64 @@ fn purchase_classify_ui_and_attest_work_offline() {
     let bad_att_val: Value = serde_json::from_slice(&bad_att.stdout).unwrap();
     assert_eq!(bad_att_val["error"], "INVALID_PARAMS");
 }
+
+/// A passing preflight for `sku` on `ledger`, ready to spawn.
+fn reserve(tmp: &TempDir, ledger: &str, sku: &str) -> Command {
+    let mut cmd = Command::new(cli_bin());
+    cmd.env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+        .args(["purchase", "preflight", "--target-won", "149000", "--ui-pay-won", "149000"])
+        .args(["--buyer-id", "owner", "--device-serial", "S21-SYNTH", "--safe-number-checked"])
+        .args(["--card-last4", "9905", "--card-label", "현대카드"])
+        .args(["--selected-option", "Black", "--expected-option", "Black"])
+        .args(["--campaign-id", "camp-287", "--sku-option", sku, "--ledger", ledger])
+        .stdout(std::process::Stdio::piped());
+    cmd
+}
+
+#[test]
+fn concurrent_processes_reserve_a_line_once_and_lose_no_other_line() {
+    let tmp = TempDir::new().unwrap();
+    for round in 0..20 {
+        let ledger = tmp.path().join(format!("same-{round}.ledger"));
+        let children: Vec<_> = (0..8)
+            .map(|_| reserve(&tmp, ledger.to_str().unwrap(), "sku-black").spawn().unwrap())
+            .collect();
+        let mut allowed = 0;
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if out.status.success() {
+                allowed += 1;
+            } else {
+                assert!(reply.to_string().contains("BLOCK_DUPLICATE_LINE"), "{reply}");
+            }
+        }
+        assert_eq!(allowed, 1, "round {round}");
+
+        let ledger = tmp.path().join(format!("distinct-{round}.ledger"));
+        let skus: Vec<String> = (0..8).map(|n| format!("sku-{n}")).collect();
+        let children: Vec<_> = skus
+            .iter()
+            .map(|sku| reserve(&tmp, ledger.to_str().unwrap(), sku).spawn().unwrap())
+            .collect();
+        for child in children {
+            assert!(child.wait_with_output().unwrap().status.success(), "round {round}");
+        }
+        let saved = std::fs::read_to_string(&ledger).unwrap();
+        for sku in &skus {
+            assert!(saved.contains(sku.as_str()), "round {round}: {sku} is missing from {saved}");
+        }
+    }
+}
+
+#[test]
+fn a_preflight_that_writes_no_ledger_does_not_claim_a_reservation() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("dry.ledger");
+    let out = reserve(&tmp, ledger.to_str().unwrap(), "sku-black").arg("--dry-run").output().unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["allowed"], true, "{reply}");
+    assert_eq!(reply["line_reserved"], false);
+    assert!(!reply["detail"].as_str().unwrap().contains("line reserved"), "{reply}");
+    assert!(!ledger.exists());
+}
