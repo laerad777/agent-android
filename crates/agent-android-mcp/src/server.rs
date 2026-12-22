@@ -1339,7 +1339,7 @@ impl McpServer {
 
         // Local client-side read-only guard (defense-in-depth, enforced BEFORE both local and daemon paths)
         let suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
-        if let Err(err) = self.enforce_local_control_policy(suffix, &args) {
+        if let Err(err) = self.admit_call(suffix, &args) {
             return tool_error_result(&err);
         }
 
@@ -1433,6 +1433,36 @@ impl McpServer {
             }
         }
         self.dispatch_tool_local(suffix, args).await
+    }
+
+    /// Every tool call passes here before it runs, in this process or in the daemon. Refuses
+    /// arguments that the checks below would read in one way and the tool in another.
+    fn admit_call(&self, base: &str, args: &Value) -> CoreResult<()> {
+        // `serde_json::from_value` fills a struct from an array by position, so an action in an
+        // array would run without the policy seeing it. What null means is up to the tool.
+        if !matches!(args, Value::Object(_) | Value::Null) {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Tool `arguments` must be a JSON object.",
+            ));
+        }
+        if base == "diagnose" {
+            // The daemon takes these names too, but only the declared ones are confined to
+            // `exports`.
+            for (alias, declared) in [
+                ("html_path", "html_output_path"),
+                ("timeline_path", "timeline_output_path"),
+                ("otel_path", "otel_output_path"),
+            ] {
+                if args.get(alias).is_some() {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("diagnose has no `{alias}`; use `{declared}`."),
+                    ));
+                }
+            }
+        }
+        self.enforce_local_control_policy(base, args)
     }
 
     /// What a read-only session may call. Lists the actions that are allowed, so that a new
@@ -1704,7 +1734,7 @@ impl McpServer {
         base: &str,
         args: &Value,
     ) -> Option<CoreResult<(Value, Option<InlineImageBlock>)>> {
-        if let Err(err) = self.enforce_local_control_policy(base, args) {
+        if let Err(err) = self.admit_call(base, args) {
             return Some(Err(err));
         }
         if self.has_strict_local_policy_override() {
@@ -10372,23 +10402,29 @@ mod tests {
         ]
     }
 
-    #[tokio::test]
-    async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ep = tmp.path().join("daemon.sock");
-        let daemon_client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    /// A resident daemon that allows control.
+    async fn control_daemon(ep: &Path, dir: &Path) -> tokio::task::JoinHandle<CoreResult<()>> {
+        let client = AndroidClient::mock(true, false, false, None, Some(dir));
         let daemon = tokio::spawn(agent_android_core::serve_ipc_until(
-            ep.clone(),
-            Arc::new(daemon_client),
+            ep.to_path_buf(),
+            Arc::new(client),
             std::future::pending::<()>(),
         ));
         for _ in 0..80 {
-            if agent_android_core::daemon_is_alive(&ep).await {
+            if agent_android_core::daemon_is_alive(ep).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(agent_android_core::daemon_is_alive(&ep).await);
+        assert!(agent_android_core::daemon_is_alive(ep).await);
+        daemon
+    }
+
+    #[tokio::test]
+    async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = tmp.path().join("daemon.sock");
+        let daemon = control_daemon(&ep, tmp.path()).await;
 
         for srv in [
             mock_server(false, tmp.path()),
@@ -10420,6 +10456,15 @@ mod tests {
         daemon.abort();
     }
 
+    /// Arguments that turn off every tool group: by name, and by the position of the fields.
+    fn disable_all_groups() -> [Value; 2] {
+        let groups = WorkflowGroup::ALL.map(WorkflowGroup::as_str);
+        [
+            json!({ "action": "disable", "groups": groups }),
+            json!(["disable", null, groups, null]),
+        ]
+    }
+
     /// `POST /mcp` as `session`, or as a new one. Returns the session and the JSON-RPC result.
     async fn post_mcp(port: u16, token: &str, session: &str, method: &str, params: Value) -> (String, Value) {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
@@ -10444,7 +10489,7 @@ mod tests {
 
     /// Two HTTP sessions on one server: the first turns off every tool group, the second looks.
     /// Returns the tools the second one lost.
-    async fn tools_another_session_loses(allow_control: bool) -> Vec<String> {
+    async fn tools_another_session_loses(allow_control: bool, disable: Value) -> Vec<String> {
         let tmp = tempfile::tempdir().unwrap();
         let srv = Arc::new(mock_server(allow_control, tmp.path()));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -10463,11 +10508,7 @@ mod tests {
             tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
         };
         let before = names().await;
-        let groups = WorkflowGroup::ALL.map(WorkflowGroup::as_str);
-        let disable = json!({
-            "name": "android_manage_workflows",
-            "arguments": { "action": "disable", "groups": groups }
-        });
+        let disable = json!({ "name": "android_manage_workflows", "arguments": disable });
         post_mcp(port, token, &one, "tools/call", disable).await;
         let after = names().await;
 
@@ -10486,12 +10527,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_session_cannot_take_tools_away_from_another_one() {
-        assert_eq!(tools_another_session_loses(false).await, Vec::<String>::new());
+        for disable in disable_all_groups() {
+            let lost = tools_another_session_loses(false, disable.clone()).await;
+            assert_eq!(lost, Vec::<String>::new(), "{disable}");
+        }
     }
 
     #[tokio::test]
     async fn no_session_can_turn_off_pause_and_emergency_stop() {
-        let lost = tools_another_session_loses(true).await;
+        let [disable, _] = disable_all_groups();
+        let lost = tools_another_session_loses(true, disable).await;
         assert!(lost.contains(&"android_act".to_string()), "{lost:?}");
         for tool in ["android_pause", "android_estop", "android_manage_workflows"] {
             assert!(!lost.contains(&tool.to_string()), "{tool}");
@@ -10609,5 +10654,132 @@ mod tests {
         }
         // A tool that nobody has classified yet.
         assert!(refused(&read_only, "brand_new_tool", &json!({})));
+    }
+
+    #[tokio::test]
+    async fn every_tool_refuses_arguments_that_are_not_an_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = tmp.path().join("daemon.sock");
+        let daemon = control_daemon(&ep, tmp.path()).await;
+        let malformed = [
+            json!([]),
+            json!(["disable", "safety"]),
+            json!([{ "action": "stop" }]),
+            json!("stop"),
+            json!(""),
+            json!(7),
+            json!(true),
+            json!(false),
+        ];
+        for allow_control in [false, true] {
+            for srv in [
+                mock_server(allow_control, tmp.path()),
+                mock_server(allow_control, tmp.path()).with_daemon_endpoint(ep.clone()),
+                mock_server(allow_control, tmp.path())
+                    .with_daemon_endpoint(tmp.path().join("no_daemon.sock")),
+            ] {
+                for def in srv.tools() {
+                    let tool = def.name.strip_prefix("android_").unwrap();
+                    for args in &malformed {
+                        let res = srv.call_tool(&def.name, args.clone()).await;
+                        assert_eq!(res["isError"], true, "{tool} {args}");
+                        assert!(
+                            result_text(&res).contains("must be a JSON object"),
+                            "{tool} {args}: {}",
+                            result_text(&res)
+                        );
+                        let direct = srv.try_dispatch_via_daemon(&ep, tool, args).await;
+                        let err = direct.unwrap().unwrap_err();
+                        assert_eq!(err.code(), "INVALID_PARAMS", "{tool} {args}");
+                    }
+                }
+                assert_eq!(srv.active_tools().len(), srv.tools().len());
+                assert!(!srv.client.policy().is_paused());
+            }
+        }
+        let status = call_ipc(&ep, "estop_status", json!({})).await.unwrap();
+        assert_eq!(status["active"], false, "{status}");
+
+        // Without arguments, or with null, stopping works as before.
+        for tool in ["android_pause", "android_estop"] {
+            for params in [json!({ "name": tool }), json!({ "name": tool, "arguments": null })] {
+                let srv = mock_server(false, tmp.path()).with_daemon_endpoint(ep.clone());
+                let call = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params
+                });
+                let reply = srv.handle_json_line(&call.to_string()).await.unwrap();
+                assert_eq!(reply["result"]["isError"], false, "{call}: {reply}");
+            }
+        }
+        daemon.abort();
+    }
+
+    /// The raw text matters here: a `Value` cannot hold the same key twice.
+    #[tokio::test]
+    async fn a_read_only_stdio_session_cannot_hide_a_change_of_the_tool_groups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = Arc::new(mock_server(false, tmp.path()));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let run = tokio::spawn(Arc::clone(&srv).run_io(server_in, server_out));
+        let mut reader = BufReader::new(client_out);
+        let all = srv.active_tools().len();
+        let [by_name, by_position] = disable_all_groups();
+        for arguments in [
+            format!(r#""arguments":{by_name}"#),
+            format!(r#""arguments":{by_position}"#),
+            format!(r#""arguments":{{"action":"list"}},"arguments":{by_position}"#),
+            r#""arguments":["enable","safety"]"#.to_string(),
+            r#""arguments":["reset"]"#.to_string(),
+            r#""arguments":{"action":"list","action":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"action":"list","\u0061ction":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"Action":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"op":"disable","operation":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"action":["disable"],"group":"safety"}"#.to_string(),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"android_manage_workflows",{arguments}}}}}"#
+            );
+            client_in.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{arguments}: {reply}");
+            assert_eq!(srv.active_tools().len(), all, "{arguments}");
+        }
+        drop(client_in);
+        run.await.unwrap().unwrap();
+    }
+
+    /// The daemon takes `html_path` for `html_output_path`, and so on.
+    #[tokio::test]
+    async fn diagnose_writes_nothing_outside_exports_under_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = tmp.path().join("daemon.sock");
+        let daemon = control_daemon(&ep, tmp.path()).await;
+        for srv in [
+            mock_server(false, tmp.path()),
+            mock_server(false, tmp.path()).with_daemon_endpoint(ep.clone()),
+        ] {
+            for (alias, file) in [
+                ("html_path", "a.html"),
+                ("timeline_path", "b.html"),
+                ("otel_path", "observe-delta-cache.json"),
+            ] {
+                let path = tmp.path().join(file);
+                std::fs::write(&path, "kept").unwrap();
+                let res = srv.call_tool("android_diagnose", json!({ alias: file })).await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept", "{alias}");
+                assert_eq!(res["isError"], true, "{alias}: {}", result_text(&res));
+            }
+            let args = json!({ "html_output_path": "report.html" });
+            let res = srv.call_tool("android_diagnose", args).await;
+            assert_eq!(res["isError"], false, "{}", result_text(&res));
+            assert!(tmp.path().join("exports/report.html").exists());
+        }
+        daemon.abort();
     }
 }
