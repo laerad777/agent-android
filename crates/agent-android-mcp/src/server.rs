@@ -52,7 +52,7 @@ use crate::schemas::{
     VisualQueryParams, WaitAuthParams, WaitParams, WaitReadyParams,
     build_elicitation_complete_notification, build_form_elicitation_request,
     build_tool_definitions_for_profile, build_url_elicitation_request, filter_tools,
-    filter_tools_for_profile, parse_elicitation_result, tool_supports_task,
+    filter_tools_for_profile, parse_elicitation_result, tool_metadata, tool_supports_task,
 };
 use crate::workflows::{WorkflowError, WorkflowGroup, WorkflowRegistry};
 
@@ -1435,6 +1435,8 @@ impl McpServer {
         self.dispatch_tool_local(suffix, args).await
     }
 
+    /// What a read-only session may call. Lists the actions that are allowed, so that a new
+    /// tool or action is refused by default.
     fn enforce_local_control_policy(&self, base: &str, args: &Value) -> CoreResult<()> {
         if self.client.policy().allow_control {
             return Ok(());
@@ -1470,8 +1472,8 @@ impl McpServer {
                     .get("auto_acquire")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                matches!(op.as_str(), "acquire" | "renew" | "preempt" | "release")
-                    || (matches!(op.as_str(), "wait" | "watch") && auto_acquire)
+                !(matches!(op.as_str(), "status" | "")
+                    || (matches!(op.as_str(), "wait" | "watch") && !auto_acquire))
             }
             "connect" => {
                 let op = args
@@ -1480,19 +1482,7 @@ impl McpServer {
                     .unwrap_or("list")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(
-                    op.as_str(),
-                    "enable-tcpip"
-                        | "enable_tcpip"
-                        | "switch-usb"
-                        | "switch_usb"
-                        | "connect"
-                        | "connect-mdns"
-                        | "connect_mdns"
-                        | "pair"
-                        | "disconnect"
-                        | "remove"
-                )
+                !matches!(op.as_str(), "list" | "")
             }
             "otg" => {
                 let op = args
@@ -1501,10 +1491,7 @@ impl McpServer {
                     .unwrap_or("probe")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(
-                    op.as_str(),
-                    "start_accessory" | "key" | "mouse" | "abs_touch" | "tap"
-                )
+                !matches!(op.as_str(), "probe" | "")
             }
             "vision_dag" | "visual_query" => args
                 .get("execute")
@@ -1517,7 +1504,7 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "start" | "stop")
+                !matches!(op.as_str(), "status" | "")
             }
             "logcat" => {
                 let op = args
@@ -1526,12 +1513,14 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "start" | "stop")
+                !matches!(op.as_str(), "status" | "read" | "")
             }
             "wait_ready" => args
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // Stopping is allowed to everyone. `estop clear` and `resume` are operator-only.
+            "pause" | "estop" => false,
             // The tool groups are shared by every session of this server.
             "manage_workflows" => {
                 let op = args
@@ -1542,7 +1531,8 @@ impl McpServer {
                     .to_ascii_lowercase();
                 !matches!(op.as_str(), "list" | "")
             }
-            _ => false,
+            // A tool that may change something is refused until it gets a line of its own here.
+            _ => !tool_metadata(base).1.read_only_hint,
         };
         if denied {
             return Err(CoreError::policy(
@@ -10506,5 +10496,118 @@ mod tests {
         for tool in ["android_pause", "android_estop", "android_manage_workflows"] {
             assert!(!lost.contains(&tool.to_string()), "{tool}");
         }
+    }
+
+    /// Calls of the tools that the catalog marks as able to change something:
+    /// `(tool, allowed in a read-only session, refused there)`.
+    fn read_only_calls() -> Vec<(&'static str, Vec<Value>, Vec<Value>)> {
+        let calls = |field: &str, names: &[&str]| -> Vec<Value> {
+            names.iter().map(|name| json!({ field: name })).collect()
+        };
+        let any = || vec![json!({})];
+        let execute = |yes: bool| vec![json!({ "execute": yes })];
+        vec![
+            ("act", vec![], any()),
+            ("batch", vec![], any()),
+            ("push", vec![], any()),
+            ("fill_secret", vec![], any()),
+            ("script", vec![], any()),
+            ("flow", vec![], any()),
+            // Stopping is allowed to everyone.
+            ("pause", any(), vec![]),
+            ("estop", [any(), calls("action", &["trigger", "status"])].concat(), vec![]),
+            (
+                "control_lock",
+                [any(), calls("operation", &["status", "", "wait"])].concat(),
+                [
+                    calls("operation", &["acquire", "renew", "preempt", "release", "new"]),
+                    vec![json!({ "operation": "wait", "auto_acquire": true })],
+                ]
+                .concat(),
+            ),
+            ("wait_ready", any(), vec![json!({ "auto_acquire": true })]),
+            (
+                "connect",
+                [any(), calls("action", &["list", ""])].concat(),
+                calls(
+                    "action",
+                    &[
+                        "connect", "connect-mdns", "connect_mdns", "disconnect", "remove", "pair",
+                        "enable-tcpip", "enable_tcpip", "switch-usb", "switch_usb", "new",
+                    ],
+                ),
+            ),
+            (
+                "otg",
+                [any(), calls("action", &["probe", ""])].concat(),
+                calls("action", &["start_accessory", "key", "mouse", "abs_touch", "tap", "new"]),
+            ),
+            (
+                "vdisplay",
+                calls("action", &["list", "capture"]),
+                [any(), calls("action", &["create", "handoff", "park", "unpark", "destroy", "new"])]
+                    .concat(),
+            ),
+            (
+                "dnd",
+                [any(), calls("action", &["status"])].concat(),
+                calls("action", &["on", "off", "priority", "alarms", "none", "new"]),
+            ),
+            (
+                "record",
+                [any(), calls("action", &["status", ""])].concat(),
+                calls("action", &["start", "stop", "new"]),
+            ),
+            (
+                "logcat",
+                [any(), calls("action", &["status", "read", ""])].concat(),
+                calls("action", &["start", "stop", "new"]),
+            ),
+            (
+                "manage_workflows",
+                [any(), calls("action", &["list", ""])].concat(),
+                calls("action", &["enable", "disable", "reset", "new"]),
+            ),
+            ("visual_query", [any(), execute(false)].concat(), execute(true)),
+            ("vision_dag", [any(), execute(false)].concat(), execute(true)),
+        ]
+    }
+
+    #[test]
+    fn every_tool_that_can_change_something_is_refused_in_a_read_only_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read_only = mock_server(false, tmp.path());
+        let control = mock_server(true, tmp.path());
+        let refused = |srv: &McpServer, tool: &str, args: &Value| {
+            let verdict = srv.enforce_local_control_policy(tool, args);
+            verdict.is_err_and(|err| err.code() == "CONTROL_DISABLED")
+        };
+
+        let calls = read_only_calls();
+        for def in read_only.tools() {
+            let tool = def.name.strip_prefix("android_").unwrap();
+            let marked_read_only = def.annotations.as_ref().unwrap().read_only_hint;
+            let listed = calls.iter().any(|(name, ..)| *name == tool);
+            assert_ne!(
+                marked_read_only, listed,
+                "{tool}: add it to `read_only_calls`, or mark it read-only in `tool_metadata`"
+            );
+            if marked_read_only {
+                assert!(!refused(&read_only, tool, &json!({})), "{tool}");
+            }
+        }
+        for (tool, allowed, denied) in &calls {
+            let name = format!("android_{tool}");
+            assert!(read_only.tools().iter().any(|t| t.name == name), "{tool} is not a tool");
+            for args in allowed {
+                assert!(!refused(&read_only, tool, args), "{tool} {args}");
+            }
+            for args in denied {
+                assert!(refused(&read_only, tool, args), "{tool} {args}");
+                assert!(!refused(&control, tool, args), "{tool} {args}");
+            }
+        }
+        // A tool that nobody has classified yet.
+        assert!(refused(&read_only, "brand_new_tool", &json!({})));
     }
 }
