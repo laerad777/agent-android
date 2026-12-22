@@ -35,8 +35,16 @@ pub fn parse_bounds(raw: &str) -> ProtocolResult<AxBounds> {
     let y1: i32 = caps[2].parse().unwrap_or(0);
     let x2: i32 = caps[3].parse().unwrap_or(0);
     let y2: i32 = caps[4].parse().unwrap_or(0);
-    Ok(AxBounds::new(x1, y1, (x2 - x1).max(0), (y2 - y1).max(0)))
+    Ok(AxBounds::new(
+        x1,
+        y1,
+        x2.saturating_sub(x1).max(0),
+        y2.saturating_sub(y1).max(0),
+    ))
 }
+
+/// Longest entity body accepted by [`unescape_xml`] (`#x0010FFFF` is 10 bytes).
+const MAX_XML_ENTITY_BYTES: usize = 10;
 
 fn unescape_xml(s: &str) -> String {
     if !s.contains('&') {
@@ -47,7 +55,14 @@ fn unescape_xml(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = s[i..].find(';') {
+            // A stray `&` must not swallow text up to some later entity's `;`.
+            let end = bytes.len().min(i + 2 + MAX_XML_ENTITY_BYTES);
+            let semi = bytes[i + 1..end]
+                .iter()
+                .position(|b| matches!(b, b';' | b'&'))
+                .filter(|&at| bytes[i + 1 + at] == b';')
+                .map(|at| at + 1);
+            if let Some(semi) = semi {
                 let ent = &s[i + 1..i + semi];
                 match ent {
                     "amp" => out.push('&'),
@@ -320,6 +335,17 @@ pub fn parse_uiautomator_dump_with_options(
             break;
         };
         i += rel_lt;
+        // Quotes and tags inside a comment are plain text.
+        if let Some(comment) = xml[i..].strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                return Err(ProtocolError::coded(
+                    "AX_ERROR",
+                    "Malformed UIAutomator XML: unclosed comment.",
+                ));
+            };
+            i += "<!--".len() + end + "-->".len();
+            continue;
+        }
         // Find matching `>` outside quotes
         let mut j = i + 1;
         let mut in_quote: Option<u8> = None;
@@ -799,7 +825,7 @@ fn compose_fold_pairs(nodes: &[AxNode]) -> Vec<(usize, usize)> {
         let foldable = child_idx < nodes.len()
             && short_class(&parent.class_name) == "View"
             && (parent.clickable || parent.action_click)
-            && nodes[child_idx].depth == parent.depth + 1
+            && parent.depth.checked_add(1) == Some(nodes[child_idx].depth)
             && is_compose_fake_child_class(&nodes[child_idx].class_name)
             && !nodes[child_idx].is_click_target()
             && subtree_end(nodes, idx) == child_idx + 1
