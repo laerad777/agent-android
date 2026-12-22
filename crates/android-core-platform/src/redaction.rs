@@ -2136,7 +2136,8 @@ fn otp_code(input: &str, cursor: usize, rest: &str, line: &mut OtpLine) -> Optio
             }
         }
     }
-    line.mentions_code_at(input, cursor).then_some(len)
+    (line.mentions_code_at(input, cursor) && !is_labelled_otherwise(input, cursor, cursor + len))
+        .then_some(len)
 }
 
 fn is_rrn_sep_or_tab(ch: char) -> bool {
@@ -2194,4 +2195,70 @@ fn mentions_otp(folded: &str) -> bool {
                 let word = token.trim_matches(|c: char| c.is_ascii_digit());
                 token == "2fa" || matches!(word, "otp" | "pin")
             })
+}
+
+/// Whether the number says itself what it is: an order number, an amount or a
+/// quantity. Only the word right before it and the unit right after it count,
+/// so on a line about a one-time code everything unlabelled is still redacted.
+fn is_labelled_otherwise(input: &str, start: usize, end: usize) -> bool {
+    const KOREAN: [&str; 14] = [
+        "주문번호",
+        "송장번호",
+        "운송장번호",
+        "운송장",
+        "예약번호",
+        "접수번호",
+        "상품번호",
+        "우편번호",
+        "금액",
+        "가격",
+        "합계",
+        "총액",
+        "수량",
+        "포인트",
+    ];
+    const ENGLISH: [&str; 11] = [
+        "order", "invoice", "tracking", "amount", "price", "total", "quantity", "qty", "zip",
+        "zipcode", "postcode",
+    ];
+    const LABEL_WINDOW: usize = 48;
+
+    let mut after = input[end..].chars();
+    let unit = after.next();
+    let unit_ends = after
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() || "을은이의에으".contains(c));
+    if (matches!(unit, Some('원' | '개' | '건' | '년')) && unit_ends)
+        || matches!(input[..start].chars().next_back(), Some('₩' | '$' | '€' | '￦'))
+    {
+        return true;
+    }
+
+    let window = input[..start]
+        .char_indices()
+        .rev()
+        .take(LABEL_WINDOW)
+        .take_while(|&(_, c)| c != '\n')
+        .last()
+        .map_or(start, |(at, _)| at);
+    let before = fold_confusables(&input[window..start]);
+    let mut words = before
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty());
+    let Some(last) = words.next() else {
+        return false;
+    };
+    let last = last.strip_suffix(['은', '는', '이', '가', '을', '를']).unwrap_or(last);
+    let label = match last {
+        "번호" | "no" | "number" | "num" | "id" => {
+            format!("{}{last}", words.next().unwrap_or_default())
+        }
+        _ => last.to_string(),
+    };
+    let english = ["number", "num", "no", "id"]
+        .iter()
+        .find_map(|suffix| label.strip_suffix(suffix))
+        .unwrap_or(&label);
+    KOREAN.iter().any(|name| label.ends_with(name))
+        || ENGLISH.iter().any(|name| english.ends_with(name))
 }
