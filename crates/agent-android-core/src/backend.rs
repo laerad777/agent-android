@@ -4033,7 +4033,15 @@ impl AndroidBackend for AdbBackend {
         //    spawning two `adb shell dumpsys` processes (~150-215 ms).
         let cdp_enabled = webview_cdp_enabled_by_env();
         let dump_interactive_only = if cdp_enabled { false } else { interactive_only };
-        if let Some(helper) = self.helper_for(&target).await {
+        let helper = self.helper_for(&target).await;
+        if let (None, Some(id @ 1..)) = (&helper, display_id) {
+            // `uiautomator dump` below only sees the default display.
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                format!("Reading display {id} requires the embedded helper DEX, which is not available."),
+            ));
+        }
+        if let Some(helper) = helper {
             match helper
                 .dump_ax_full(false, display_id, dump_interactive_only, include_empty, dur)
                 .await

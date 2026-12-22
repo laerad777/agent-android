@@ -232,3 +232,17 @@ async fn emergency_stop_releases_inputs_even_when_its_record_cannot_be_written()
     assert!(client.estop_trigger(None, "test", None).await.is_err());
     assert_eq!(device.count("release_all"), 1);
 }
+
+#[tokio::test]
+async fn a_secondary_display_is_never_answered_with_the_default_one() {
+    let device = Device::new(drops_taps).await;
+    assert!(!device.tap().await);
+    assert!(!device.tap().await);
+    let dump = async |display| device.backend.dump_ax_tree(Some(SERIAL), false, false, display, None).await;
+    let err = dump(Some(2)).await.unwrap_err();
+    assert_eq!(err.code(), "HELPER_UNAVAILABLE");
+    for default_display in [None, Some(0)] {
+        let (ax, _) = dump(default_display).await.unwrap();
+        assert_eq!(ax.nodes[0].text, "DEFAULT_DISPLAY");
+    }
+}
