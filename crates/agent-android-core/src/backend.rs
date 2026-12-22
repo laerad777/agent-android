@@ -556,6 +556,12 @@ pub fn is_helper_trippable_error(err: &ProtocolError) -> bool {
         )
 }
 
+/// The helper socket closed or broke during a request. The helper client has already discarded
+/// that session, and another request may have opened the next one.
+fn is_dropped_session(err: &ProtocolError) -> bool {
+    matches!(err.code(), "HELPER_EOF" | "IO_ERROR")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BreakerState {
     Closed,
@@ -1671,14 +1677,16 @@ impl AdbBackend {
                 return None;
             }
         }
+        Some(self.helper_client(serial).await)
+    }
+
+    async fn helper_client(&self, serial: &str) -> HelperDexClient {
         let mut map = self.helpers.lock().await;
-        Some(
-            map.entry(serial.to_string())
-                .or_insert_with(|| {
-                    HelperDexClient::new(self.adb.clone(), serial, self.runtime_dir.clone())
-                })
-                .clone(),
-        )
+        map.entry(serial.to_string())
+            .or_insert_with(|| {
+                HelperDexClient::new(self.adb.clone(), serial, self.runtime_dir.clone())
+            })
+            .clone()
     }
 
     fn record_helper_success(&self, serial: &str, helper: &HelperDexClient) {
@@ -6441,22 +6449,32 @@ impl AndroidBackend for AdbBackend {
             }
             ids
         };
-        if let Some(helper) = self.helper_for(&target).await {
-            for uhid_id in cached_uhid {
-                let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
+        if !self.enable_helper_dex {
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                "Nothing was released: the helper DEX that holds injected input is disabled.",
+            ));
+        }
+        // An emergency stop must be sent, so an open circuit breaker does not count here.
+        let helper = self.helper_client(&target).await;
+        let mut released = helper.release_all().await;
+        if released.as_ref().is_err_and(is_dropped_session) {
+            // The session may have died unnoticed since its last use. Releasing twice is harmless.
+            released = helper.release_all().await;
+        }
+        for uhid_id in cached_uhid {
+            let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
+        }
+        match released {
+            Ok(_) => {
+                self.record_helper_success(&target, &helper);
+                Ok(())
             }
-            match helper.release_all().await {
-                Ok(_) => {
-                    self.record_helper_success(&target, &helper);
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.record_helper_failure(&target, &err).await;
-                    return Err(classify_transport_error("release_all_inputs", err));
-                }
+            Err(err) => {
+                self.record_helper_failure(&target, &err).await;
+                Err(classify_transport_error("release_all_inputs", err))
             }
         }
-        Ok(())
     }
 
     async fn close(&self) {

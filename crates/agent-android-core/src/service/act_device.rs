@@ -121,10 +121,19 @@ impl AndroidClient {
         triggered_by: &str,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
-        let rec = self
+        let triggered = self
             .estop
-            .trigger(reason.as_deref().unwrap_or(""), triggered_by)?;
-        self.policy.pause(Some(format!("E-STOP: {}", rec.reason)));
+            .trigger(reason.as_deref().unwrap_or(""), triggered_by);
+        let pause_reason = triggered
+            .as_ref()
+            .map_or_else(|_| reason.clone().unwrap_or_default(), |rec| rec.reason.clone());
+        self.policy.pause(Some(format!("E-STOP: {pause_reason}")));
+        // Before anything that can fail, such as writing the stop or lock files.
+        let release_res = self
+            .backend
+            .release_all_inputs(self.eff_serial(serial))
+            .await;
+        let rec = triggered?;
         let takeover_gen = self.takeover_guard.increment()?;
         let primary_epoch = if let Ok(ilux_rt) = self.ilux_runtime() {
             if ilux_rt.mode() == crate::ilux_cutover::IluxCutoverMode::Primary {
@@ -143,10 +152,6 @@ impl AndroidClient {
             .force_release_on_estop()?
             .max(primary_epoch);
         self.clear_observed_epoch(None, None);
-        let release_res = self
-            .backend
-            .release_all_inputs(self.eff_serial(serial))
-            .await;
         let mut out = json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),

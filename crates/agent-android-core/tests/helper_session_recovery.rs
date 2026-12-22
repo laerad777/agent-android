@@ -1,0 +1,234 @@
+//! What happens around a helper session that drops: emergency stop, dumps of a
+//! secondary display, and requests that were waiting for the same session.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_android_core::{AdbBackend, AndroidBackend, AndroidClient};
+use agent_android_protocol::{AdbClient, AdbServerRpc};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+const SERIAL: &str = "SYNTH-HELPER-1";
+
+/// What the fake helper does with a command.
+enum Reply {
+    Json(&'static str),
+    /// Close the socket after a pause, leaving time for others to queue up.
+    HangUp(Duration),
+}
+
+type Script = dyn Fn(usize, &str) -> Reply + Send + Sync;
+
+struct Device {
+    backend: Arc<AdbBackend>,
+    /// `(session, command)` in arrival order. Sessions count from 1.
+    seen: Arc<Mutex<Vec<(usize, String)>>>,
+    dir: TempDir,
+}
+
+impl Device {
+    /// An adb server that only opens helper sockets, and an `adb` binary that starts the
+    /// helper, dumps the default display and accepts everything else.
+    async fn new(script: impl Fn(usize, &str) -> Reply + Send + Sync + 'static) -> Self {
+        let dir = TempDir::new().unwrap();
+        let adb = dir.path().join("adb");
+        std::fs::write(
+            &adb,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *--once*) exit 1 ;;
+  *--socket*) [ -f "{dir}/dead" ] && exit 1; echo "READY helper"; exec cat >/dev/null ;;
+  *"uiautomator dump"*) echo '<hierarchy><node text="DEFAULT_DISPLAY" bounds="[0,0][100,100]"/></hierarchy>' ;;
+esac
+"#,
+                dir = dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let script: Arc<Script> = Arc::new(script);
+        tokio::spawn(async move {
+            let sessions = Arc::new(Mutex::new(0));
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve(
+                    socket,
+                    Arc::clone(&sessions),
+                    Arc::clone(&script),
+                    Arc::clone(&log),
+                ));
+            }
+        });
+        let client = AdbClient::with_rpc(Some(PathBuf::from(&adb)), AdbServerRpc::new("127.0.0.1", port));
+        let backend = Arc::new(AdbBackend::new(client, dir.path().join("runtime"), true));
+        Self { backend, seen, dir }
+    }
+
+    fn kill_helper(&self) {
+        std::fs::write(self.dir.path().join("dead"), "").unwrap();
+    }
+
+    fn count(&self, command: &str) -> usize {
+        self.seen.lock().unwrap().iter().filter(|(_, c)| c == command).count()
+    }
+
+    async fn tap(&self) -> bool {
+        self.backend.tap(10, 10, Some(SERIAL), false, 0.04, None).await.is_ok()
+    }
+
+    async fn estop(&self) -> serde_json::Value {
+        let client = AndroidClient::with_backend(
+            self.backend.clone(),
+            Some(SERIAL.to_string()),
+            true,
+            true,
+            false,
+            None,
+            self.dir.path().join("runtime"),
+        );
+        client.estop_trigger(None, "test", None).await.unwrap()
+    }
+}
+
+async fn read_frame(socket: &mut TcpStream) -> Option<String> {
+    let mut len = [0u8; 4];
+    socket.read_exact(&mut len).await.ok()?;
+    let len = usize::from_str_radix(std::str::from_utf8(&len).ok()?, 16).ok()?;
+    let mut body = vec![0u8; len];
+    socket.read_exact(&mut body).await.ok()?;
+    String::from_utf8(body).ok()
+}
+
+async fn serve(
+    mut socket: TcpStream,
+    sessions: Arc<Mutex<usize>>,
+    script: Arc<Script>,
+    log: Arc<Mutex<Vec<(usize, String)>>>,
+) {
+    let Some(request) = read_frame(&mut socket).await else {
+        return;
+    };
+    if request.starts_with("host:transport:") {
+        let _ = socket.write_all(b"OKAY").await;
+        if read_frame(&mut socket).await.is_some_and(|s| s.starts_with("localabstract:")) {
+            let _ = socket.write_all(b"OKAY").await;
+            let session = {
+                let mut sessions = sessions.lock().unwrap();
+                *sessions += 1;
+                *sessions
+            };
+            let mut lines = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let command = line.split_whitespace().next().unwrap_or_default().to_string();
+                log.lock().unwrap().push((session, command.clone()));
+                let reply = if command == "ping" {
+                    Reply::Json(r#"{"ok":true}"#)
+                } else {
+                    script(session, &command)
+                };
+                match reply {
+                    Reply::Json(json) => {
+                        let _ = lines.get_mut().write_all(format!("{json}\n").as_bytes()).await;
+                    }
+                    Reply::HangUp(pause) => {
+                        tokio::time::sleep(pause).await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let _ = socket.write_all(b"FAIL0006closed").await;
+}
+
+const OK: Reply = Reply::Json(r#"{"ok":true}"#);
+
+/// A helper that dies on every tap and dump and answers everything else.
+fn drops_taps(_session: usize, command: &str) -> Reply {
+    match command {
+        "inject_tap" | "dump" => Reply::HangUp(Duration::ZERO),
+        _ => OK,
+    }
+}
+
+#[tokio::test]
+async fn emergency_stop_reaches_a_helper_that_keeps_dropping() {
+    let device = Device::new(drops_taps).await;
+    assert!(!device.tap().await);
+    assert!(!device.tap().await);
+    let stop = device.estop().await;
+    assert_eq!(stop["inputs_released"], true, "{stop}");
+    assert_eq!(device.count("release_all"), 1);
+}
+
+#[tokio::test]
+async fn emergency_stop_reopens_a_session_that_died_unnoticed() {
+    let device = Device::new(|session, command| match (session, command) {
+        (1, "release_all") => Reply::HangUp(Duration::ZERO),
+        _ => OK,
+    })
+    .await;
+    assert!(device.tap().await);
+    let stop = device.estop().await;
+    assert_eq!(stop["inputs_released"], true, "{stop}");
+    assert_eq!(device.count("release_all"), 2);
+}
+
+#[tokio::test]
+async fn emergency_stop_admits_that_nothing_was_released() {
+    // The helper cannot be started any more.
+    let device = Device::new(drops_taps).await;
+    assert!(!device.tap().await);
+    assert!(!device.tap().await);
+    device.kill_helper();
+    let stop = device.estop().await;
+    assert_eq!(stop["inputs_released"], false, "{stop}");
+    assert!(stop["release_error"]["error"].is_string(), "{stop}");
+
+    // The helper answers but refuses.
+    let device = Device::new(|_, command| match command {
+        "release_all" => Reply::Json(r#"{"ok":false,"error":"RELEASE_ALL_FAILED"}"#),
+        _ => OK,
+    })
+    .await;
+    let stop = device.estop().await;
+    assert_eq!(stop["inputs_released"], false, "{stop}");
+    assert!(stop["release_error"]["error"].is_string(), "{stop}");
+
+    // No helper is in use at all.
+    let device = Device::new(drops_taps).await;
+    let backend = AdbBackend::new(AdbClient::new(None), device.dir.path().join("other"), false);
+    let err = backend.release_all_inputs(Some(SERIAL)).await.unwrap_err();
+    assert_eq!(err.code(), "HELPER_UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn emergency_stop_releases_inputs_even_when_its_record_cannot_be_written() {
+    let device = Device::new(|_, _| OK).await;
+    std::fs::create_dir_all(device.dir.path().join("runtime/estop.json")).unwrap();
+    let client = AndroidClient::with_backend(
+        device.backend.clone(),
+        Some(SERIAL.to_string()),
+        true,
+        true,
+        false,
+        None,
+        device.dir.path().join("runtime"),
+    );
+    assert!(client.estop_trigger(None, "test", None).await.is_err());
+    assert_eq!(device.count("release_all"), 1);
+}
