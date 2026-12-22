@@ -197,6 +197,59 @@ async fn production_act_batch_and_hid_otg_routes_enforce_action_guard_without_do
 }
 
 #[tokio::test]
+async fn paging_and_backing_out_repeat_freely_while_repeated_clicks_stay_blocked() {
+    let tmp = TempDir::new().unwrap();
+    let client = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        Some("SYNTH-NAV-1".to_string()),
+        true,
+        true,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let run = |action: AndroidAction| {
+        let client = &client;
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            client.act(&action).await
+        }
+    };
+    let act = |name: &str| AndroidAction {
+        action: name.to_string(),
+        serial: Some("SYNTH-NAV-1".to_string()),
+        ..Default::default()
+    };
+
+    for _ in 0..4 {
+        run(act("scroll")).await.unwrap();
+    }
+    for _ in 0..4 {
+        run(AndroidAction {
+            x: Some(500.0),
+            y: Some(1500.0),
+            x2: Some(500.0),
+            y2: Some(600.0),
+            ..act("swipe")
+        })
+        .await
+        .unwrap();
+    }
+    for _ in 0..4 {
+        run(act("back")).await.unwrap();
+    }
+
+    let click = || AndroidAction {
+        buttons: Some(1),
+        ..act("uhid_mouse")
+    };
+    run(click()).await.unwrap();
+    run(click()).await.unwrap();
+    let err = run(click()).await.unwrap_err();
+    assert_eq!(err.code(), "ACTION_GUARD_BLOCKED");
+}
+
+#[tokio::test]
 async fn mux_lease_op_denies_mutations_on_estop_and_pause_while_status_stays_readable() {
     let tmp = TempDir::new().unwrap();
     let backend = Arc::new(MockAndroidBackend::new());

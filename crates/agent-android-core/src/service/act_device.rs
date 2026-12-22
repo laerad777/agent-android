@@ -2298,6 +2298,9 @@ impl AndroidClient {
                         ),
                     }
                 }
+                "mouse" if buttons != 0 => android_execution_kernel::replay::ActionKind::KeyPress {
+                    key: format!("mouse_button:{dx}:{dy}"),
+                },
                 "mouse" => android_execution_kernel::replay::ActionKind::Scroll {
                     dx: i32::from(dx),
                     dy: i32::from(dy),

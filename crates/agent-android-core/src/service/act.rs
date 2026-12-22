@@ -2807,10 +2807,16 @@ fn action_kind_from_android_action(
                 duration_ms,
             }
         }
-        "scroll" => ActionKind::Scroll {
-            dx: req.dx.unwrap_or(0),
-            dy: req.dy.unwrap_or(0),
-        },
+        "scroll" => {
+            // `scroll` is driven by `direction`; it carries no dx/dy of its own.
+            let (dx, dy) = match req.direction.as_deref().unwrap_or("down") {
+                "up" => (0, -1),
+                "left" => (-1, 0),
+                "right" => (1, 0),
+                _ => (0, 1),
+            };
+            ActionKind::Scroll { dx, dy }
+        }
         "fill" | "type_text" => {
             let raw = req.text.as_deref().unwrap_or("");
             let text_meta = if raw.is_empty() {
@@ -2850,10 +2856,16 @@ fn action_kind_from_android_action(
                 .trim()
                 .to_string(),
         },
-        "uhid_mouse" => ActionKind::Scroll {
-            dx: req.dx.unwrap_or(0),
-            dy: req.dy.unwrap_or(0),
-        },
+        "uhid_mouse" => {
+            let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
+            if req.buttons.is_some_and(|b| b != 0) || req.button.is_some() {
+                ActionKind::KeyPress {
+                    key: format!("mouse_button:{dx}:{dy}"),
+                }
+            } else {
+                ActionKind::Scroll { dx, dy }
+            }
+        }
         "multi_touch" => ActionKind::Tap { x: 0, y: 0 },
         "launch_app" => ActionKind::OpenApp {
             package: req.package.clone().unwrap_or_default(),
