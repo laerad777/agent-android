@@ -2404,7 +2404,8 @@ impl AndroidClient {
     }
 
     /// Execute a batch of actions/sleeps/observes, expanding `{{arg}}` templates and
-    /// **immediately halting on `Outcome::Unknown`** even if `stop_on_error == false`.
+    /// **immediately halting on `Outcome::Unknown`** or a step that a safety check refuses, even
+    /// if `stop_on_error == false`.
     #[allow(clippy::too_many_arguments)]
     pub async fn batch(
         &self,
@@ -2512,7 +2513,7 @@ impl AndroidClient {
                     Ok((obs, _)) => results.push(json!({ "step": idx, "action": "observe", "ok": true, "outcome": "done", "observation": obs })),
                     Err(err) => {
                         results.push(json!({ "step": idx, "action": "observe", "ok": false, "error": err.code(), "message": err.to_string() }));
-                        if stop_on_error {
+                        if stop_on_error || err.is_policy() {
                             halted_reason = Some(err.code().to_string());
                             break;
                         }
@@ -2555,7 +2556,9 @@ impl AndroidClient {
                         halted_reason = Some(err.code().to_string());
                         break;
                     }
-                    if stop_on_error {
+                    // The steps after a refused one were planned on its having gone through:
+                    // without this digit the amount is wrong, and the next step submits it.
+                    if stop_on_error || err.is_policy() {
                         halted_reason = Some(err.code().to_string());
                         break;
                     }

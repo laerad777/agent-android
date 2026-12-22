@@ -592,3 +592,90 @@ async fn on_an_ordinary_screen_a_command_in_between_makes_the_next_press_a_new_o
         device.act(&with_key("press_key", "TAB")).await.unwrap();
     }
 }
+
+/// A 1080x2400 page that asks for an amount: `texts` on top, a keypad of digits, and the button
+/// "다음" below it. Digit `d` is centred on `keypad_at(d)`.
+fn device_with_keypad(texts: &str, digit_text: impl Fn(u32) -> String) -> Device {
+    let keys: String = (0..10)
+        .map(|digit| {
+            let (x, y) = keypad_at(digit);
+            let (left, top, right, bottom) = (x - 100, y - 60, x + 100, y + 60);
+            format!(
+                r#"<node {} class="android.widget.Button" clickable="true" package="com.example.notes" bounds="[{left},{top}][{right},{bottom}]"/>"#,
+                digit_text(digit)
+            )
+        })
+        .collect();
+    let device = device();
+    device.backend.state.lock().unwrap().custom_ax_xml = Some(format!(
+        r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.notes" bounds="[0,0][1080,2400]">
+        <node text="{texts}" class="android.widget.TextView" package="com.example.notes" bounds="[40,100][1040,200]"/>
+        <node text="다음" class="android.widget.Button" clickable="true" package="com.example.notes" bounds="[40,2200][1040,2300]"/>
+        {keys}</node></hierarchy>"#
+    ));
+    device
+}
+
+fn keypad_at(digit: u32) -> (i32, i32) {
+    (200 + 300 * (digit as i32 % 3), 1000 + 200 * (digit as i32 / 3))
+}
+
+const NEXT: (i32, i32) = (540, 2250);
+
+fn tap_step((x, y): (i32, i32), confirm_risky: bool) -> Value {
+    json!({ "action": "tap", "x": x, "y": y, "confirm_risky": confirm_risky })
+}
+
+/// Runs the steps as one batch, spaced past the minimum interval between actions.
+async fn batch(device: &Device, steps: &[Value], stop_on_error: bool) -> Value {
+    let spaced: Vec<Value> = steps
+        .iter()
+        .flat_map(|step| [json!({ "action": "sleep", "duration": 0.06 }), step.clone()])
+        .collect();
+    let run = device.client.batch(&spaced, None, stop_on_error, false, false, None, None);
+    run.await.unwrap()
+}
+
+/// What reached the device: keycodes of key presses and points of taps.
+fn pressed(device: &Device) -> Vec<Value> {
+    let state = device.backend.state.lock().unwrap();
+    state
+        .action_log
+        .iter()
+        .map(|entry| match entry.get("keycode") {
+            Some(keycode) => keycode.clone(),
+            None => json!([entry["x"], entry["y"]]),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_refused_step_ends_the_batch_even_when_errors_are_to_be_skipped() {
+    let digit = json!({ "action": "press_key", "key": "8" });
+    for stop_on_error in [false, true] {
+        let device = device_showing("송금 금액", "송금하기");
+        // Not approved.
+        let steps = [digit.clone(), tap_step((540, 1000), false), digit.clone()];
+        let res = batch(&device, &steps, stop_on_error).await;
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["error"], "APPROVAL_REQUIRED", "{res}");
+        assert_eq!(pressed(&device), [json!(8)], "{res}");
+        assert_eq!(res["results"].as_array().unwrap().len(), 4, "{res}");
+
+        // Refused for coming too fast: the amount would miss a digit.
+        let device = device_with_keypad("송금 금액", |d| format!(r#"text="{d}""#));
+        let steps = [digit.clone(), digit.clone(), tap_step(NEXT, false)];
+        let run = device.client.batch(&steps, None, stop_on_error, false, false, None, None);
+        let res = run.await.unwrap();
+        if res["ok"] == false {
+            assert_eq!(res["error"], "RATE_LIMITED", "{res}");
+            assert!(!pressed(&device).contains(&json!([NEXT.0, NEXT.1])), "{res}");
+        }
+    }
+    // A step that merely fails is still skipped on request.
+    let device = device_showing("메모", "새로고침");
+    let missing = json!({ "action": "tap", "selector": "text=없는 버튼" });
+    let res = batch(&device, &[missing, digit], false).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(pressed(&device), [json!(8)], "{res}");
+}

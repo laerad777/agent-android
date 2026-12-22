@@ -698,6 +698,7 @@ enum Commands {
         steps: Option<String>,
         #[arg(long)]
         args: Option<String>,
+        /// Go on after a step that fails. A step refused by a safety check always ends the batch.
         #[arg(long)]
         continue_on_error: bool,
         #[arg(long)]

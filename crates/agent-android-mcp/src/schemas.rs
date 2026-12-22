@@ -535,6 +535,7 @@ pub struct BatchStepSchema {
 pub struct BatchParams {
     pub steps: Vec<BatchStepSchema>,
     pub args: Option<Map<String, Value>>,
+    /// Default true. A step refused by a safety check ends the batch even when false.
     pub stop_on_error: Option<bool>,
     pub observe_after: Option<bool>,
     pub som: Option<bool>,
