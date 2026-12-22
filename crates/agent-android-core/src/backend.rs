@@ -21,13 +21,13 @@ use agent_android_protocol::{
     ScreenCapture, ScreenGeometry, TouchPlan, UiAutomationOwner, VideoCodec,
     android_key_to_hid_usage, build_ease_in_out_drag, build_keyboard_report, build_mouse_report,
     build_multi_finger_pinch, cached_scrcpy_jar_path, chunk_utf16_surrogate_safe,
-    classify_transport, discover_usb_aoa_devices, find_ffmpeg_bin, find_in_path,
+    classify_transport, complete_png, discover_usb_aoa_devices, find_ffmpeg_bin, find_in_path,
     find_scrcpy_server_jar, is_adb_unknown_command, parse_active_uiautomation, parse_auth_state,
     parse_banner_state, parse_call_state, parse_camera_list_output, parse_display_state_for,
     parse_dumpsys_media_camera, parse_flag_secure, parse_foreground_state, parse_ime_shown,
     parse_notifications, parse_ps_pids, parse_uiautomator_dump, parse_wakefulness_awake,
     pinch_plan, plan_input_atoms, resolve_button_keycode, resolve_cached_scrcpy_jar_in_dir,
-    resolve_key_spec, role_from_hint, trim_png_prefix,
+    resolve_key_spec, role_from_hint,
 };
 use agent_android_vision::{is_blank_rgb24, is_blank_screenshot};
 use async_trait::async_trait;
@@ -3657,7 +3657,7 @@ impl AndroidBackend for AdbBackend {
                 .adb
                 .exec_out(&target, &["screencap", "-d", &sf_id, "-p"], cap_timeout)
                 .await?;
-            let png_bytes = trim_png_prefix(&raw)
+            let png_bytes = complete_png(&raw)?
                 .ok_or_else(|| {
                     CoreError::coded(
                         "VDISPLAY_CAPTURE_FAILED",
@@ -8470,6 +8470,72 @@ mod tests {
             "FLAG_SECURE detection regressed on call #2 when known_silent is true: {out2}"
         );
         assert!(out2.contains("mCurrentFocus="));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn capture_screen_reports_cut_png_instead_of_returning_it_or_claiming_flag_secure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Offline ADB server: `exec:screencap … -p` ends just before IEND, shell output is empty,
+        // and the on-device screencap file fallback fails.
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(4, 4, Rgba([9, 80, 200, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        png.truncate(png.len() - 12);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let png = png.clone();
+                tokio::spawn(async move {
+                    let mut len = [0u8; 4];
+                    while sock.read_exact(&mut len).await.is_ok() {
+                        let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16);
+                        let mut req = vec![0u8; n.unwrap()];
+                        sock.read_exact(&mut req).await.unwrap();
+                        let req = String::from_utf8(req).unwrap();
+                        let mut out = b"OKAY".to_vec();
+                        if req.ends_with(":features") {
+                            out.extend_from_slice(b"0008shell_v2");
+                        } else if req.starts_with("exec:screencap") && req.ends_with("-p") {
+                            out.extend_from_slice(&png);
+                        } else if req.starts_with("shell,v2") {
+                            let failed = u8::from(req.contains("screencap"));
+                            out.extend_from_slice(&[3, 1, 0, 0, 0, failed]);
+                        }
+                        let _ = sock.write_all(&out).await;
+                        if !req.starts_with("host:transport:") {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let adb = AdbClient::with_rpc(
+            Some(PathBuf::from("/nonexistent-adb-offline-test")),
+            agent_android_protocol::AdbServerRpc::new("127.0.0.1", port),
+        );
+        let backend = AdbBackend::new(adb, tmp.path().to_path_buf(), false);
+        // Keep the live-stream path out of the way so the screencap path is what runs.
+        backend.scrcpy_failed.lock().unwrap().insert(
+            scrcpy_slot_key("SER1", false),
+            (std::time::Instant::now(), SCRCPY_CRASH_COOLDOWN),
+        );
+        for display_id in [None, Some(3)] {
+            let res = backend
+                .capture_screen(Some("SER1"), true, display_id, Some(Duration::from_secs(3)))
+                .await;
+            match res {
+                Ok(cap) => panic!(
+                    "display {display_id:?}: cut PNG returned as {}",
+                    cap.capture_format
+                ),
+                Err(err) => assert_eq!(err.code(), "SCREENCAP_TRUNCATED", "{display_id:?}"),
+            }
+        }
         srv.abort();
     }
 

@@ -31,7 +31,7 @@ pub use adb::{
     AdbServerRpc, MAX_PUSH_BYTES, PushOptions, PushReport, SERIAL_ENV, SHELL_V2_ID_CLOSE_STDIN,
     SHELL_V2_ID_EXIT, SHELL_V2_ID_STDERR, SHELL_V2_ID_STDIN, SHELL_V2_ID_STDOUT, SYNC_S_IFDIR,
     SYNC_S_IFMT, ShellV2Output, adb_pair_succeeded, classify_adb_connect_output,
-    classify_adb_error_text, decode_raw_screencap_to_png, decode_shell_v2_stream,
+    classify_adb_error_text, complete_png, decode_raw_screencap_to_png, decode_shell_v2_stream,
     diagnose_no_online_device, encode_shell_v2_packet, find_in_path, join_shell_args,
     parse_adb_devices, parse_mdns_services, parse_ps_pids, rpc_error_allows_cli_fallback,
     shell_quote_arg, sync_mode_is_dir, trim_png_prefix, try_decode_shell_v2_stream,

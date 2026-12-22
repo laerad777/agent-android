@@ -234,10 +234,11 @@ pub fn parse_adb_devices(output: &str) -> Vec<AdbDevice> {
     devices
 }
 
+const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
 /// Strip any warning text preceding the PNG signature `\x89PNG\r\n\x1a\n`
 /// (e.g., Android multi-display `screencap -p` notices).
 pub fn trim_png_prefix(raw: &[u8]) -> Option<&[u8]> {
-    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if raw.len() < 24 {
         return None;
     }
@@ -248,6 +249,39 @@ pub fn trim_png_prefix(raw: &[u8]) -> Option<&[u8]> {
         .position(|w| w == PNG_SIG)
         .map(|pos| &raw[pos..])
         .filter(|slice| slice.len() >= 24)
+}
+
+/// Like [`trim_png_prefix`], but fails with `SCREENCAP_TRUNCATED` unless the PNG runs from `IHDR`
+/// through `IEND`. `Ok(None)` means `raw` holds no PNG signature at all.
+///
+/// An `exec:` stream cut mid-transfer ends in a plain EOF, so only the PNG itself shows the loss.
+/// Walks chunk headers only (no inflate, no CRC); bytes after `IEND` are kept.
+pub fn complete_png(raw: &[u8]) -> ProtocolResult<Option<&[u8]>> {
+    let Some(start) = raw.windows(8).position(|w| w == PNG_SIG) else {
+        return Ok(None);
+    };
+    let png = &raw[start..];
+    if png.get(12..16).is_some_and(|kind| kind == b"IHDR") {
+        let mut pos = PNG_SIG.len();
+        while let Some(&[l0, l1, l2, l3, ref kind @ ..]) = png.get(pos..pos + 8) {
+            // length + type + data + CRC
+            let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+            pos = pos.saturating_add(12).saturating_add(len);
+            if pos > png.len() {
+                break;
+            }
+            if kind == b"IEND" {
+                return Ok(Some(png));
+            }
+        }
+    }
+    Err(ProtocolError::coded(
+        "SCREENCAP_TRUNCATED",
+        format!(
+            "Screen capture PNG is incomplete: {} bytes received without reaching IEND.",
+            png.len()
+        ),
+    ))
 }
 
 /// POSIX single-quote shell argument escaping for `adb shell` / `shell,v2,raw:` commands.
@@ -2524,7 +2558,12 @@ impl AdbClient {
         }
         let mut png_args = base.clone();
         png_args.push("-p");
-        let png_raw = match self.exec_out(serial, &png_args, timeout).await {
+        // A cut PNG is a failed transfer, so it takes the same file fallback as any other.
+        let shot = self.exec_out(serial, &png_args, timeout).await;
+        let png_raw = match shot.and_then(|raw| {
+            complete_png(&raw)?;
+            Ok(raw)
+        }) {
             Ok(raw) => raw,
             Err(err) => {
                 if let Some(found) = self.screencap_via_tmp_file(serial, &base, timeout).await {
@@ -2534,7 +2573,7 @@ impl AdbClient {
                 }
             }
         };
-        let Some(png_slice) = trim_png_prefix(&png_raw) else {
+        let Some(png_slice) = complete_png(&png_raw)? else {
             return Err(ProtocolError::coded(
                 "SCREENCAP_BLOCKED",
                 "Device returned empty or invalid PNG screencap (possible FLAG_SECURE window).",
@@ -4654,6 +4693,142 @@ mod tests {
         assert!(conn.is_closed(), "pooled direct conn must be closed");
         assert!(client.direct_conns.lock().await.is_empty());
         srv.abort();
+    }
+
+    /// Fake ADB server whose `exec:screencap … -p` stream ends after `exec` (`None`: service
+    /// refused) and whose on-device screencap file holds `file` (`None`: screencap fails).
+    async fn spawn_screencap_server(
+        exec: Option<&[u8]>,
+        file: Option<&[u8]>,
+    ) -> (AdbClient, Arc<Mutex<Vec<Vec<String>>>>) {
+        let exec = exec.map(<[u8]>::to_vec);
+        let file = file.map(<[u8]>::to_vec);
+        let (port, log) = spawn_fake_adb_server(move |frames, s| {
+            let last = frames.last().unwrap().clone();
+            let (exec, file) = (exec.clone(), file.clone());
+            Box::pin(async move {
+                let mut out = b"OKAY".to_vec();
+                if last.ends_with(":features") {
+                    out.extend(hex_payload("shell_v2"));
+                } else if last.starts_with("exec:") {
+                    match exec {
+                        Some(body) => out.extend(body),
+                        None => {
+                            out = b"FAIL".to_vec();
+                            out.extend(hex_payload("closed"));
+                        }
+                    }
+                } else if last.starts_with("shell,v2") {
+                    let failed = last.contains("screencap -p") && file.is_none();
+                    out.extend(encode_shell_v2_packet(
+                        SHELL_V2_ID_EXIT,
+                        &[u8::from(failed)],
+                    ));
+                } else if last == "sync:" {
+                    s.write_all(&out).await.unwrap();
+                    let mut hdr = [0u8; 8];
+                    s.read_exact(&mut hdr).await.unwrap();
+                    let (_, len) = crate::adb_sync::decode_sync_header(&hdr);
+                    let mut path = vec![0u8; len as usize];
+                    s.read_exact(&mut path).await.unwrap();
+                    out = crate::adb_sync::encode_sync_request(*b"DATA", &file.unwrap());
+                    out.extend(crate::adb_sync::encode_sync_request(*b"DONE", &[]));
+                }
+                s.write_all(&out).await.unwrap();
+                last.starts_with("host:transport:")
+            })
+        })
+        .await;
+        let adb = AdbClient::with_rpc(
+            Some(PathBuf::from("/nonexistent/adb")),
+            AdbServerRpc::new("127.0.0.1", port),
+        );
+        (adb, log)
+    }
+
+    fn sample_png() -> Vec<u8> {
+        let mut raw = Vec::new();
+        for word in [2u32, 2, 1, 0] {
+            raw.extend_from_slice(&word.to_le_bytes());
+        }
+        raw.extend_from_slice(&[200u8; 16]);
+        decode_raw_screencap_to_png(&raw).unwrap().0
+    }
+
+    #[tokio::test]
+    async fn screencap_cut_at_any_byte_is_reported_as_truncated() {
+        let png = sample_png();
+        for cut in (8..png.len()).rev() {
+            let mut body = b"[Warning] multiple displays found\n".to_vec();
+            body.extend_from_slice(&png[..cut]);
+            let (adb, log) = spawn_screencap_server(Some(&body), None).await;
+            let res = adb
+                .screencap_png_sf("SER1", None, false, Duration::from_secs(3))
+                .await;
+            let err = res.expect_err(&format!("{cut} of {} bytes accepted", png.len()));
+            assert_eq!(err.code(), "SCREENCAP_TRUNCATED", "cut at {cut}");
+            // Same single on-device file attempt as any other failed `-p` transfer.
+            let log = log.lock().unwrap();
+            let shots = log
+                .iter()
+                .filter(|f| f.last().unwrap().contains("screencap"))
+                .filter(|f| !f.last().unwrap().contains("rm -f"))
+                .count();
+            assert_eq!(shots, 2, "cut at {cut}");
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_screencap_keeps_warning_prefix_and_trailing_byte_tolerance() {
+        let mut tail = sample_png();
+        tail.extend_from_slice(b"\r\ntrailing");
+        let mut body = b"[Warning] multiple displays found\n".to_vec();
+        body.extend_from_slice(&tail);
+        let (adb, _log) = spawn_screencap_server(Some(&body), None).await;
+        let got = adb
+            .screencap_png_sf("SER1", None, false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(got, (tail, 2, 2, "png".to_string()));
+    }
+
+    #[tokio::test]
+    async fn screencap_without_png_stays_blocked_and_is_not_retaken() {
+        for body in [&b""[..], b"screencap: capture refused by policy\n"] {
+            let png = sample_png();
+            let (adb, log) = spawn_screencap_server(Some(body), Some(&png)).await;
+            let err = adb
+                .screencap_png_sf("SER1", None, false, Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "SCREENCAP_BLOCKED");
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.last().unwrap().starts_with("shell"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn screencap_tmp_file_recovers_a_cut_stream_but_must_be_whole_too() {
+        let png = sample_png();
+        let cut = &png[..png.len() - 12];
+        let t = Duration::from_secs(3);
+
+        let (adb, _log) = spawn_screencap_server(Some(cut), Some(&png)).await;
+        let got = adb.screencap_png_sf("SER1", None, false, t).await.unwrap();
+        assert_eq!(got.0, png);
+
+        for exec in [None, Some(cut)] {
+            let (adb, _log) = spawn_screencap_server(exec, Some(cut)).await;
+            let err = adb
+                .screencap_png_sf("SER1", None, false, t)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "SCREENCAP_TRUNCATED");
+        }
     }
 
     #[tokio::test]
