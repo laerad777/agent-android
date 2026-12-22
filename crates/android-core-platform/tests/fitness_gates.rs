@@ -510,8 +510,19 @@ redact_exact!(
 redact_exact!(otp_otp_label, "OTP: 123456", "OTP: [REDACTED]");
 redact_exact!(otp_korean_auth, "인증번호 482913", "인증번호 [REDACTED]");
 redact_exact!(otp_pin_label, "PIN 1234", "PIN [REDACTED]");
+redact_exact!(otp_glued_to_its_label, "PIN1234", "PIN[REDACTED]");
 redact_unchanged!(otp_not_triggered_by_shipping, "shipping 1234");
 redact_unchanged!(otp_waybill_not_eaten_on_otp_line, "OTP 60249-9434-7809");
+
+#[test]
+fn a_long_line_full_of_numbers_is_redacted_in_linear_time() {
+    // Folding the whole line again for each number took over a minute here.
+    let line = format!("인증번호 {}", "1234 ab ".repeat(11_000));
+    let started = std::time::Instant::now();
+    let redacted = Redactor::new().redact(&line);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert!(!redacted.contains("1234"));
+}
 
 #[test]
 fn redactor_fixed_point_and_no_legacy_markers() {

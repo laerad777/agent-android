@@ -149,6 +149,7 @@ fn redact_once(input: &str) -> Cow<'_, str> {
     let mut query = false;
     let mut in_scheme_run = false;
     let mut just_replaced = false;
+    let mut otp_line = OtpLine::default();
     let has_scheme = input.contains("//");
     let has_kv = input
         .as_bytes()
@@ -292,7 +293,7 @@ fn redact_once(input: &str) -> Cow<'_, str> {
                     in_scheme_run = false;
                     continue;
                 } else if !prev_replaced {
-                    if let Some(otp_end) = otp_code(input, cursor, rest) {
+                    if let Some(otp_end) = otp_code(input, cursor, rest, &mut otp_line) {
                         replace(&mut out, input, &mut copied, cursor, cursor + otp_end, MASK);
                         just_replaced = true;
                         cursor += otp_end;
@@ -305,7 +306,7 @@ fn redact_once(input: &str) -> Cow<'_, str> {
                 continue;
             }
             if !prev_replaced {
-                if let Some(end) = otp_code(input, cursor, rest) {
+                if let Some(end) = otp_code(input, cursor, rest, &mut otp_line) {
                     replace(&mut out, input, &mut copied, cursor, cursor + end, MASK);
                     cursor += end;
                     in_scheme_run = false;
@@ -2102,7 +2103,7 @@ fn provider_token(rest: &str) -> Option<usize> {
     None
 }
 
-fn otp_code(input: &str, cursor: usize, rest: &str) -> Option<usize> {
+fn otp_code(input: &str, cursor: usize, rest: &str, line: &mut OtpLine) -> Option<usize> {
     let bytes = rest.as_bytes();
     let mut len = 0;
     while bytes.get(len).is_some_and(u8::is_ascii_digit) {
@@ -2135,7 +2136,7 @@ fn otp_code(input: &str, cursor: usize, rest: &str) -> Option<usize> {
             }
         }
     }
-    has_otp_context(input, cursor, cursor + len).then_some(len)
+    line.mentions_code_at(input, cursor).then_some(len)
 }
 
 fn is_rrn_sep_or_tab(ch: char) -> bool {
@@ -2161,29 +2162,36 @@ fn is_rrn_sep_or_tab(ch: char) -> bool {
     )
 }
 
-fn has_otp_context(input: &str, byte_start: usize, byte_end: usize) -> bool {
-    let line_start = input[..byte_start].rfind('\n').map_or(0, |p| p + 1);
-    let line_end = input[byte_end..]
-        .find('\n')
-        .map_or(input.len(), |p| byte_end + p);
-    let before = fold_confusables(&input[line_start..byte_start]);
-    let after = fold_confusables(&input[byte_end..line_end]);
-    let combined = format!("{before} {after}");
-    for kw in [
-        "인증번호",
-        "인증코드",
-        "verification",
-        "passcode",
-        "보안코드",
-    ] {
-        if combined.contains(kw) {
-            return true;
+/// Whether the line being scanned mentions a one-time code, worked out once per
+/// line. Asking again for every number made long lines quadratic.
+#[derive(Default)]
+struct OtpLine {
+    end: usize,
+    mentions_code: bool,
+}
+
+impl OtpLine {
+    fn mentions_code_at(&mut self, input: &str, cursor: usize) -> bool {
+        if cursor >= self.end {
+            let start = input[..cursor].rfind('\n').map_or(0, |p| p + 1);
+            self.end = input[cursor..]
+                .find('\n')
+                .map_or(input.len(), |p| cursor + p);
+            self.mentions_code = mentions_otp(&fold_confusables(&input[start..self.end]));
         }
+        self.mentions_code
     }
-    for token in combined.split(|c: char| !c.is_alphanumeric()) {
-        if matches!(token, "otp" | "pin" | "2fa") {
-            return true;
-        }
-    }
-    false
+}
+
+fn mentions_otp(folded: &str) -> bool {
+    ["인증번호", "인증코드", "verification", "passcode", "보안코드"]
+        .iter()
+        .any(|keyword| folded.contains(keyword))
+        || folded
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|token| {
+                // The code may be glued to the word, as in "PIN1234".
+                let word = token.trim_matches(|c: char| c.is_ascii_digit());
+                token == "2fa" || matches!(word, "otp" | "pin")
+            })
 }
