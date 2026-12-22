@@ -572,19 +572,7 @@ pub fn query_sqlite_bytes(db_bytes: &[u8], sql: &str) -> CoreResult<SqliteQueryR
         if vals.len() > schema.columns.len() {
             return Err(unsupported_schema(&schema.name, "its rows store more values than it has columns"));
         }
-        if let Some(&idx) = projected
-            .iter()
-            .chain(&filtered)
-            .find(|&&idx| idx >= vals.len() && schema.columns[idx].has_default)
-        {
-            return Err(unsupported_schema(
-                &schema.name,
-                &format!(
-                    "a row is older than column '{}' and has its default value, which is not read",
-                    schema.columns[idx].name
-                ),
-            ));
-        }
+        let stored = vals.len();
         vals.resize(schema.columns.len(), SqliteValue::Null);
         // SQLite `INTEGER PRIMARY KEY` stores NULL in the record and aliases `rowid`.
         for (idx, col) in schema.columns.iter().enumerate() {
@@ -594,14 +582,26 @@ pub fn query_sqlite_bytes(db_bytes: &[u8], sql: &str) -> CoreResult<SqliteQueryR
                 }
             }
         }
-        let matches = parsed
+        let is_unread = |idx: usize| idx >= stored && schema.columns[idx].has_default;
+        // One condition that fails leaves the row out, whatever the values that are not read.
+        if parsed
             .wheres
             .iter()
             .zip(&filtered)
-            .all(|(w, &idx)| value_matches(&vals[idx], &w.op));
-        if matches {
-            matching_rows.push(vals);
+            .any(|(w, &idx)| !is_unread(idx) && !value_matches(&vals[idx], &w.op))
+        {
+            continue;
         }
+        if let Some(&idx) = projected.iter().chain(&filtered).find(|&&idx| is_unread(idx)) {
+            return Err(unsupported_schema(
+                &schema.name,
+                &format!(
+                    "a row is older than column '{}' and has its default value, which is not read",
+                    schema.columns[idx].name
+                ),
+            ));
+        }
+        matching_rows.push(vals);
     }
 
     match parsed.projection {
@@ -1307,6 +1307,8 @@ fn tokenize_schema(sql: &str) -> Option<Vec<SchemaTok>> {
         let len = match ch {
             _ if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
             _ if rest.starts_with("/*") => rest[2..].find("*/")? + 4,
+            // White space to SQLite, though not to `is_ascii_whitespace` and `is_name_char`.
+            '\x0b' | '\u{feff}' => ch.len_utf8(),
             '\'' | '"' | '`' | '[' => {
                 let close = if ch == '[' { ']' } else { ch };
                 let mut name = String::new();
@@ -1378,6 +1380,8 @@ fn parse_create_table_columns(table: &str, sql: &str) -> CoreResult<Vec<TableCol
                 depth += 1;
                 if depth == 2 {
                     key_list = matches!(before, [.., primary, key] if primary.is("PRIMARY") && key.is("KEY"));
+                } else if key_list {
+                    return Err(unsupported("its primary key is unclear"));
                 }
             }
             SchemaTok::RParen => {
@@ -1412,7 +1416,8 @@ fn parse_create_table_columns(table: &str, sql: &str) -> CoreResult<Vec<TableCol
     }
 
     let mut columns: Vec<TableColumn> = Vec::new();
-    let mut integer_columns: Vec<bool> = Vec::new();
+    let mut integer_columns: Vec<Option<bool>> = Vec::new();
+    let unclear_type = || unsupported("the type of its primary key is unclear");
     let mut in_constraints = false;
     for def in &defs {
         let first = def.first().ok_or_else(|| unsupported("a definition is empty"))?;
@@ -1425,8 +1430,12 @@ fn parse_create_table_columns(table: &str, sql: &str) -> CoreResult<Vec<TableCol
             .filter(|_| !in_constraints)
             .ok_or_else(|| unsupported("a definition is neither a column nor a constraint"))?;
         let rest = &def[1..];
-        let has = |keyword: &str| rest.iter().any(|t| t.is(keyword));
-        if rest.windows(2).any(|w| w[0].is("AS") && w[1] == SchemaTok::LParen) && !has("STORED") {
+        // Only the word right after `AS (…)` tells how a generated column is kept. Anywhere else
+        // `stored` is a name.
+        if rest.iter().enumerate().any(|(i, t)| {
+            t.is("AS")
+                && !matches!(&rest[i + 1..], [SchemaTok::LParen, kept, ..] if kept.is("STORED"))
+        }) {
             return Err(unsupported("a VIRTUAL generated column is not stored in its rows"));
         }
         let type_len = rest
@@ -1434,22 +1443,31 @@ fn parse_create_table_columns(table: &str, sql: &str) -> CoreResult<Vec<TableCol
             .position(|t| {
                 t.is_any(&[
                     "CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE",
-                    "REFERENCES", "GENERATED", "AS",
+                    "REFERENCES", "DEFERRABLE", "AS",
                 ])
             })
             .unwrap_or(rest.len());
-        // SQLite takes the type name with or without quotes.
-        let is_integer = matches!(
-            &rest[..type_len],
-            [SchemaTok::Word(ty) | SchemaTok::Quoted(ty)] if ty.eq_ignore_ascii_case("INTEGER")
-        );
-        let primary_key = rest.iter().position(|t| t.is("PRIMARY"));
+        let is_integer = match &rest[..type_len] {
+            // SQLite takes the type name with or without quotes.
+            [SchemaTok::Word(ty) | SchemaTok::Quoted(ty)] => Some(ty.eq_ignore_ascii_case("INTEGER")),
+            // SQLite drops these two words from the type, but not if a comment is next to them.
+            [.., generated, always] if generated.is("GENERATED") && always.is("ALWAYS") => None,
+            _ => Some(false),
+        };
+        // SQLite does not alias `INTEGER PRIMARY KEY DESC`, but does so in a table constraint.
+        let is_key = rest
+            .iter()
+            .position(|t| t.is("PRIMARY"))
+            .is_some_and(|at| !rest.get(at + 2).is_some_and(|t| t.is("DESC")));
         columns.push(TableColumn {
             name: name.to_string(),
-            // SQLite does not alias `INTEGER PRIMARY KEY DESC`, but does so in a table constraint.
-            is_integer_primary_key: is_integer
-                && primary_key.is_some_and(|at| !rest.get(at + 2).is_some_and(|t| t.is("DESC"))),
-            has_default: rest.windows(2).any(|w| w[0].is("DEFAULT") && !w[1].is("NULL")),
+            is_integer_primary_key: is_key && is_integer.ok_or_else(unclear_type)?,
+            // `ON DELETE SET DEFAULT` gives no default.
+            has_default: rest.iter().enumerate().any(|(i, t)| {
+                t.is("DEFAULT")
+                    && !rest[..i].last().is_some_and(|t| t.is("SET"))
+                    && !rest.get(i + 1).is_some_and(|t| t.is("NULL"))
+            }),
         });
         integer_columns.push(is_integer);
     }
@@ -1461,7 +1479,7 @@ fn parse_create_table_columns(table: &str, sql: &str) -> CoreResult<Vec<TableCol
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(key))
             .ok_or_else(|| unsupported("its primary key is not one of its columns"))?;
-        columns[at].is_integer_primary_key = integer_columns[at];
+        columns[at].is_integer_primary_key = integer_columns[at].ok_or_else(unclear_type)?;
     }
     Ok(columns)
 }
@@ -1861,6 +1879,9 @@ mod tests {
             "INTEGER NOT NULL PRIMARY KEY",
             "INTEGER CONSTRAINT p PRIMARY KEY",
             r#""INTEGER" PRIMARY KEY"#,
+            "INTEGER DEFERRABLE PRIMARY KEY",
+            "INTEGER \x0bPRIMARY KEY",
+            "\u{feff}INTEGER PRIMARY KEY",
         ] {
             let sql = format!("CREATE TABLE t (id {key}, u TEXT, mid INT, last)");
             assert_eq!(ids(&sql), SqliteValue::Integer(1), "{sql}");
@@ -1879,6 +1900,8 @@ mod tests {
             "CREATE TABLE t (id INT PRIMARY KEY, u TEXT, mid INT, last)",
             "CREATE TABLE t (id BIGINTEGER PRIMARY KEY, u TEXT, mid INT, last)",
             "CREATE TABLE t (id INTEGER PRIMARY KEY DESC, u TEXT, mid INT, last)",
+            "CREATE TABLE t (id INTEGER GENERATED PRIMARY KEY, u TEXT, mid INT, last)",
+            "CREATE TABLE t (id INTEGER KEY, u TEXT REFERENCES \"primary\" (key), mid INT, last)",
             "CREATE TABLE t (id INTEGER DEFAULT 'PRIMARY KEY', u TEXT, mid INT, last)",
             "CREATE TABLE t (id INTEGER, u TEXT, mid INT, last, PRIMARY KEY(id, u))",
         ] {
@@ -1901,6 +1924,8 @@ mod tests {
             "CREATE TABLE t (id INTEGER, u AS (id * 2), mid INT, last, x)",
             "CREATE TABLE t (id INTEGER, u INT GENERATED ALWAYS AS (id) VIRTUAL, mid, last, x)",
             "CREATE TABLE t (id INTEGER PRIMARY KEY, u, mid, last) WITHOUT ROWID",
+            "CREATE TABLE t (id INTEGER, u TEXT, mid INT, last, PRIMARY KEY((id)))",
+            "CREATE TABLE t (id INTEGER GENERATED /* x */ ALWAYS PRIMARY KEY, u, mid, last)",
             // Four values are stored.
             "CREATE TABLE t (id INTEGER, u TEXT, mid INT)",
             "CREATE TABLE t (id INTEGER, u TEXT, mid INT, last, added INT NOT NULL DEFAULT 5)",
@@ -1916,12 +1941,74 @@ mod tests {
     }
 
     #[test]
+    fn only_the_word_after_its_expression_makes_a_generated_column_stored() {
+        // The rows hold no value for `g`.
+        for g in [
+            "INT AS (id * 2) VIRTUAL REFERENCES stored(id)",
+            "INT AS (id * 2) REFERENCES stored",
+            "INT REFERENCES stored(id) AS (id * 2)",
+            "STORED AS (id * 2)",
+            "INT stored GENERATED ALWAYS AS (id * 2) VIRTUAL",
+            "INT CONSTRAINT stored AS (id * 2)",
+            "INT GENERATED ALWAYS AS (id * 2) CONSTRAINT Stored NOT NULL",
+            "INT AS (id * 2) COLLATE stored",
+            "INT AS (stored) /* STORED */ VIRTUAL -- STORED\n REFERENCES stored(id)",
+            "INT\nGENERATED ALWAYS\nAS\x20\x0b(id * 2)\nVIRTUAL\nREFERENCES\nstored(id)",
+        ] {
+            let sql = format!("CREATE TABLE t (id INTEGER, g {g}, u TEXT, mid INT, last)");
+            let db = db_with_table(&sql, &[row(Some(7))]);
+            for query in ["SELECT id, u, mid FROM t", "SELECT COUNT(*) FROM t WHERE last = 'end'"] {
+                let err = query_sqlite_bytes(&db, query).expect_err(&sql);
+                assert_eq!(err.code(), "SQLITE_UNSUPPORTED_SCHEMA", "{sql}: {err}");
+            }
+        }
+        for g in [
+            "TEXT AS (id) STORED",
+            "TEXT GENERATED ALWAYS AS ((id) || ')') stored REFERENCES virtual(id)",
+            "VIRTUAL AS (id) /* VIRTUAL */ -- VIRTUAL\n STORED",
+            "TEXT NOT NULL GENERATED\nALWAYS\nAS\n(id)\nStored\nCONSTRAINT virtual UNIQUE",
+            r#""as" AS (id) STORED"#,
+        ] {
+            let sql = format!("CREATE TABLE t (id INTEGER, g {g}, mid INT, last)");
+            let all = query_sqlite_bytes(&db_with_table(&sql, &[row(Some(7))]), "SELECT * FROM t");
+            assert_eq!(all.expect(&sql).rows, [row(Some(7))], "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_default_that_is_not_read_fails_only_the_rows_that_need_it() {
+        let table = "CREATE TABLE t (id INTEGER, u TEXT, mid INT, last, added INT DEFAULT 5)";
+        let new = [row(Some(8)), vec![SqliteValue::Integer(9)]].concat();
+        let db = db_with_table(table, &[row(Some(7)), new.clone()]);
+        for (sql, expected) in [
+            ("SELECT * FROM t WHERE id = 8", vec![new]),
+            ("SELECT added FROM t WHERE id = 8", vec![vec![SqliteValue::Integer(9)]]),
+            ("SELECT id FROM t WHERE added = 9 AND id = 8", vec![vec![SqliteValue::Integer(8)]]),
+            ("SELECT added FROM t WHERE added = 5 AND id = 6", vec![]),
+        ] {
+            assert_eq!(query_sqlite_bytes(&db, sql).expect(sql).rows, expected, "{sql}");
+        }
+        for sql in [
+            "SELECT added FROM t WHERE id = 7",
+            "SELECT id FROM t WHERE added != 5 AND mid = 30",
+            "SELECT COUNT(*) FROM t WHERE added IS NULL",
+        ] {
+            let err = query_sqlite_bytes(&db, sql).expect_err(sql);
+            assert_eq!(err.code(), "SQLITE_UNSUPPORTED_SCHEMA", "{sql}: {err}");
+        }
+    }
+
+    #[test]
     fn a_column_added_later_is_read_only_where_its_value_is_known() {
         let read = |added: &str, sql: &str| {
             let table = format!("CREATE TABLE t (id INTEGER, u TEXT, mid INT, last, added {added})");
             query_sqlite_bytes(&db_with_table(&table, &[row(Some(7))]), sql)
         };
-        for added in ["INT", "TEXT DEFAULT NULL"] {
+        for added in [
+            "INT",
+            "TEXT DEFAULT NULL",
+            "INT REFERENCES o(x) ON DELETE SET DEFAULT ON UPDATE CASCADE",
+        ] {
             let old = read(added, "SELECT * FROM t WHERE added IS NULL").unwrap();
             assert_eq!(old.rows, [[row(Some(7)), vec![SqliteValue::Null]].concat()], "{added}");
         }
