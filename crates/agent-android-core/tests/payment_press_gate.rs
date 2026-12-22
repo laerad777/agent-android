@@ -315,6 +315,7 @@ const UNREADABLE: &[(&str, &str)] = &[
     ("no_nodes", "no text or controls"),
     ("game_surface", "no text or controls"),
     ("only_status_bar", "no text or controls"),
+    ("cut_short", "cut short"),
 ];
 
 fn blind(screen: &Screen, how: &str) {
@@ -326,6 +327,7 @@ fn blind(screen: &Screen, how: &str) {
             state.mock_ax_fail = true;
             state.mock_ax_fail_code = Some("ADB_TIMEOUT");
         }
+        "cut_short" => state.mock_ax_truncated = true,
         "no_nodes" => state.custom_ax_xml = page(""),
         "game_surface" => {
             state.custom_ax_xml = page(&format!(
@@ -725,4 +727,140 @@ async fn an_upward_swipe_inside_one_tall_payment_button_needs_approval() {
         ..Default::default()
     };
     assert_eq!(screen.client.act(&swipe).await.unwrap_err().code(), "APPROVAL_REQUIRED");
+}
+
+/// Screens whose web page says nothing about itself, centred on (540, 1200).
+const SILENT_WEB_PAGES: &[(&str, &str)] = &[
+    ("no id", r#"<node class="android.webkit.WebView" BOX/>"#),
+    ("one empty view", r#"<node class="android.webkit.WebView" BOX><node class="android.view.View" BOX/></node>"#),
+    ("only a title", r#"<node text="마이페이지" class="android.webkit.WebView" BOX/>"#),
+    (
+        "a title on the inner page",
+        r#"<node class="android.webkit.WebView" BOX><node text="마이페이지" class="android.webkit.WebView" BOX><node class="android.view.View" clickable="true" BOX/></node></node>"#,
+    ),
+];
+
+fn web_page(xml: &str, attributes: &str) -> Screen {
+    show(&xml.replacen("BOX", &format!("{attributes} BOX"), 1).replace(
+        "BOX",
+        &format!(r#"package="{SHOP}" bounds="[0,300][1080,2300]""#),
+    ))
+}
+
+#[tokio::test]
+async fn a_web_page_without_content_is_unreadable_however_it_is_dumped() {
+    for (name, xml) in SILENT_WEB_PAGES {
+        for how in ["tap_xy", "long_press", "multi_touch", "input_fast_touch", "otg_tap", "uhid_mouse", "otg_mouse"] {
+            let screen = web_page(xml, "");
+            let err = press(&screen, how).await.expect_err(&format!("{name} / {how}"));
+            assert_eq!(err.code(), "APPROVAL_REQUIRED", "{name} / {how}: {err}");
+            assert!(err.to_string().contains("web page"), "{name} / {how}: {err}");
+            assert!(screen.backend.state.lock().unwrap().action_log.is_empty());
+        }
+        for how in ["press_key_enter", "press_key_space", "input_fast_key", "otg_key"] {
+            let screen = web_page(xml, r#"focused="true""#);
+            let err = press(&screen, how).await.expect_err(&format!("{name} / {how}"));
+            assert!(err.to_string().contains("web page"), "{name} / {how}: {err}");
+        }
+        let screen = web_page(xml, "");
+        let slide = AndroidAction {
+            action: "swipe".to_string(),
+            x: Some(100.0),
+            y: Some(1200.0),
+            x2: Some(1000.0),
+            y2: Some(1200.0),
+            ..Default::default()
+        };
+        let err = screen.client.act(&slide).await.expect_err(name);
+        assert!(err.to_string().contains("web page"), "{name}: {err}");
+        let screen = web_page(xml, "");
+        let page_down = AndroidAction { action: "scroll".to_string(), ..Default::default() };
+        screen.client.act(&page_down).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_web_page_with_content_and_buttons_over_a_web_page_stay_free() {
+    let page = r#"<node text="마이페이지" class="android.webkit.WebView" BOX><node class="android.view.View" BOX><node text="배송 조회" class="android.widget.Button" clickable="true" package="com.example.shop" bounds="[40,400][1040,500]"/></node></node>"#;
+    for how in ["tap_xy", "input_fast_touch", "otg_tap", "uhid_mouse", "press_key_enter"] {
+        let result = press(&web_page(page, r#"focused="true""#), how).await;
+        assert!(result.is_ok(), "{how}: {result:?}");
+    }
+    let covered = r#"<node class="android.webkit.WebView" BOX/><node text="닫기" class="android.widget.Button" clickable="true" package="com.example.shop" bounds="[400,900][700,1100]"/>"#;
+    press(&web_page(covered, ""), "tap_xy").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_ref_on_another_display_is_read_again_before_it_is_pressed() {
+    let tap = AndroidAction {
+        action: "tap".to_string(),
+        element_ref: Some("@e1".to_string()),
+        display_id: Some(2),
+        ..Default::default()
+    };
+    let screen = screen(SHOP, "장바구니", true);
+    let look = agent_android_core::ObserveOptions { display_id: Some(2), ..Default::default() };
+    screen.client.observe(&look).await.unwrap();
+    screen.client.act(&tap).await.unwrap();
+    for cause in ["read_error", "cut_short"] {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        screen.backend.state.lock().unwrap().mock_ax_fail = false;
+        blind(&screen, cause);
+        let err = screen.client.act(&tap).await.unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED", "{cause}: {err}");
+        assert!(err.to_string().contains("could not be read"), "{cause}: {err}");
+    }
+}
+
+/// Keys that Android turns into D-pad center when the app ignores them (AOSP `Virtual.kcm` and
+/// `Generic.kcm`): numpad 5 and the gamepad buttons.
+#[tokio::test]
+async fn keys_that_fall_back_to_a_press_need_approval_too() {
+    let keycodes = [149, 96, 98, 99, 100, 101, 106, 107, 108].into_iter().chain(188..=203);
+    for keycode in keycodes {
+        for (label, unreadable) in [("Checkout", false), ("장바구니", true)] {
+            let new_screen = || {
+                let screen = screen(SHOP, label, true);
+                if unreadable {
+                    blind(&screen, "read_error");
+                }
+                screen
+            };
+            for action in ["press_key", "uhid_key"] {
+                let request = AndroidAction {
+                    action: action.to_string(),
+                    key: Some(keycode.to_string()),
+                    ..Default::default()
+                };
+                let err = new_screen().client.act(&request).await.expect_err(&format!("{action} {keycode}"));
+                assert_eq!(err.code(), "APPROVAL_REQUIRED", "{action} {keycode}: {err}");
+            }
+            let down = [InputFastEvent::key(0, keycode, 0, 0, 0)];
+            let result = new_screen().client.send_input_fast(&down, None, None, None, false).await;
+            assert_eq!(result.unwrap_err().code(), "APPROVAL_REQUIRED", "input_fast {keycode}");
+        }
+        let request = AndroidAction {
+            action: "press_key".to_string(),
+            key: Some(keycode.to_string()),
+            ..Default::default()
+        };
+        screen(SHOP, "장바구니", true).client.act(&request).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn input_events_are_judged_by_the_display_they_go_to() {
+    let on = |display, y| InputFastEvent::touch(display, 0, 0, 540.0, y, 1.0, 0);
+    let send = async |unreadable, events: &[InputFastEvent]| {
+        let screen = screen(SHOP, "장바구니", true);
+        screen.backend.state.lock().unwrap().mock_ax_fail_display = Some(unreadable);
+        screen.client.send_input_fast(events, None, None, None, false).await
+    };
+    send(3, &[on(0, 1000.0)]).await.unwrap();
+    send(3, &[on(2, 1000.0)]).await.unwrap();
+    for events in [vec![on(3, 1000.0)], vec![InputFastEvent::key(3, 66, 0, 0, 0)], vec![on(0, 150.0), on(2, 1000.0)]] {
+        let err = send(3, &events).await.unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED", "{events:?}: {err}");
+        assert!(err.to_string().contains("could not be read"), "{events:?}: {err}");
+    }
 }

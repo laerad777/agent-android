@@ -346,3 +346,33 @@ async fn lifting_a_finger_reaches_a_helper_that_keeps_dropping() {
     device.kill_helper();
     assert!(device.client().send_input_fast(&[up], None, None, None, false).await.is_err());
 }
+
+#[tokio::test]
+async fn a_dump_that_was_cut_short_does_not_clear_a_press() {
+    const NODE: &str = r#""nodes":[{"text":"장바구니","class_name":"android.widget.Button","clickable":true,"visible":true,"depth":0,"bounds":{"x":0,"y":0,"width":100,"height":100}}]"#;
+    for truncated in [false, true] {
+        let body: &'static str =
+            Box::leak(format!(r#"{{"ok":true,"truncated":{truncated},{NODE}}}"#).into_boxed_str());
+        let device = Device::new(move |_, command| match command {
+            "dump" => Reply::Json(body),
+            _ => OK,
+        })
+        .await;
+        let tap = |selector: bool| AndroidAction {
+            action: "tap".to_string(),
+            x: (!selector).then_some(50.0),
+            y: (!selector).then_some(50.0),
+            selector: selector.then(|| serde_json::json!({ "role": "button" })),
+            ..Default::default()
+        };
+        for selector in [false, true] {
+            let result = device.client().act(&tap(selector)).await;
+            assert_eq!(result.is_ok(), !truncated, "selector={selector}: {result:?}");
+            if let Err(err) = result {
+                assert_eq!(err.code(), "APPROVAL_REQUIRED", "{err}");
+                assert!(err.to_string().contains("could not be read"), "{err}");
+            }
+        }
+        assert_eq!(device.count("inject_tap"), if truncated { 0 } else { 2 });
+    }
+}

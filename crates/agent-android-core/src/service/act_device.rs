@@ -21,7 +21,8 @@ use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLock
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
-    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, inspect_slide_start, is_on_silent_web_page,
+    inspect_slide_start, inspect_tap_risk_with_packages, inspect_untargeted_press_risk,
+    is_on_silent_web_page, may_press_silent_web_page,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::quarantine::HIDInputQuarantine;
@@ -1719,8 +1720,14 @@ impl AndroidClient {
                 .await
                 .map(|fg| fg.visible_packages)
                 .unwrap_or_default();
-            let screen = self.read_press_screen(target_opt, None, false).await;
-            let geom = self.press_screen_size(target_opt).await;
+            // The display that is pressed is the one to look at.
+            let display = |e: &InputFastEvent| u32::try_from(e.display_id).ok().filter(|&id| id > 0);
+            let display_id = events.iter().find_map(display);
+            let mut screen = self.read_press_screen(target_opt, display_id, false).await;
+            if events.iter().any(|e| display(e) != display_id) {
+                screen.unreadable = Some("the events go to more than one display".to_string());
+            }
+            let geom = self.press_screen_size(target_opt, display_id).await;
             let (sw, sh) = (geom.width, geom.height);
             let nodes = screen.nodes;
             let mut tap_risk: Option<TapRisk> = None;
@@ -1807,7 +1814,10 @@ impl AndroidClient {
                         e.kind == INPUT_FAST_KIND_TOUCH
                             && is_input_down(e)
                             && is_on_silent_web_page(&nodes, e.x.round() as i32, e.y.round() as i32)
-                    });
+                    }) || (events
+                        .iter()
+                        .any(|e| e.kind == INPUT_FAST_KIND_KEY && is_press_keycode(e.pointer_id))
+                        && may_press_silent_web_page(&nodes, true));
                     tap_risk = screen
                         .unreadable
                         .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
@@ -1955,9 +1965,13 @@ impl AndroidClient {
     }
 
     /// Screen size for the shared press checks.
-    async fn press_screen_size(&self, serial: Option<&str>) -> ScreenGeometry {
+    async fn press_screen_size(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> ScreenGeometry {
         self.backend
-            .get_geometry(serial, None)
+            .get_geometry(serial, display_id)
             .await
             .unwrap_or_else(|_| ScreenGeometry::new(1080, 2400, 420, 0))
     }
@@ -2155,7 +2169,7 @@ impl AndroidClient {
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
             if let Some(PressScreen { nodes, unreadable, .. }) = screen {
-                let geom = self.press_screen_size(target_opt).await;
+                let geom = self.press_screen_size(target_opt, None).await;
                 let (sw, sh) = (geom.width, geom.height);
                 let mut unreadable = unreadable;
                 for (pkg, _) in sensitive_packages_by_area(
@@ -2202,10 +2216,14 @@ impl AndroidClient {
                     if unreadable.is_none() && is_on_silent_web_page(&nodes, px, py) {
                         unreadable = Some(SILENT_WEB_PAGE.to_string());
                     }
-                } else if act == "mouse" && buttons != 0 {
-                    tap_risk = inspect_untargeted_press_risk(&nodes, false);
-                } else if act == "key" && text_or_key.is_some_and(keys_press_focus) {
-                    tap_risk = inspect_untargeted_press_risk(&nodes, true);
+                } else if (act == "mouse" && buttons != 0)
+                    || (act == "key" && text_or_key.is_some_and(keys_press_focus))
+                {
+                    let by_focus = act == "key";
+                    tap_risk = inspect_untargeted_press_risk(&nodes, by_focus);
+                    if unreadable.is_none() && may_press_silent_web_page(&nodes, by_focus) {
+                        unreadable = Some(SILENT_WEB_PAGE.to_string());
+                    }
                 } else {
                     // Moving the pointer and typing letters press nothing.
                     unreadable = None;

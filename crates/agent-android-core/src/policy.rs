@@ -135,10 +135,7 @@ pub fn is_safe_label(raw: &str) -> bool {
 /// Area below which a node counts as a control rather than a page section. Dumps often leave out
 /// the empty root containers, so the screen size is taken from how far the nodes reach.
 fn small_control_limit(nodes: &[AxNode]) -> f64 {
-    let reach = |edge: fn(&AxNode) -> i32| nodes.iter().map(edge).max().unwrap_or(0).max(1);
-    let width = reach(|n| n.bounds.x2());
-    let height = reach(|n| n.bounds.y2());
-    f64::from(width) * f64::from(height) * TAP_SCOPE_MAX_AREA_RATIO
+    page_area(nodes) * TAP_SCOPE_MAX_AREA_RATIO
 }
 
 /// Run a label matcher on the text as shown and, failing that, on the readings a disguised label
@@ -350,22 +347,28 @@ pub(crate) enum ScreenContent {
     Blank,
 }
 
+fn page_area(nodes: &[AxNode]) -> f64 {
+    let reach = |edge: fn(&AxNode) -> i32| nodes.iter().map(edge).max().unwrap_or(0).max(1);
+    f64::from(reach(|n| n.bounds.x2())) * f64::from(reach(|n| n.bounds.y2()))
+}
+
+/// Whether the node tells what it is: text, an input field, or a button known by its id.
+fn says_something(n: &AxNode, page_area: f64) -> bool {
+    n.password
+        || n.role == "input"
+        || [&n.text, &n.content_desc, &n.label, &n.hint]
+            .into_iter()
+            .any(|s| !s.trim().is_empty())
+        // The surface a game draws on may have an id too.
+        || (n.clickable
+            && !n.resource_id.is_empty()
+            && (n.bounds.area() as f64) < page_area * 0.5)
+}
+
 pub(crate) fn screen_content(nodes: &[AxNode]) -> ScreenContent {
-    let page_area = f64::from(nodes.iter().map(|n| n.bounds.x2()).max().unwrap_or(0).max(1))
-        * f64::from(nodes.iter().map(|n| n.bounds.y2()).max().unwrap_or(0).max(1));
-    let says_something = |n: &&AxNode| {
-        n.password
-            || n.role == "input"
-            || [&n.text, &n.content_desc, &n.label, &n.hint]
-                .into_iter()
-                .any(|s| !s.trim().is_empty())
-            // An icon button is known by its id. The surface a game draws on may have one too.
-            || (n.clickable
-                && !n.resource_id.is_empty()
-                && (n.bounds.area() as f64) < page_area * 0.5)
-    };
+    let page_area = page_area(nodes);
     let mut system_ui: Option<(i32, i32)> = None;
-    for n in nodes.iter().filter(says_something) {
+    for n in nodes.iter().filter(|n| says_something(n, page_area)) {
         if n.package != "com.android.systemui" {
             return ScreenContent::App;
         }
@@ -378,20 +381,51 @@ pub(crate) fn screen_content(nodes: &[AxNode]) -> ScreenContent {
     }
 }
 
-/// Whether the point lies on a web page whose content the app does not expose.
+/// A `WebView`, but not the page elements that WebView debugging adds (`WebView#button`).
+fn is_web_page(node: &AxNode) -> bool {
+    node.class_name.contains("WebView") && !node.class_name.contains('#')
+}
+
+/// Web pages that expose nothing but perhaps their title, each as the range of its nodes.
+fn silent_web_pages(nodes: &[AxNode]) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let page_area = page_area(nodes);
+    let tells = move |n: &AxNode| !is_web_page(n) && says_something(n, page_area);
+    nodes.iter().enumerate().filter(|(_, n)| is_web_page(n)).filter_map(move |(start, web)| {
+        let inner = nodes[start + 1..].iter().take_while(|n| n.depth > web.depth);
+        let end = start + 1 + inner.clone().count();
+        let debugged = nodes[end..]
+            .iter()
+            .filter(|n| n.class_name.contains("WebView#") && node_inside(n, web));
+        (!inner.chain(debugged).any(tells)).then_some(start..end)
+    })
+}
+
+/// Whether the point lies on a web page whose content the app does not expose. A labelled control
+/// that lies over the page answers for itself.
 pub(crate) fn is_on_silent_web_page(nodes: &[AxNode], x: i32, y: i32) -> bool {
-    nodes.iter().any(|web| {
-        web.class_name.contains("WebView")
-            && web.child_count == 0
-            && node_contains_point(web, x, y)
-            && [&web.text, &web.content_desc].into_iter().all(|s| s.trim().is_empty())
-            && !nodes.iter().any(|n| {
-                !std::ptr::eq(n, web)
+    silent_web_pages(nodes).any(|page| {
+        let web = &nodes[page.start];
+        node_contains_point(web, x, y)
+            && !nodes.iter().enumerate().any(|(i, n)| {
+                !page.contains(&i)
+                    && !is_web_page(n)
                     && !n.label.trim().is_empty()
                     && node_contains_point(n, x, y)
                     && node_inside(n, web)
+                    && n.bounds.area() < web.bounds.area()
             })
     })
+}
+
+/// Whether a press without a known landing point (see [`inspect_untargeted_press_risk`]) may land
+/// on such a page.
+pub(crate) fn may_press_silent_web_page(nodes: &[AxNode], by_focus: bool) -> bool {
+    if by_focus && let Some(focused) = nodes.iter().position(|n| n.focused) {
+        return silent_web_pages(nodes).any(|page| page.contains(&focused));
+    }
+    // Apps keep pages of a few pixels for scripts and measurements.
+    let noticeable = page_area(nodes) * 0.02;
+    silent_web_pages(nodes).any(|page| nodes[page.start].bounds.area() as f64 >= noticeable)
 }
 
 const SAFETY_HITBOX_MARGIN_PX: i32 = 12;

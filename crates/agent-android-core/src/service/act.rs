@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AxBounds, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
+    AxBounds, AxDumpResult, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
     HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_BACK, KEYCODE_ESCAPE, KEYCODE_HOME,
     KeyStroke, ScreenGeometry,
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
@@ -18,7 +18,7 @@ use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
-    detect_hidden_secure_keypad, is_on_silent_web_page, screen_content,
+    detect_hidden_secure_keypad, is_on_silent_web_page, may_press_silent_web_page, screen_content,
     inspect_slide_risk, inspect_slider_risk, inspect_tap_risk_with_packages,
     inspect_untargeted_press_risk, match_financial_action_label,
     match_irreversible_destructive_label, sensitive_packages_by_area,
@@ -408,7 +408,7 @@ impl AndroidClient {
                 })?;
 
                 // Re-verify live AX coordinates on live devices (TOCTOU guard — fail closed if vanished)
-                if !self.is_mock() && req.display_id.is_none() {
+                if !self.is_mock() || req.display_id.is_some() {
                     match self
                         .backend
                         .dump_ax_tree(
@@ -426,6 +426,7 @@ impl AndroidClient {
                                 resolve_live_ref_match(raw_ref, &el, &live_ax.nodes)?;
                             resolved_xy = Some(live_pt);
                             resolved_target_idx = Some(live_idx);
+                            screen_unreadable = cut_short(&live_ax);
                             resolved_ax_nodes = live_ax.nodes;
                         }
                         Err(err) => {
@@ -462,6 +463,7 @@ impl AndroidClient {
                     )
                     .await?;
                 resolved_ime_bounds = ax.ime_bounds;
+                screen_unreadable = cut_short(&ax);
                 let first_idx = {
                     let matches = q.find_matches(&ax.nodes);
                     let first = matches.first().copied().ok_or_else(|| {
@@ -519,6 +521,7 @@ impl AndroidClient {
                     )
                     .await?;
                 resolved_ime_bounds = ax.ime_bounds;
+                screen_unreadable = cut_short(&ax);
                 let first_idx = {
                     let matches = q.find_matches(&ax.nodes);
                     let first = matches.first().copied().ok_or_else(|| {
@@ -656,11 +659,12 @@ impl AndroidClient {
         if tap_risk.is_none() && (presses_point || clicks) {
             // Two fingers zoom or scroll a page; only one finger presses something on it.
             let one_finger = req.touch_plan.as_ref().is_none_or(|p| p.pointer_count() < 2);
-            let on_silent_web_page = one_finger
+            let on_silent_web_page = (one_finger
                 && resolved_xy
                     .iter()
                     .chain(&multi_touch_points)
-                    .any(|&(x, y)| is_on_silent_web_page(&resolved_ax_nodes, x, y));
+                    .any(|&(x, y)| is_on_silent_web_page(&resolved_ax_nodes, x, y)))
+                || (clicks && may_press_silent_web_page(&resolved_ax_nodes, false));
             tap_risk = screen_unreadable
                 .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
                 .map(TapRisk::screen_unreadable);
@@ -1116,11 +1120,15 @@ impl AndroidClient {
                         Some(Duration::from_secs(6)),
                     )
                     .await;
-                if let Err(ref err) = reread
+                let unread = match &reread {
+                    Ok((ax, _)) => cut_short(ax),
+                    Err(err) => Some(read_failure(err)),
+                };
+                if let Some(reason) = unread
                     && !effective_confirm
                 {
                     // Closing the keyboard moves the page, so the target may be elsewhere now.
-                    return Err(TapRisk::screen_unreadable(read_failure(err)).approval_required(&act_name));
+                    return Err(TapRisk::screen_unreadable(reason).approval_required(&act_name));
                 }
                 if let Ok((ax2, _)) = reread {
                     resolved_ime_bounds = ax2.ime_bounds;
@@ -2015,7 +2023,8 @@ impl AndroidClient {
                         bottom <= height / 10 || top >= height - height / 10
                     }
                 };
-                let reason = blank.then(|| "the app exposes no text or controls".to_string());
+                let reason = cut_short(&ax)
+                    .or_else(|| blank.then(|| "the app exposes no text or controls".to_string()));
                 if !ax.nodes.is_empty() {
                     return PressScreen {
                         nodes: ax.nodes,
@@ -2089,8 +2098,13 @@ impl AndroidClient {
             .read_press_screen(serial, req.display_id, path.is_some())
             .await;
         match path {
-            None => inspect_untargeted_press_risk(&nodes, true)
-                .or_else(|| unreadable.map(TapRisk::screen_unreadable)),
+            None => inspect_untargeted_press_risk(&nodes, true).or_else(|| {
+                unreadable
+                    .or_else(|| {
+                        may_press_silent_web_page(&nodes, true).then(|| SILENT_WEB_PAGE.to_string())
+                    })
+                    .map(TapRisk::screen_unreadable)
+            }),
             Some(path) => path.risk(&nodes, unreadable),
         }
     }
@@ -2707,6 +2721,10 @@ fn read_failure(err: &CoreError) -> String {
     format!("{}: {err}", err.code())
 }
 
+fn cut_short(dump: &AxDumpResult) -> Option<String> {
+    dump.truncated.then(|| "the list of controls was cut short".to_string())
+}
+
 /// Resolved end points of a swipe, drag or scroll.
 pub(super) struct GesturePath {
     from: (i32, i32),
@@ -2730,6 +2748,10 @@ impl GesturePath {
         let sideways = self.is_sideways();
         inspect_slide_risk(nodes, self.from, self.to, sideways).or_else(|| {
             unreadable
+                .or_else(|| {
+                    is_on_silent_web_page(nodes, self.from.0, self.from.1)
+                        .then(|| SILENT_WEB_PAGE.to_string())
+                })
                 .filter(|_| sideways)
                 .map(TapRisk::screen_unreadable)
         })

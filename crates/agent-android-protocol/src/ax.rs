@@ -992,7 +992,11 @@ fn finalize_dump(
         let keep = if opts.interactive_only {
             vis && is_inter
         } else if !opts.include_empty {
-            vis && (!node.label.is_empty() || !node.resource_id.is_empty() || is_inter)
+            // A web page that exposes nothing still says that something unreadable lies there.
+            vis && (!node.label.is_empty()
+                || !node.resource_id.is_empty()
+                || is_inter
+                || node.class_name.contains("WebView"))
         } else {
             true
         };
