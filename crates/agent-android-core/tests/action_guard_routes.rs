@@ -18,6 +18,10 @@ struct Device {
 }
 
 fn device() -> Device {
+    device_with(true)
+}
+
+fn device_with(strict_block: bool) -> Device {
     let backend = Arc::new(MockAndroidBackend::new());
     {
         let mut state = backend.state.lock().unwrap();
@@ -32,7 +36,7 @@ fn device() -> Device {
         backend.clone(),
         Some(SERIAL.to_string()),
         true,
-        true,
+        strict_block,
         false,
         None,
         runtime.path().to_path_buf(),
@@ -366,5 +370,23 @@ async fn an_unknown_foreground_app_does_not_stop_the_way_out_or_ordinary_actions
     }
     for _ in 0..4 {
         device.act(&key("BACK")).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_everyday_word_in_an_app_name_does_not_make_it_a_finance_app() {
+    let open = |package: &str, confirm_risky: bool| AndroidAction {
+        package: Some(package.to_string()),
+        confirm_risky,
+        ..action("launch_app")
+    };
+    for strict_block in [true, false] {
+        for package in ["com.example.flashcards", "com.passenger.app"] {
+            let result = device_with(strict_block).act(&open(package, true)).await;
+            assert!(result.is_ok(), "{package}, strict={strict_block}: {result:?}");
+        }
+    }
+    for bank in ["com.kakaobank.channel", "com.example.flashcardpay"] {
+        assert!(device_with(true).act(&open(bank, true)).await.is_err(), "{bank}");
     }
 }

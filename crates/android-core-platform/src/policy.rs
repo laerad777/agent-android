@@ -7,6 +7,7 @@
 //! leetspeak, and spaced-out letters) before deciding, and never echoes
 //! untrusted input strings in diagnostic reasons.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::normalize::{compose_hangul, fold_confusables, tokenize_with_leet};
@@ -401,6 +402,32 @@ const PACKAGE_SEGMENT_SUBSTRINGS: &[&str] = &[
     "authenticator",
 ];
 
+/// Everyday words that contain `card`, `pass`, `pay` or `bank`. They are taken
+/// out before the substring rules, so `flashcardpay` still counts as `pay`.
+const HARMLESS_PACKAGE_WORDS: &[&str] = &[
+    "flashcard",
+    "postcard",
+    "scorecard",
+    "greetingcard",
+    "businesscard",
+    "wildcard",
+    "cardboard",
+    "cardio",
+    "cardinal",
+    "discard",
+    "passenger",
+    "passport",
+    "passage",
+    "passion",
+    "passive",
+    "bypass",
+    "compass",
+    "payload",
+    "powerbank",
+    "foodbank",
+    "bloodbank",
+];
+
 const PACKAGE_SEGMENT_PREFIXES: &[&str] = &[
     "kbstar",
     "woori",
@@ -497,12 +524,18 @@ fn matched_restricted_package_rule(pkg: &str) -> Option<&'static str> {
         if let Some(matched) = FINANCE_SEGMENTS.iter().find(|&&s| s == segment) {
             return Some(*matched);
         }
-        if segment.contains("pass") && !segment.contains("compass") {
+        let mut rest = Cow::Borrowed(segment);
+        for word in HARMLESS_PACKAGE_WORDS {
+            if rest.contains(word) {
+                rest = Cow::Owned(rest.replace(word, "_"));
+            }
+        }
+        if rest.contains("pass") {
             return Some("pass");
         }
         if let Some(matched) = PACKAGE_SEGMENT_SUBSTRINGS
             .iter()
-            .find(|&&sub| segment.contains(sub))
+            .find(|&&sub| rest.contains(sub))
         {
             return Some(*matched);
         }

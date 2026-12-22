@@ -313,6 +313,11 @@ fn restores_finance_and_authenticator_packages() {
         "com.epost.psf.sdsi",
         "com.epost.psf.ss",
         "com.epost.insu",
+        "com.samsung.android.samsungpass",
+        "com.sktelecom.tauth.pass",
+        "com.example.mypasswallet",
+        "com.example.flashcardpay",
+        "com.passenger.bank",
     ] {
         assert!(
             evaluate_screen_safety(package, "", &[]).is_halted(),
@@ -326,6 +331,12 @@ fn restores_finance_and_authenticator_packages() {
         "kr.go.epost.app.findZip",
         "kr.go.epost.postok",
         "kr.go.epost.mobile.app",
+        "com.example.flashcards",
+        "com.passenger.app",
+        "com.example.compass",
+        "com.example.passportphoto",
+        "com.example.scorecard",
+        "com.example.cardiotrainer",
     ] {
         assert!(
             evaluate_screen_safety(package, "", &[]).is_allowed(),
