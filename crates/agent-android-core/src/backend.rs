@@ -550,8 +550,8 @@ pub fn is_helper_trippable_error(err: &ProtocolError) -> bool {
                 | "HELPER_TIMEOUT"
                 | "AX_TIMEOUT"
                 | "AX_IDLE_TIMEOUT"
-                | "HELPER_DISCONNECTED"
-                | "HELPER_IO_ERROR"
+                | "HELPER_EOF"
+                | "IO_ERROR"
                 | "ADB_TIMEOUT"
         )
 }
@@ -8087,6 +8087,14 @@ mod tests {
         assert!(is_helper_trippable_error(&ProtocolError::coded(
             "AX_TIMEOUT",
             "timeout"
+        )));
+        // A dropped helper socket surfaces as EOF on read or an I/O error on write.
+        assert!(is_helper_trippable_error(&ProtocolError::coded(
+            "HELPER_EOF",
+            "Helper socket EOF."
+        )));
+        assert!(is_helper_trippable_error(&ProtocolError::Io(
+            std::io::ErrorKind::BrokenPipe.into()
         )));
 
         let mut cb =
