@@ -1194,10 +1194,42 @@ pub fn run_purchase_preflight(
     }))
 }
 
+/// Spell out `&#44208;` and `&#xACB0;`. References to markup characters stay encoded, so the
+/// document structure does not change. `None` when there is nothing to spell out.
+fn decode_numeric_references(xml: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in xml.match_indices("&#") {
+        let body = &xml[at + 2..];
+        let Some(end) = body.bytes().take(10).position(|b| b == b';') else {
+            continue;
+        };
+        let digits = &body[..end];
+        let code = match digits.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => digits.parse(),
+        };
+        let Some(ch) = code.ok().and_then(char::from_u32) else {
+            continue;
+        };
+        if matches!(ch, '<' | '>' | '&' | '"' | '\'') {
+            continue;
+        }
+        out.push_str(&xml[copied..at]);
+        out.push(ch);
+        copied = at + 2 + end + 1;
+    }
+    (copied > 0).then(|| out + &xml[copied..])
+}
+
 /// Classify synthetic UI text/XML with `UiScreenClassifier` and redact all output fields.
 pub fn run_purchase_classify_ui(raw: &str, format: UiFormat) -> Value {
     let redactor = Redactor::new();
-    let cls = UiScreenClassifier::classify_with(raw, format);
+    let decoded = match format {
+        UiFormat::Plain => None,
+        _ => decode_numeric_references(raw),
+    };
+    let cls = UiScreenClassifier::classify_with(decoded.as_deref().unwrap_or(raw), format);
     let halted = matches!(
         cls.action,
         android_execution_kernel::purchase::TriageAction::HaltHumanRequired

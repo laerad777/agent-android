@@ -4,6 +4,7 @@ use std::io::Read;
 
 use agent_android_core::safety_wiring::{parse_ax_tree_json, run_screen_diff, run_screen_guard};
 use agent_android_core::{CoreError, CoreResult};
+use agent_android_protocol::{AxParseOptions, parse_uiautomator_dump_with_options};
 use agent_android_screen_diff::{AxTreeNode, NodeData};
 use android_core_platform::Redactor;
 use clap::Subcommand;
@@ -89,40 +90,41 @@ fn parse_ax_input(raw: &str, format: &str) -> CoreResult<AxTreeNode> {
         })?;
         return parse_ax_tree_json(&val);
     }
-    // Lightweight synthetic XML attribute extractor for `<node ... />` dumps.
-    let mut children = Vec::new();
-    for part in trimmed.split("<node") {
-        let chunk = part.trim();
-        if chunk.is_empty() || chunk.starts_with("<?") || chunk.starts_with("<hierarchy") {
-            continue;
-        }
-        let mut data = NodeData::default();
-        if let Some(t) = extract_xml_attr(chunk, "text") {
-            data.text = t;
-        }
-        if let Some(d) = extract_xml_attr(chunk, "content-desc") {
-            data.content_desc = d;
-        }
-        if let Some(r) = extract_xml_attr(chunk, "resource-id") {
-            data.resource_id = r;
-        }
-        if let Some(c) = extract_xml_attr(chunk, "class") {
-            data.class_name = c;
-        }
-        if let Some(p) = extract_xml_attr(chunk, "package") {
-            data.package = p;
-        }
-        children.push(AxTreeNode::new(data));
+    // Every node counts here, drawn or not: a guard must not skip what it cannot place.
+    let opts = AxParseOptions {
+        interactive_only: false,
+        include_empty: true,
+        include_ime: true,
+    };
+    let dump = if trimmed.contains("<hierarchy") {
+        parse_uiautomator_dump_with_options(trimmed, opts)
+    } else {
+        parse_uiautomator_dump_with_options(&format!("<hierarchy>{trimmed}</hierarchy>"), opts)
     }
+    .map_err(|e| CoreError::coded("INVALID_PARAMS", format!("Invalid AX XML: {e}")))?;
+    let children = dump
+        .nodes
+        .into_iter()
+        .map(|node| {
+            // The label repeats the text or description unless it comes from a hint.
+            let repeats = node.label == node.text || node.label == node.content_desc;
+            AxTreeNode::new(NodeData {
+                label: if repeats { String::new() } else { node.label },
+                text: node.text,
+                content_desc: node.content_desc,
+                resource_id: node.resource_id,
+                class_name: node.class_name,
+                package: node.package,
+                password: node.password,
+                clickable: node.clickable,
+                enabled: node.enabled,
+                checked: node.checked,
+                selected: node.selected,
+                ..NodeData::default()
+            })
+        })
+        .collect();
     Ok(AxTreeNode::new(NodeData::default()).with_children(children))
-}
-
-fn extract_xml_attr(chunk: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = chunk.find(&needle)? + needle.len();
-    let rest = &chunk[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
 }
 
 pub fn run_screen(cmd: &ScreenCommand) -> CoreResult<Value> {

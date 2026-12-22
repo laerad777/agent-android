@@ -480,6 +480,7 @@ struct NodePiece<'a> {
     resource_id: Option<&'a str>,
     checked: bool,
     selected: bool,
+    password: bool,
 }
 
 fn parse_xml_tag<'a>(tag: &'a str) -> NodePiece<'a> {
@@ -532,6 +533,9 @@ fn parse_xml_tag<'a>(tag: &'a str) -> NodePiece<'a> {
             }
             "selected" => {
                 piece.selected = value.eq_ignore_ascii_case("true") || value == "1";
+            }
+            "password" => {
+                piece.password = value.eq_ignore_ascii_case("true") || value == "1";
             }
             _ => {}
         }
@@ -951,6 +955,9 @@ impl<'a> Scanner<'a> {
 
     /// Consume one node. Returns `Some(halt)` immediately on auth screens.
     fn consume(&mut self, node: NodePiece<'a>) -> Option<UiClassification<'a>> {
+        if node.password {
+            return Some(halt_classification("password"));
+        }
         let text_scan = self.scan_text(node.text);
         if let Some(signal) = text_scan.auth {
             return Some(halt_classification(signal));

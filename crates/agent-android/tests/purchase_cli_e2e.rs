@@ -310,3 +310,29 @@ fn a_preflight_that_writes_no_ledger_does_not_claim_a_reservation() {
     assert!(!reply["detail"].as_str().unwrap().contains("line reserved"), "{reply}");
     assert!(!ledger.exists());
 }
+
+#[test]
+fn classify_ui_halts_on_password_fields_and_encoded_text() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("ui.xml");
+    let classify = |node: &str| {
+        std::fs::write(&file, format!("<hierarchy><node {node}/></hierarchy>")).unwrap();
+        let out = Command::new(cli_bin())
+            .env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+            .args(["purchase", "classify-ui", "--strict-exit", "--file", file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        out.status.code()
+    };
+    for halted in [
+        r#"text="" password="true""#,
+        r#"text="인증번호 입력""#,
+        r#"text="&#51064;&#51613;&#48264;&#54840; 입력""#,
+        r#"text="&#xC778;&#xC99D;&#xBC88;&#xD638; 입력""#,
+    ] {
+        assert_eq!(classify(halted), Some(3), "{halted}");
+    }
+    for plain in [r#"text="장바구니" password="false""#, r#"text="1 &#60; 2 &#999999999; &#""#] {
+        assert_eq!(classify(plain), Some(0), "{plain}");
+    }
+}
