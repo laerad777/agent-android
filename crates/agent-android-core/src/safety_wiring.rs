@@ -1107,24 +1107,41 @@ pub fn run_purchase_preflight(
     restrict_paths: bool,
 ) -> CoreResult<Value> {
     let redactor = Redactor::new();
-    if let Some(t) = table
-        && let Some(model) = model_name
-    {
-        let expected_won = t.target_amount(Some(model));
-        if expected_won != req.amount.target_amount_won {
-            return Ok(json!({
+    let model = model_name.map(str::trim).filter(|m| !m.is_empty());
+    let mut settlement = Value::Null;
+    if let Some(t) = table {
+        let blocked = |code: &str, detail: String| {
+            Ok(json!({
                 "ok": false,
                 "allowed": false,
-                "code": "BLOCK_SETTLEMENT_MISMATCH",
+                "code": code,
                 "gate": "settlement_table",
-                "detail": redactor.redact(&format!(
-                    "target_amount_won {} does not match settlement table {} for model {}",
-                    req.amount.target_amount_won, expected_won, model
-                )),
+                "detail": redactor.redact(&detail),
                 "dry_run": dry_run,
                 "redacted": true,
-            }));
+            }))
+        };
+        if model.is_none() && !t.corrections.is_empty() {
+            return blocked(
+                "BLOCK_SETTLEMENT_MODEL_REQUIRED",
+                "the settlement table lists amounts per model; name the model".to_string(),
+            );
         }
+        let listed = model.and_then(|m| t.correction(m));
+        let expected_won = listed.unwrap_or(t.base_amount_won);
+        let basis = if listed.is_some() { "model" } else { "base" };
+        if expected_won != req.amount.target_amount_won {
+            return blocked(
+                "BLOCK_SETTLEMENT_MISMATCH",
+                format!(
+                    "target_amount_won {} does not match settlement table {} ({basis} amount, model {})",
+                    req.amount.target_amount_won,
+                    expected_won,
+                    model.unwrap_or("not given"),
+                ),
+            );
+        }
+        settlement = json!({ "amount_won": expected_won.to_string(), "basis": basis });
     }
 
     let effective_ledger_path = if let Some(path) = ledger_path {
@@ -1189,6 +1206,7 @@ pub fn run_purchase_preflight(
         "gate": format!("{:?}", decision.gate),
         "detail": redactor.redact(detail),
         "line_reserved": decision.allowed && reserves,
+        "settlement": settlement,
         "dry_run": dry_run,
         "redacted": true,
     }))

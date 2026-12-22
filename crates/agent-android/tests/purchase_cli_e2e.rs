@@ -336,3 +336,56 @@ fn classify_ui_halts_on_password_fields_and_encoded_text() {
         assert_eq!(classify(plain), Some(0), "{plain}");
     }
 }
+
+#[test]
+fn the_settlement_table_is_checked_whenever_it_is_given() {
+    let tmp = TempDir::new().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let per_model = write("models.txt", "기본금액 : 1,000\nS26 Ultra : 1,500\n");
+    let base_only = write("base.txt", "기본금액 : 1,000\n");
+    let preflight = |sheet: &str, won: &str, model: Option<&str>| {
+        let mut cmd = Command::new(cli_bin());
+        cmd.env("AGENT_ANDROID_RUNTIME_DIR", tmp.path())
+            .args(["purchase", "preflight", "--target-won", won, "--ui-pay-won", won])
+            .args(["--buyer-id", "owner", "--device-serial", "S21-SYNTH", "--safe-number-checked"])
+            .args(["--card-last4", "9905", "--card-label", "현대카드"])
+            .args(["--selected-option", "Black", "--expected-option", "Black"])
+            .args(["--campaign-id", "camp-287", "--sku-option", "sku-black"])
+            .args(["--settlement-file", sheet]);
+        if let Some(model) = model {
+            cmd.args(["--model", model]);
+        }
+        let out = cmd.output().unwrap();
+        (out.status.code(), serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+
+    for (sheet, won, model, basis) in [
+        (&per_model, "1500", Some("S26 Ultra"), "model"),
+        (&per_model, "1500", Some("s26 ultra"), "model"),
+        (&per_model, "1500", Some("S26ULTRA"), "model"),
+        (&per_model, "1000", Some("S26"), "base"),
+        (&base_only, "1000", None, "base"),
+    ] {
+        let (status, reply) = preflight(sheet, won, model);
+        assert_eq!(status, Some(0), "{won} {model:?}: {reply}");
+        assert_eq!(reply["settlement"]["basis"], basis, "{won} {model:?}: {reply}");
+        assert_eq!(reply["settlement"]["amount_won"], won);
+    }
+    for (sheet, won, model, code) in [
+        (&base_only, "500", None, "BLOCK_SETTLEMENT_MISMATCH"),
+        (&base_only, "1001", None, "BLOCK_SETTLEMENT_MISMATCH"),
+        (&per_model, "1499", Some("S26 Ultra"), "BLOCK_SETTLEMENT_MISMATCH"),
+        (&per_model, "1000", Some("s26 ultra"), "BLOCK_SETTLEMENT_MISMATCH"),
+        (&per_model, "1500", Some("S26"), "BLOCK_SETTLEMENT_MISMATCH"),
+        (&per_model, "1000", None, "BLOCK_SETTLEMENT_MODEL_REQUIRED"),
+        (&per_model, "1500", Some(" "), "BLOCK_SETTLEMENT_MODEL_REQUIRED"),
+    ] {
+        let (status, reply) = preflight(sheet, won, model);
+        assert_eq!(status, Some(3), "{won} {model:?}: {reply}");
+        assert!(reply.to_string().contains(code), "{won} {model:?}: {reply}");
+    }
+}
