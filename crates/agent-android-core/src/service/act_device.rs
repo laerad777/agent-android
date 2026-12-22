@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_KIND_TOUCH, InputFastEvent,
+    AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_TOUCH, InputFastEvent,
     LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
     ascii_to_hid_chord, discover_usb_aoa_devices, encode_aoa_keyboard_report,
     encode_aoa_mouse_report, resolve_key_spec,
@@ -19,6 +19,7 @@ use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLock
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::policy::{
     BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad, inspect_tap_risk_with_packages,
+    inspect_untargeted_press_risk,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::quarantine::HIDInputQuarantine;
@@ -1740,6 +1741,12 @@ impl AndroidClient {
                 let launcher_guard = BlockedAppTapGuard::from_policy(&self.policy);
                 let primary_fg = fg_pkgs.first().cloned();
                 let mut best_prio = 0u8;
+                if events
+                    .iter()
+                    .any(|e| e.kind == INPUT_FAST_KIND_KEY && is_press_keycode(e.pointer_id))
+                {
+                    tap_risk = inspect_untargeted_press_risk(&nodes, true);
+                }
                 for ev in events {
                     if ev.kind == INPUT_FAST_KIND_TOUCH {
                         let px = ev.x.round() as i32;
@@ -2112,6 +2119,10 @@ impl AndroidClient {
                         }
                     }
                     tap_risk = r;
+                } else if act == "mouse" && buttons != 0 {
+                    tap_risk = inspect_untargeted_press_risk(&nodes, false);
+                } else if act == "key" && text_or_key.is_some_and(keys_press_focus) {
+                    tap_risk = inspect_untargeted_press_risk(&nodes, true);
                 }
             }
 
@@ -2809,8 +2820,17 @@ mod tests {
         assert_eq!(key_res["ok"], true);
         assert_eq!(key_res["pool_reused"], true);
 
+        // The default mock page has a PIN field the pointer could be resting on.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let blind_click = client.otg_op("mouse", None, 4, -2, 1, None).await;
+        assert_eq!(blind_click.unwrap_err().code(), "APPROVAL_REQUIRED");
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy><node text="Home" class="android.widget.TextView" bounds="[0,0][1080,2400]"/></hierarchy>"#
+                .into(),
+        );
         tokio::time::sleep(Duration::from_millis(60)).await;
         let mouse_res = client.otg_op("mouse", None, 4, -2, 1, None).await.unwrap();
+        mock.state.lock().unwrap().custom_ax_xml = None;
         assert_eq!(mouse_res["ok"], true);
         assert_eq!(mouse_res["pool_reused"], true);
 

@@ -533,6 +533,12 @@ fn find_activity_keyword(activity_norm: &str) -> Option<Keyword> {
     })
 }
 
+/// Find the payment, credential or verification keyword in a single piece of
+/// screen text, if any. This is the text check of [`evaluate_screen_safety`].
+pub fn match_sensitive_text(text: &str) -> Option<Keyword> {
+    find_text_keyword(text)
+}
+
 /// Scan the text as shown, then the readings an attacker or an identifier could
 /// hide a keyword behind: in-word symbols (`p@y`) and camelCase (`btnFaceId`).
 fn find_text_keyword(text: &str) -> Option<Keyword> {

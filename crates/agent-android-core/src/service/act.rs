@@ -17,7 +17,7 @@ use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, TapRisk, detect_hidden_secure_keypad,
-    inspect_tap_risk_with_packages, match_financial_action_label,
+    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, match_financial_action_label,
     match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
@@ -644,7 +644,7 @@ impl AndroidClient {
         // Inspect AX container/child scope BEFORE policy check so even unlabeled icons or raw `(x, y)`
         // taps, `set_slider`, `multi_touch`, and `uhid_mouse` over irreversible ("Factory reset"),
         // financial ("송금"/"Transfer"), or <15%-area sensitive overlays feed the monotonic risk ladder!
-        let (tap_risk, scope_packages): (Option<TapRisk>, Vec<String>) = if act_name
+        let (mut tap_risk, scope_packages): (Option<TapRisk>, Vec<String>) = if act_name
             == "multi_touch"
         {
             let mut best_risk: Option<TapRisk> = None;
@@ -685,6 +685,9 @@ impl AndroidClient {
         } else {
             (None, Vec::new())
         };
+        if tap_risk.is_none() {
+            tap_risk = self.indirect_press_risk(&act_name, req, serial_opt).await;
+        }
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -747,16 +750,7 @@ impl AndroidClient {
                 policy_res = Err(danger_err);
             }
         }
-        let tap_risk_triggered = matches!(
-            act_name.as_str(),
-            "tap"
-                | "double_tap"
-                | "long_press"
-                | "fill"
-                | "set_slider"
-                | "multi_touch"
-                | "uhid_mouse"
-        ) && tap_risk.is_some();
+        let tap_risk_triggered = tap_risk.is_some();
         // Additionally enforce AX container/child scope & Settings toggles when `!effective_confirm`
         if policy_res.is_ok()
             && matches!(self.policy.approval_mode, ApprovalPolicyMode::ConfirmFlag)
@@ -1548,21 +1542,7 @@ impl AndroidClient {
                     .await
             }
             "uhid_mouse" => {
-                let buttons = req.buttons.unwrap_or_else(|| {
-                    match req
-                        .button
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("left") => HID_MOUSE_BTN_LEFT,
-                        Some("right") => HID_MOUSE_BTN_RIGHT,
-                        Some("middle") => HID_MOUSE_BTN_MIDDLE,
-                        Some("back") => HID_MOUSE_BTN_BACK,
-                        Some("forward") => HID_MOUSE_BTN_FORWARD,
-                        _ => 0,
-                    }
-                });
+                let buttons = mouse_buttons(req);
                 let dx = req.dx.unwrap_or(0).clamp(-127, 127) as i8;
                 let dy = req.dy.unwrap_or(0).clamp(-127, 127) as i8;
                 let wheel = req.wheel.unwrap_or(0).clamp(-127, 127) as i8;
@@ -2004,6 +1984,56 @@ impl AndroidClient {
                 Err(err)
             }
         }
+    }
+
+    /// Risk of actions that press a control without naming it: a swipe that never leaves one button,
+    /// a mouse button at the current pointer position, and ENTER / SPACE / D-pad center on the
+    /// focused control.
+    async fn indirect_press_risk(
+        &self,
+        act_name: &str,
+        req: &AndroidAction,
+        serial: Option<&str>,
+    ) -> Option<TapRisk> {
+        let swipe = if matches!(act_name, "swipe" | "drag") {
+            let geom = self
+                .backend
+                .get_geometry(serial, req.display_id)
+                .await
+                .ok()?;
+            Some(level_swipe_endpoints(req, geom)?)
+        } else {
+            None
+        };
+        let by_mouse = act_name == "uhid_mouse" && mouse_buttons(req) != 0;
+        if swipe.is_none() && !by_mouse && !presses_focused_control(act_name, req) {
+            return None;
+        }
+        let nodes = match self
+            .backend
+            .dump_ax_tree(
+                serial,
+                false,
+                false,
+                req.display_id,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+        {
+            Ok((ax, _)) if !ax.nodes.is_empty() => ax.nodes,
+            _ => self
+                .last_obs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|_| req.display_id.is_none())
+                .map(|o| o.ax_nodes.clone())?,
+        };
+        let Some((from, to)) = swipe else {
+            return inspect_untargeted_press_risk(&nodes, !by_mouse);
+        };
+        inspect_tap_risk_with_packages(&nodes, to.0, to.1, None).0?;
+        inspect_tap_risk_with_packages(&nodes, from.0, from.1, None).0
     }
 
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
@@ -2604,6 +2634,42 @@ impl AndroidClient {
     }
 }
 
+/// Endpoints of a swipe level enough to stay on one button. Steeper swipes scroll.
+fn level_swipe_endpoints(
+    req: &AndroidAction,
+    geom: ScreenGeometry,
+) -> Option<((i32, i32), (i32, i32))> {
+    let (x1, y1, x2, y2) =
+        if let (Some(a), Some(b), Some(c), Some(d)) = (req.x, req.y, req.x2, req.y2) {
+            let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel")).ok()?;
+            let ((x1, y1), _) = resolve_rotated_point(a, b, space, geom).ok()?;
+            let ((x2, y2), _) = resolve_rotated_point(c, d, space, geom).ok()?;
+            (x1, y1, x2, y2)
+        } else {
+            directional_swipe_coords(req.direction.as_deref()?, geom).ok()?
+        };
+    let is_level = i64::from(y1).abs_diff(i64::from(y2)) <= u64::from(geom.height) / 10;
+    is_level.then_some(((x1, y1), (x2, y2)))
+}
+
+fn mouse_buttons(req: &AndroidAction) -> u8 {
+    req.buttons.unwrap_or_else(|| {
+        match req
+            .button
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("left") => HID_MOUSE_BTN_LEFT,
+            Some("right") => HID_MOUSE_BTN_RIGHT,
+            Some("middle") => HID_MOUSE_BTN_MIDDLE,
+            Some("back") => HID_MOUSE_BTN_BACK,
+            Some("forward") => HID_MOUSE_BTN_FORWARD,
+            _ => 0,
+        }
+    })
+}
+
 fn slider_geometry_from_bounds(bounds: AxBounds) -> SliderGeometry {
     if bounds.width >= bounds.height {
         let inset = (bounds.width / 16).min(24);
@@ -2858,7 +2924,7 @@ fn action_kind_from_android_action(
         },
         "uhid_mouse" => {
             let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
-            if req.buttons.is_some_and(|b| b != 0) || req.button.is_some() {
+            if mouse_buttons(req) != 0 {
                 ActionKind::KeyPress {
                     key: format!("mouse_button:{dx}:{dy}"),
                 }

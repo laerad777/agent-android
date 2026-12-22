@@ -199,8 +199,13 @@ async fn production_act_batch_and_hid_otg_routes_enforce_action_guard_without_do
 #[tokio::test]
 async fn paging_and_backing_out_repeat_freely_while_repeated_clicks_stay_blocked() {
     let tmp = TempDir::new().unwrap();
+    let backend = Arc::new(MockAndroidBackend::new());
+    backend.state.lock().unwrap().custom_ax_xml = Some(
+        r#"<hierarchy><node text="Home" class="android.widget.TextView" bounds="[0,0][1080,2400]"/></hierarchy>"#
+            .to_string(),
+    );
     let client = AndroidClient::with_backend(
-        Arc::new(MockAndroidBackend::new()),
+        backend,
         Some("SYNTH-NAV-1".to_string()),
         true,
         true,

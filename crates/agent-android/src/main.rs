@@ -5368,6 +5368,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_presses_on_payment_and_auth_controls_need_approval() {
+        let press = |label: &'static str, args: &'static [&'static str]| async move {
+            let backend = Arc::new(agent_android_core::MockAndroidBackend::new());
+            {
+                let mut state = backend.state.lock().unwrap();
+                state.foreground_package = "com.example.shop".to_string();
+                state.custom_ax_xml = Some(format!(
+                    r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.shop" bounds="[0,0][1080,2400]">
+                    <node text="고객센터" class="android.widget.TextView" package="com.example.shop" bounds="[40,2200][1040,2300]"/>
+                    <node text="{label}" class="android.widget.Button" package="com.example.shop" clickable="true" enabled="true" focused="true" bounds="[40,900][1040,1100]"/>
+                    </node></hierarchy>"#
+                ));
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let client = Arc::new(AndroidClient::with_backend(
+                backend.clone(),
+                Some("SYNTH-CLI-1".to_string()),
+                true,
+                true,
+                false,
+                None,
+                tmp.path().to_path_buf(),
+            ));
+            let mut argv = vec!["agent-android", "--mock", "--no-daemon", "--allow-control"];
+            argv.extend_from_slice(args);
+            let cli = parse_cli(argv).unwrap();
+            let result = dispatch_command(client, &cli, None).await;
+            let sent = backend.state.lock().unwrap().action_log.len();
+            (result, sent)
+        };
+        let presses: &[&[&str]] = &[
+            &["tap", "540", "1000"],
+            &["tap", "--long", "540", "1000"],
+            &["tap", "--double", "540", "1000"],
+            &["act", "tap", "--x", "540", "--y", "1000", "--label", "닫기"],
+            &["swipe", "100", "1000", "1000", "1000"],
+            &["key", "enter"],
+            &["key", "space"],
+            &["otg", "tap", "--x", "16383", "--y", "13653"],
+            &["otg", "mouse", "--buttons", "1"],
+            &["otg", "key", "--text", "ENTER"],
+        ];
+        for args in presses.iter().copied() {
+            for label in ["Checkout", "입금", "Face ID", "2FA", "구매하기"] {
+                let (result, sent) = press(label, args).await;
+                let err = result.expect_err(label);
+                assert_eq!(err.code(), "APPROVAL_REQUIRED", "{label} {args:?}: {err}");
+                assert_eq!(sent, 0, "{label} {args:?}");
+            }
+            let (result, _) = press("장바구니", args).await;
+            assert!(result.is_ok(), "{args:?}: {result:?}");
+        }
+        let (approved, sent) = press("Checkout", &["tap", "540", "1000", "--confirm-risky"]).await;
+        assert!(approved.is_ok(), "{approved:?}");
+        assert_eq!(sent, 1);
+    }
+
+    #[tokio::test]
     async fn v030_offline_mock_dispatch_display_power_qa_setup_and_find_visual_method() {
         let tmp = tempfile::tempdir().unwrap();
         let rt = tmp.path().to_str().unwrap();

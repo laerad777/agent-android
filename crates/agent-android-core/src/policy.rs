@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use agent_android_protocol::AxNode;
+use android_core_platform::{fold_confusables, match_sensitive_text, rejoin_spaced_letters};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -131,13 +132,47 @@ pub fn is_safe_label(raw: &str) -> bool {
     re.is_match(&norm)
 }
 
+/// Area below which a node counts as a control rather than a page section. Dumps often leave out
+/// the empty root containers, so the screen size is taken from how far the nodes reach.
+fn small_control_limit(nodes: &[AxNode]) -> f64 {
+    let reach = |edge: fn(&AxNode) -> i32| nodes.iter().map(edge).max().unwrap_or(0).max(1);
+    let width = reach(|n| n.bounds.x2());
+    let height = reach(|n| n.bounds.y2());
+    f64::from(width) * f64::from(height) * TAP_SCOPE_MAX_AREA_RATIO
+}
+
+/// Run a label matcher on the text as shown and, failing that, on the readings a disguised label
+/// hides behind: decomposed or look-alike letters, and words spelled one letter at a time.
+fn match_any_reading(raw: &str, matcher: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let norm = normalize_for_matching(raw);
+    if let Some(hit) = matcher(norm.trim()) {
+        return Some(hit);
+    }
+    let folded = fold_confusables(raw);
+    if !folded.eq_ignore_ascii_case(&norm)
+        && let Some(hit) = matcher(folded.trim())
+    {
+        return Some(hit);
+    }
+    matcher(&rejoin_spaced_letters(&folded))
+}
+
 /// Match a button/control label against Korean & English risky action patterns (payment, transfer,
 /// send, delete, call, install, permission allow, subscription/free-trial upsells, voice/microphone).
 ///
-/// Applies NFKC + zero-width stripping, honors `is_safe_label`, and ignores body-length strings (>40 chars).
+/// Payment, transfer and authentication wording shared with the screen policy (`Checkout`, `입금`,
+/// `Face ID`, `2FA`, ...) counts as well. Honors `is_safe_label` and ignores body-length strings.
 pub fn match_risky_label(raw: &str) -> Option<String> {
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_any_reading(raw, match_risky_reading).or_else(|| {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() > RISKY_LABEL_MAX_CHARS || is_safe_label(trimmed) {
+            return None;
+        }
+        match_sensitive_text(trimmed).map(|keyword| keyword.name.to_string())
+    })
+}
+
+fn match_risky_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > RISKY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -178,8 +213,10 @@ pub fn match_risky_label(raw: &str) -> Option<String> {
 /// format storage). These map to `RiskCategory::IrreversibleDestructive` whose ceiling is `Block`
 /// and are ALWAYS refused (`IRREVERSIBLE_ACTION_BLOCKED`), even when `confirm_risky = true`.
 pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_any_reading(raw, match_irreversible_reading)
+}
+
+fn match_irreversible_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -214,8 +251,10 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
 /// and Korean equivalents) that monotonically escalate to non-bypassable `Block` inside a
 /// sensitive financial/banking/wallet package even when `strict_block = false` and `confirm_risky = true`.
 pub fn match_financial_action_label(raw: &str) -> Option<String> {
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_any_reading(raw, match_financial_reading).or_else(|| match_risky_label(raw))
+}
+
+fn match_financial_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -243,7 +282,7 @@ pub fn match_financial_action_label(raw: &str) -> Option<String> {
     if let Some(caps) = en_re.captures(trimmed) {
         return caps.get(1).map(|m| m.as_str().to_string());
     }
-    match_risky_label(trimmed)
+    None
 }
 
 /// Risk finding discovered by inspecting the AX container/child scope around a tap target
@@ -278,11 +317,11 @@ fn node_contains_point_with_margin(node: &AxNode, x: i32, y: i32, margin: i32) -
 }
 
 fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
-    if let Some(kw) = match_irreversible_destructive_label(raw) {
-        return Some(kw);
-    }
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_irreversible_destructive_label(raw)
+        .or_else(|| match_any_reading(raw, match_payment_button_reading))
+}
+
+fn match_payment_button_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -292,7 +331,7 @@ fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
     static PAY_RE: OnceLock<Regex> = OnceLock::new();
     let re = PAY_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:결제|송금|이체|출금|정기\s?결제|(?:^|[^A-Za-z0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|purchase|buy\s+now|checkout|transfer)(?:$|[^A-Za-z0-9]))",
+            r"(?i)(?:결제|송금|이체|출금|입금하기|충전하기|구매하기|주문하기|바로\s?구매|(?:^|[^A-Za-z0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|send\s+money|withdraw|purchase|buy\s+now|checkout|transfer)(?:$|[^A-Za-z0-9]))",
         )
     });
     re.find(trimmed).map(|m| m.as_str().trim().to_string())
@@ -391,13 +430,7 @@ pub fn inspect_tap_risk_with_packages(
     if nodes.is_empty() && target.is_none() {
         return (None, Vec::new());
     }
-    let max_area = nodes
-        .iter()
-        .map(|n| n.bounds.area())
-        .max()
-        .unwrap_or(1)
-        .max(1) as f64;
-    let small_limit = max_area * TAP_SCOPE_MAX_AREA_RATIO;
+    let small_limit = small_control_limit(nodes);
 
     let mut scope: Vec<&AxNode> = Vec::new();
     let mut scope_packages: Vec<String> = Vec::new();
@@ -466,8 +499,14 @@ pub fn inspect_tap_risk_with_packages(
                 .iter()
                 .filter(|k| !k.text.is_empty() || !k.content_desc.is_empty())
                 .count();
-            if text_kid_count <= 2 {
-                for k in kids {
+            // A card with many texts is mostly content, but tapping anywhere on it still
+            // presses the payment button it spells out.
+            for k in kids {
+                let is_button_text = text_kid_count <= 2
+                    || [&k.text, &k.content_desc, &k.label]
+                        .into_iter()
+                        .any(|s| is_high_severity_payment_or_irreversible(s).is_some());
+                if is_button_text {
                     push_pkg(&k.package);
                     if !scope.iter().any(|s| std::ptr::eq(*s, k)) {
                         scope.push(k);
@@ -503,9 +542,12 @@ pub fn inspect_tap_risk_with_packages(
         }
         if !m.resource_id.is_empty() {
             let tokens = split_resource_id_tokens(&m.resource_id);
+            let id_name = m.resource_id.rsplit('/').next().unwrap_or_default();
             if let Some(tok) = tokens
                 .iter()
-                .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(&t.as_str()))
+                .map(String::as_str)
+                .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(t))
+                .or_else(|| match_sensitive_text(id_name).map(|keyword| keyword.name))
             {
                 return (
                     Some(TapRisk {
@@ -584,6 +626,36 @@ pub fn inspect_tap_risk(
     target: Option<&AxNode>,
 ) -> Option<TapRisk> {
     inspect_tap_risk_with_packages(nodes, x, y, target).0
+}
+
+/// Inspect a press whose landing point the caller does not control: a mouse button at the current
+/// pointer position, or ENTER / SPACE / D-pad center on whatever holds the focus.
+///
+/// With `by_focus`, a small focused control answers for itself. Otherwise any payment, transfer,
+/// authentication or irreversible control on screen could be the one pressed.
+pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option<TapRisk> {
+    if by_focus && let Some(focused) = nodes.iter().find(|n| n.focused) {
+        if (focused.bounds.area() as f64) < small_control_limit(nodes) {
+            let (x, y) = focused.center();
+            return inspect_tap_risk_with_packages(nodes, x, y, Some(focused)).0;
+        }
+    }
+    nodes.iter().find_map(|n| {
+        [&n.text, &n.content_desc, &n.label].into_iter().find_map(|s| {
+            let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
+            let matched = is_high_severity_payment_or_irreversible(s).or_else(|| {
+                short
+                    .then(|| match_sensitive_text(s))
+                    .flatten()
+                    .map(|keyword| keyword.name.to_string())
+            })?;
+            Some(TapRisk {
+                kind: "risky_label",
+                matched,
+                package: (!n.package.is_empty()).then(|| n.package.clone()),
+            })
+        })
+    })
 }
 
 const READ_ONLY_ACTIONS: &[&str] = &[
