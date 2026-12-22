@@ -7316,6 +7316,7 @@ impl AndroidBackend for MockAndroidBackend {
             "action": "send_input_fast",
             "transport": "mock_input_fast",
             "event_count": events.len(),
+            "events": events.iter().map(|e| json!([e.kind, e.action])).collect::<Vec<_>>(),
         }));
         Ok(())
     }

@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_TOUCH, InputFastEvent,
-    LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
+    AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN,
+    INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
+    InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
     ascii_to_hid_chord, discover_usb_aoa_devices, encode_aoa_keyboard_report,
     encode_aoa_mouse_report, resolve_key_spec,
 };
@@ -1688,6 +1689,19 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
+        if !events.is_empty() && events.iter().all(is_input_release) {
+            let res = self.release_input_fast(events, target_opt).await;
+            self.finish_mutation_for_serial(
+                "send_input_fast",
+                Some(format!("release:{}", events.len())),
+                None,
+                serial,
+                control_epoch,
+                started,
+                &res,
+            );
+            return res;
+        }
         let res = async {
             self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
             self.effective_check_admitted(session_key)?;
@@ -1858,21 +1872,25 @@ impl AndroidClient {
             if !self.policy.strict_block && !guard_screen.package.trim().is_empty() {
                 guard_screen.package = "com.android.policy_exempt".to_string();
             }
-            let guard_action = if let Some(ev) = events.first() {
-                if ev.kind == INPUT_FAST_KIND_TOUCH {
+            // Only a touch or key going down starts a press; moves belong to the press before them.
+            if let Some(down) = events.iter().find(|e| is_input_down(e)) {
+                let guard_action = if down.kind == INPUT_FAST_KIND_TOUCH {
                     android_execution_kernel::replay::ActionKind::Tap {
-                        x: ev.x.round() as i32,
-                        y: ev.y.round() as i32,
+                        x: (down.x.round() as i32).max(0),
+                        y: (down.y.round() as i32).max(0),
                     }
                 } else {
                     android_execution_kernel::replay::ActionKind::KeyPress {
-                        key: format!("input_fast:n={}", events.len()),
+                        key: format!("input_fast:{}", down.pointer_id),
                     }
-                }
-            } else {
-                android_execution_kernel::replay::ActionKind::KeyPress { key: String::new() }
-            };
-            self.fence_device_action_auto(&guard_serial, guard_action, 0, &guard_screen)?;
+                };
+                self.fence_device_action_auto(
+                    &guard_serial,
+                    guard_action,
+                    input_events_detail(events),
+                    &guard_screen,
+                )?;
+            }
             let send_res = self
                 .backend
                 .send_input_fast_events(events, target_opt)
@@ -1907,6 +1925,22 @@ impl AndroidClient {
             }))
         }
         .await;
+        if res.as_ref().is_err_and(|err| err.outcome() == Outcome::NotSent) {
+            // The gesture is refused, but a finger that is already down must come up. CANCEL lifts
+            // it without completing the gesture.
+            let releases: Vec<InputFastEvent> = events
+                .iter()
+                .filter(|e| is_input_release(e))
+                .cloned()
+                .map(|mut ev| {
+                    ev.action = INPUT_FAST_ACTION_CANCEL;
+                    ev
+                })
+                .collect();
+            if !releases.is_empty() && ends_earlier_press(events) {
+                let _ = self.release_input_fast(&releases, target_opt).await;
+            }
+        }
         self.finish_mutation_for_serial(
             "send_input_fast",
             Some(format!("events:{}", events.len())),
@@ -1917,6 +1951,40 @@ impl AndroidClient {
             &res,
         );
         res
+    }
+
+    /// Lift fingers and keys. Nothing but read-only mode stops this: refusing it (pause, E-STOP,
+    /// lease, rate limit, approval, repeat guard) would leave the device pressed.
+    async fn release_input_fast(
+        &self,
+        events: &[InputFastEvent],
+        target: Option<&str>,
+    ) -> CoreResult<Value> {
+        if !self.policy.allow_control {
+            self.enforce_control_enabled_and_not_paused("send_input_fast")?;
+        }
+        let mut out = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "action": "send_input_fast",
+            "event_count": events.len(),
+        });
+        let sent = if self.policy.dry_run {
+            out["dry_run"] = Value::Bool(true);
+            Ok(())
+        } else {
+            out["transport"] = json!("helper_input_fast");
+            self.backend.send_input_fast_events(events, target).await
+        };
+        let error = sent.as_ref().err();
+        self.policy.record_audit(
+            "send_input_fast",
+            &json!({ "event_count": events.len(), "release": true }),
+            error.map_or(Outcome::Done, CoreError::outcome).as_str(),
+            error.is_none(),
+            error.map(CoreError::code),
+        );
+        sent.map(|()| out)
     }
 
     /// USB AOAv2 OTG HID probe (`"probe"`, read-only) and keyboard/mouse input (`"key" | "mouse"`).
@@ -2730,6 +2798,41 @@ impl AndroidClient {
             ))
         }
     }
+}
+
+/// UP and CANCEL of a touch or key, and RELEASE_ALL.
+fn is_input_release(ev: &InputFastEvent) -> bool {
+    ev.kind == INPUT_FAST_KIND_RELEASE_ALL
+        || (matches!(ev.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
+            && matches!(ev.action, INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL))
+}
+
+fn is_input_down(ev: &InputFastEvent) -> bool {
+    matches!(ev.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
+        && ev.action == INPUT_FAST_ACTION_DOWN
+}
+
+/// Whether the batch lifts something it did not press itself.
+fn ends_earlier_press(events: &[InputFastEvent]) -> bool {
+    let mut pressed: Vec<(u8, i32)> = Vec::new();
+    events.iter().any(|ev| {
+        if is_input_down(ev) {
+            pressed.push((ev.kind, ev.pointer_id));
+        }
+        ev.kind == INPUT_FAST_KIND_RELEASE_ALL
+            || (is_input_release(ev) && !pressed.contains(&(ev.kind, ev.pointer_id)))
+    })
+}
+
+fn input_events_detail(events: &[InputFastEvent]) -> u64 {
+    let mut bytes = Vec::with_capacity(events.len() * 18);
+    for ev in events {
+        bytes.extend_from_slice(&[ev.kind, ev.action]);
+        for field in [ev.pointer_id, ev.x.round() as i32, ev.y.round() as i32, ev.meta] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    super::fnv64_meta(&bytes)
 }
 
 fn execute_aoa_hid_action<T: AoaControlTransport>(

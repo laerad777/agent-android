@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_android_core::{AndroidAction, AndroidClient, CoreError, MockAndroidBackend};
-use agent_android_protocol::{TouchAction, TouchPlan, TouchPlanStep};
-use serde_json::Value;
+use agent_android_protocol::{InputFastEvent, TouchAction, TouchPlan, TouchPlanStep};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const SERIAL: &str = "SYNTH-GUARD-1";
 
 struct Device {
     client: AndroidClient,
+    backend: Arc<MockAndroidBackend>,
     _runtime: TempDir,
 }
 
@@ -38,6 +39,7 @@ fn device() -> Device {
     );
     Device {
         client,
+        backend,
         _runtime: runtime,
     }
 }
@@ -47,6 +49,27 @@ impl Device {
     async fn act(&self, request: &AndroidAction) -> Result<Value, CoreError> {
         tokio::time::sleep(Duration::from_millis(60)).await;
         self.client.act(request).await
+    }
+
+    /// Sends one event per call, as the mirror does.
+    async fn stream(&self, events: &[InputFastEvent]) {
+        for (index, event) in events.iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let result = self.client.send_input_fast(std::slice::from_ref(event), None, None, None).await;
+            assert!(result.is_ok(), "event #{index} {event:?}: {result:?}");
+        }
+    }
+
+    /// `[kind, action]` of every input event that reached the device.
+    fn delivered(&self) -> Vec<Value> {
+        let state = self.backend.state.lock().unwrap();
+        state
+            .action_log
+            .iter()
+            .filter_map(|entry| entry["events"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
     }
 }
 
@@ -156,4 +179,131 @@ async fn the_third_identical_press_text_or_key_still_stops() {
             }
         }
     }
+}
+
+const DOWN: u8 = 0;
+const MOVE: u8 = 1;
+const UP: u8 = 2;
+const CANCEL: u8 = 3;
+
+fn touch(action: u8, x: f32, y: f32) -> InputFastEvent {
+    InputFastEvent::touch(0, 0, action, x, y, 1.0, 0)
+}
+
+fn key(keycode: i32, action: u8) -> InputFastEvent {
+    InputFastEvent::key(0, keycode, action, 0, 0)
+}
+
+#[tokio::test]
+async fn streamed_gestures_and_typing_go_through_event_by_event() {
+    let drag = [
+        touch(DOWN, 300.0, 1500.0),
+        touch(MOVE, 300.0, 1200.0),
+        touch(MOVE, 300.0, 900.0),
+        touch(MOVE, 300.0, 900.0),
+        touch(MOVE, 300.0, 900.0),
+        touch(UP, 300.0, 900.0),
+    ];
+    let still = [touch(DOWN, 500.0, 900.0), touch(MOVE, 500.0, 900.0), touch(UP, 500.0, 900.0)];
+    let double_tap = [
+        touch(DOWN, 500.0, 900.0),
+        touch(UP, 500.0, 900.0),
+        touch(DOWN, 500.0, 900.0),
+        touch(UP, 500.0, 900.0),
+    ];
+    let typing = [
+        key(36, DOWN),
+        key(36, UP),
+        key(33, DOWN),
+        key(33, UP),
+        key(40, DOWN),
+        key(40, UP),
+        InputFastEvent::release_all(0, 0),
+    ];
+    for gesture in [&drag[..], &still[..], &double_tap[..], &typing[..]] {
+        let device = device();
+        device.stream(gesture).await;
+        assert_eq!(device.delivered().len(), gesture.len());
+    }
+}
+
+#[tokio::test]
+async fn releases_are_never_refused() {
+    let releases = [
+        touch(UP, 540.0, 1000.0),
+        touch(CANCEL, 540.0, 1000.0),
+        key(66, UP),
+        key(66, CANCEL),
+        InputFastEvent::release_all(0, 0),
+    ];
+    for release in releases {
+        for obstacle in ["repeat", "payment", "rate_limit", "finance_app", "paused", "estop", "lease"] {
+            let device = device();
+            let send = async || {
+                device
+                    .client
+                    .send_input_fast(std::slice::from_ref(&release), None, None, None)
+                    .await
+            };
+            match obstacle {
+                "repeat" => {
+                    for _ in 0..4 {
+                        send().await.unwrap();
+                    }
+                }
+                "payment" => {
+                    device.backend.state.lock().unwrap().custom_ax_xml = Some(
+                        r#"<hierarchy><node text="Checkout" class="android.widget.Button" clickable="true" focused="true" package="com.example.notes" bounds="[40,900][1040,1100]"/></hierarchy>"#
+                            .to_string(),
+                    );
+                }
+                "rate_limit" => device.stream(&[touch(DOWN, 10.0, 10.0)]).await,
+                "finance_app" => {
+                    device.backend.state.lock().unwrap().foreground_package =
+                        "com.kakaobank.channel".to_string();
+                }
+                "paused" => device.client.policy().pause(None),
+                "estop" => {
+                    device.client.estop_trigger(None, "test", None).await.unwrap();
+                }
+                "lease" => {
+                    device
+                        .client
+                        .control_lock_op("acquire", Some("other-session"), Some("other"), None, None, false)
+                        .await
+                        .unwrap();
+                }
+                other => unreachable!("{other}"),
+            }
+            let before = device.delivered().len();
+            let result = send().await;
+            assert!(result.is_ok(), "{release:?} / {obstacle}: {result:?}");
+            assert_eq!(
+                device.delivered()[before..],
+                [json!([release.kind, release.action])],
+                "{obstacle}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_batch_still_lifts_the_finger_pressed_before_it() {
+    let device = device();
+    device.stream(&[touch(DOWN, 500.0, 300.0)]).await;
+    device.backend.state.lock().unwrap().custom_ax_xml = Some(
+        r#"<hierarchy><node text="Checkout" class="android.widget.Button" clickable="true" package="com.example.notes" bounds="[40,900][1040,1100]"/></hierarchy>"#
+            .to_string(),
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let batch = [touch(MOVE, 540.0, 1000.0), touch(UP, 540.0, 1000.0)];
+    let err = device.client.send_input_fast(&batch, None, None, None).await.unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_REQUIRED");
+    assert_eq!(device.delivered(), [json!([1, DOWN]), json!([1, CANCEL])]);
+
+    // A whole tap that is refused never reaches the device at all.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let tap = [touch(DOWN, 540.0, 1000.0), touch(UP, 540.0, 1000.0)];
+    assert!(device.client.send_input_fast(&tap, None, None, None).await.is_err());
+    assert_eq!(device.delivered().len(), 2);
 }
