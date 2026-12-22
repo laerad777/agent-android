@@ -218,7 +218,8 @@ const AMBIGUOUS_KOREAN_STEMS: &[AmbiguousStem] = &[
             "암호화통신",
             "암호화연결",
         ],
-        benign_labels: &["암호화", "종단간암호화"],
+        // Only the whole label: "암호화 사용 안 함" gives protection up.
+        benign_labels: &["암호화", "종단간암호화", "암호화사용"],
     },
     AmbiguousStem {
         stem: "얼굴",

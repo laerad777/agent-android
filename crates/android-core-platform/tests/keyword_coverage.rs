@@ -371,3 +371,12 @@ fn registering_money_and_proving_identity_halt_but_looking_them_up_does_not() {
         assert!(verdict(label).is_allowed(), "{label}: {:?}", verdict(label));
     }
 }
+
+#[test]
+fn using_encryption_is_not_a_password() {
+    assert!(verdict("암호화 사용").is_allowed());
+    assert_kind(
+        &["암호화 사용 안 함", "암호화 사용 중지", "암호 화면", "암호 사용", "암호", "암호화 사용 암호 입력"],
+        SensitiveKind::Credential,
+    );
+}
