@@ -365,32 +365,35 @@ fn field_is_sensitive(s: &str) -> bool {
         "[redacted",
         "[private]",
         "redacted",
-        "password",
-        "passwd",
-        "passcode",
-        "pwd",
         "secure",
         "비밀번호",
         "비번",
         "인증번호",
         "암호",
     ];
-    if SUBSTRINGS.iter().any(|needle| lower.contains(needle)) {
-        return true;
-    }
-    words(s)
-        .iter()
-        .any(|w| matches!(w.as_str(), "pin" | "otp" | "passcode" | "pwd" | "passwd"))
+    SUBSTRINGS.iter().any(|needle| lower.contains(needle)) || names_credential(s)
 }
 
-/// `true` when the element's label, role, resource id or package/class-like fields suggest
-/// credential or otherwise private content (`[REDACTED`, `password`, `pwd`, `pin`/`otp`/`passcode`
-/// words, `secure`, ...). Case-insensitive; `pin`/`otp` match only as whole words (camelCase and
-/// `_`/`-`/`.`/`/` separated).
+fn names_credential(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    ["password", "passwd", "passcode", "pwd"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || words(s).iter().any(|w| matches!(w.as_str(), "pin" | "otp"))
+}
+
+/// `true` when the element's label, role or resource id suggests credential or otherwise private
+/// content (`[REDACTED`, `password`, `pwd`, `passcode`, `pin`/`otp` words, `secure`, ...), or its
+/// package names a credential app. Case-insensitive; `pin`/`otp` match only as whole words
+/// (camelCase and `_`/`-`/`.`/`/` separated).
+///
+/// `secure` does not count in a package: a match hides every label of the app, and ordinary apps
+/// carry the word too (Signal is `org.thoughtcrime.securesms`).
 pub fn is_sensitive_wireframe_element(el: &UiElement) -> bool {
     field_is_sensitive(&el.label)
         || field_is_sensitive(&el.role)
         || el.resource_id.as_deref().is_some_and(field_is_sensitive)
+        || el.package.as_deref().is_some_and(names_credential)
 }
 
 /// Pick the text and integer scale (3..=1) that fits an `inner_w x inner_h` box.
@@ -746,6 +749,49 @@ mod tests {
             render_ax_wireframe_png(&[r1], 300, 200, "").unwrap(),
             render_ax_wireframe_png(&[r2], 300, 200, "").unwrap()
         );
+    }
+
+    #[test]
+    fn credential_app_package_hides_the_label() {
+        let b = BBox::new(10, 60, 260, 70);
+        let from = |package: &str, label: &str| {
+            let mut e = el("@e1", label, "text", b);
+            e.package = Some(package.into());
+            e
+        };
+        let draw = |e: UiElement| render_ax_wireframe_png(&[e], 300, 200, "").unwrap();
+
+        for package in [
+            "com.onepassword.android",
+            "com.hihonor.remotepassword",
+            "com.wooribank.otp.smart",
+        ] {
+            assert!(
+                is_sensitive_wireframe_element(&from(package, "Amazon")),
+                "{package}"
+            );
+            assert_eq!(
+                draw(from(package, "Amazon")),
+                draw(from(package, PRIVATE_PLACEHOLDER)),
+                "{package}"
+            );
+        }
+
+        // Ordinary apps whose package merely contains `secure`, `pin` or `otp`.
+        for package in [
+            "org.thoughtcrime.securesms",
+            "com.coloros.securepay",
+            "com.pinterest",
+            "com.android.inputmethod.pinyin",
+            "com.agui.screenshotpolicy",
+            "com.kbstar.kbbank",
+            "com.coupang.mobile",
+        ] {
+            assert!(
+                !is_sensitive_wireframe_element(&from(package, "Amazon")),
+                "{package}"
+            );
+        }
     }
 
     #[test]
