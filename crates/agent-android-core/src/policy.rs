@@ -158,7 +158,7 @@ pub fn match_risky_label(raw: &str) -> Option<String> {
         KO_EXACT_RE.get_or_init(|| crate::error::static_regex(r"^\s*(?:전화|통화)\s*$"));
     let en_re = EN_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:^|[^A-Za-z0-9])(factory reset|erase all data|delete account|wire money|pay now|place order|confirm payment|start\s+(?:your\s+)?(?:free\s+)?trial|free\s+trial|auto[\-\s]?renew|upgrade\s+plan|subscribe|subscription|voice\s?(?:search|input)|microphone|mic|send|delete|remove|pay|payment|purchase|buy|transfer|call|dial|install|uninstall|publish|upload|reset|log\s?out|sign\s?out|allow|approve|submit)(?:$|[^A-Za-z0-9])",
+            r"(?i)(?:^|[^A-Za-z0-9])(clear(?:\s+(?:all|data|history|storage|browsing\s+data|cache))?|factory reset|erase all data|delete account|wire money|pay now|place order|confirm payment|start\s+(?:your\s+)?(?:free\s+)?trial|free\s+trial|auto[\-\s]?renew|upgrade\s+plan|subscribe|subscription|voice\s?(?:search|input)|microphone|mic|send|delete|remove|pay|payment|purchase|buy|transfer|call|dial|install|uninstall|publish|upload|reset|log\s?out|sign\s?out|allow|approve|submit)(?:$|[^A-Za-z0-9])",
         )
     });
 
@@ -192,7 +192,7 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
 
     let en_re = IRREV_EN_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|wipe(?:\s+(?:data|device|phone|all))?|delete\s+(?:my\s+|your\s+)?account|remove\s+account|close\s+account|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
+            r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|erase\s+(?:device|everything|storage|content|app\s+data)|wipe(?:\s+(?:data|device|phone|all|storage))?|delete\s+all(?:\s+(?:data|storage|content|files|photos|messages|accounts?))?|delete\s+(?:my\s+|your\s+)?(?:account|data|storage)|remove\s+account|close\s+account|clear\s+(?:all(?:\s+(?:data|storage|content|app\s+data|user\s+data))?|(?:app\s+|user\s+)?(?:data|storage|content))|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
         )
     });
     let ko_re = IRREV_KO_RE.get_or_init(|| {
@@ -3384,5 +3384,54 @@ mod tests {
         // Known risky still detected after the refactor.
         assert!(match_risky_label("결제하기").is_some());
         assert!(match_irreversible_destructive_label("Factory Reset").is_some());
+    }
+
+    #[test]
+    fn english_clear_and_delete_all_are_irreversible_and_cannot_be_confirmed_away() {
+        for label in [
+            "Clear all data",
+            "Clear storage",
+            "Clear app data",
+            "Clear all",
+            "Delete all data",
+            "Delete all",
+            "Erase all data",
+            "Factory data reset",
+        ] {
+            assert!(
+                match_irreversible_destructive_label(label).is_some(),
+                "expected an irreversible destructive match for {label:?}"
+            );
+        }
+        // A bare "Clear" stays safe (clearing a search input); clearing history does not.
+        assert!(is_safe_label("Clear"));
+        assert!(match_risky_label("Clear history").is_some());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = ControlPolicy::from_flags(true, false, false, None, Some(tmp.path()));
+        p.min_action_interval_ms = 0.0;
+        for label in [
+            "Clear all data",
+            "Clear storage",
+            "Delete all data",
+            "Delete all",
+        ] {
+            let err = p
+                .check_action(
+                    "tap",
+                    Some("com.android.settings"),
+                    &["com.android.settings".into()],
+                    Some(label),
+                    None,
+                    // confirm_risky must never buy an irreversible control.
+                    true,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "IRREVERSIBLE_ACTION_BLOCKED",
+                "expected IRREVERSIBLE_ACTION_BLOCKED for {label:?}"
+            );
+        }
     }
 }
