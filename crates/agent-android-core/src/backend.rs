@@ -396,7 +396,9 @@ pub fn parse_webview_cdp_dom_eval_json(
             let raw_lbl = if !label.is_empty() {
                 label.to_string()
             } else if !href.is_empty() {
-                href.to_string()
+                // An unlabeled link used to copy the raw `href` into `label`/`text`, leaking the
+                // query string and fragment that `target_url` had already stripped.
+                sanitize_cdp_target_url(&href)
             } else {
                 tag.clone()
             };
@@ -6657,6 +6659,9 @@ pub struct MockState {
     pub typed_text: String,
     pub toasts: Vec<String>,
     pub custom_ax_xml: Option<String>,
+    /// AX tree the mock serves once the soft keyboard is gone, so a test can model a layout that
+    /// changes when the IME is dismissed.
+    pub mock_ax_xml_after_keyboard_dismiss: Option<String>,
     pub mock_png_override: Option<Vec<u8>>,
     pub action_log: Vec<Value>,
     pub mock_content_rows: HashMap<String, Vec<String>>,
@@ -6702,6 +6707,7 @@ impl Default for MockState {
             typed_text: String::new(),
             toasts: Vec::new(),
             custom_ax_xml: None,
+            mock_ax_xml_after_keyboard_dismiss: None,
             mock_png_override: None,
             action_log: Vec::new(),
             mock_content_rows: HashMap::new(),
@@ -7019,7 +7025,14 @@ impl AndroidBackend for MockAndroidBackend {
                 "Mock AX dump failed",
             ));
         }
-        let xml_src = st.custom_ax_xml.as_deref().unwrap_or(MOCK_SETTINGS_XML);
+        let xml_src = if st.keyboard_shown {
+            st.custom_ax_xml.as_deref().unwrap_or(MOCK_SETTINGS_XML)
+        } else {
+            st.mock_ax_xml_after_keyboard_dismiss
+                .as_deref()
+                .or(st.custom_ax_xml.as_deref())
+                .unwrap_or(MOCK_SETTINGS_XML)
+        };
         let cdp_enabled = webview_cdp_enabled_by_env() || st.mock_webview_cdp_eval_json.is_some();
         let parsed = parse_uiautomator_dump(
             xml_src,
@@ -8602,4 +8615,21 @@ mod tests {
         );
         srv.await.unwrap();
     }
+    #[test]
+    fn unlabeled_webview_links_do_not_leak_query_or_fragment() {
+        let eval = r#"[{"tag":"a","href":"https://example.com/page?state=secret#section","x":10,"y":20,"width":100,"height":40}]"#;
+        let nodes = parse_webview_cdp_dom_eval_json(
+            eval,
+            "com.example.browser",
+            Some(agent_android_protocol::AxBounds::new(0, 0, 1080, 2000)),
+        );
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        for field in [&n.label, &n.text, &n.target_url] {
+            assert!(!field.contains("state=secret"), "leaked query: {field}");
+            assert!(!field.contains("section"), "leaked fragment: {field}");
+        }
+        assert!(n.label.contains("example.com/page"), "label lost the page: {}", n.label);
+    }
+
 }

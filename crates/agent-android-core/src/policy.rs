@@ -192,7 +192,7 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
 
     let en_re = IRREV_EN_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|erase\s+(?:device|everything|storage|content|app\s+data)|wipe(?:\s+(?:data|device|phone|all|storage))?|delete\s+all(?:\s+(?:data|storage|content|files|photos|messages|accounts?))?|delete\s+(?:my\s+|your\s+)?(?:account|data|storage)|remove\s+account|close\s+account|clear\s+(?:all(?:\s+(?:data|storage|content|app\s+data|user\s+data))?|(?:app\s+|user\s+)?(?:data|storage|content))|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
+            r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|erase\s+(?:device|everything|storage|content|app\s+data)|wipe(?:\s+(?:data|device|phone|all|storage))?|delete\s+all(?:\s+(?:data|storage|content|files|photos|messages|accounts?))?|delete\s+(?:my\s+|your\s+)?(?:account|data|storage)|remove\s+account|close\s+account|clear\s+(?:all(?:\s+(?:data|storage|content|app\s+data|user\s+data))?(?:$|[^A-Za-z0-9\s])|(?:app\s+|user\s+)?(?:data|storage|content))|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
         )
     });
     let ko_re = IRREV_KO_RE.get_or_init(|| {
@@ -473,6 +473,30 @@ pub fn inspect_tap_risk_with_packages(
                         scope.push(k);
                     }
                 }
+            }
+        }
+    }
+
+    // 0. Irreversible destructive controls first, matched against the full AX field text.
+    // The generic keyword matcher below reports only the first risky token ("Delete" out of
+    // "Delete all data"), and the action path binds that shortened string as the target label, so
+    // a permanently blocked control was downgraded to a confirmable one. Scanning the original
+    // fields keeps the full label and the highest risk.
+    for m in &scope {
+        for field in [&m.text, &m.content_desc, &m.label] {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            if let Some(kw) = match_irreversible_destructive_label(field) {
+                return (
+                    Some(TapRisk {
+                        kind: "irreversible_label",
+                        matched: kw,
+                        package: (!m.package.is_empty()).then(|| m.package.clone()),
+                    }),
+                    scope_packages,
+                );
             }
         }
     }
@@ -3434,4 +3458,53 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn clear_all_only_blocks_a_standalone_clear_or_a_data_object() {
+        assert_eq!(
+            match_irreversible_destructive_label("Clear all data").as_deref(),
+            Some("Clear all data")
+        );
+        assert!(match_irreversible_destructive_label("Clear all").is_some());
+        assert!(match_irreversible_destructive_label("Clear app data").is_some());
+        assert!(match_irreversible_destructive_label("Clear storage").is_some());
+        // Clearing a search query is not destroying data: a bare prefix match must not block it.
+        assert_eq!(
+            match_irreversible_destructive_label("Clear all search filters"),
+            None
+        );
+        assert_eq!(
+            match_irreversible_destructive_label("Clear all filters"),
+            None
+        );
+    }
+
+    #[test]
+    fn tap_scope_keeps_the_full_irreversible_label() {
+        let nodes = vec![AxNode {
+            label: "Delete all data".into(),
+            text: "Delete all data".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/delete_all_data".into(),
+            clickable: true,
+            bounds: agent_android_protocol::AxBounds::new(100, 300, 400, 120),
+            ..Default::default()
+        }];
+        let (risk, _) = inspect_tap_risk_with_packages(&nodes, 200, 360, Some(&nodes[0]));
+        let risk = risk.expect("an irreversible delete must raise a tap risk");
+        assert_eq!(risk.kind, "irreversible_label");
+        assert_eq!(risk.matched, "Delete all data");
+
+        // A description-only cue counts too ("Continue" that really clears app data).
+        let mut confirm = nodes[0].clone();
+        confirm.label = "Continue".into();
+        confirm.text = "Continue".into();
+        confirm.content_desc = "Clear app data".into();
+        let confirm_nodes = vec![confirm];
+        let (risk, _) =
+            inspect_tap_risk_with_packages(&confirm_nodes, 200, 360, Some(&confirm_nodes[0]));
+        let risk = risk.expect("a clearing description must raise a tap risk");
+        assert_eq!(risk.kind, "irreversible_label");
+        assert_eq!(risk.matched, "Clear app data");
+    }
+
 }

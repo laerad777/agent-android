@@ -206,6 +206,31 @@ pub struct SelectorQuery {
     long_clickable: Option<bool>,
 }
 
+impl SelectorQuery {
+    /// Whether the query carries at least one real predicate. A query with none of these matches
+    /// every node on screen, so `find_unique` used to return "the only node" and tap it: `{}` or
+    /// `""` must be rejected instead. `{"label": ""}` stays a valid query that matches nothing.
+    fn has_condition(&self) -> bool {
+        self.label.is_some()
+            || self.role.is_some()
+            || self.id.is_some()
+            || self.hint.is_some()
+            || self.package.is_some()
+            || self.within.is_some()
+            || self.below.is_some()
+            || self.above.is_some()
+            || self.left_of.is_some()
+            || self.right_of.is_some()
+            || self.enabled.is_some()
+            || self.focused.is_some()
+            || self.selected.is_some()
+            || self.checked.is_some()
+            || self.clickable.is_some()
+            || self.scrollable.is_some()
+            || self.long_clickable.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DslToken {
     Attr {
@@ -365,6 +390,41 @@ fn parse_bool(raw: &str) -> CoreResult<bool> {
     }
 }
 
+/// Mask screen text inside diagnostic payloads. An ambiguity or not-found error must not become
+/// the place where the raw screen text (emails, phone numbers, account numbers) leaves the device:
+/// in privacy mode the candidate labels and near-miss labels are redacted, while matching itself
+/// keeps running on the original text.
+fn mask_diagnostic_text(raw: &str, privacy: bool) -> String {
+    if !privacy {
+        return raw.to_string();
+    }
+    crate::privacy::redact_text(
+        raw,
+        false,
+        crate::privacy::RedactionMode::Irreversible,
+        None,
+    )
+    .0
+}
+
+/// The `details` payload of `AMBIGUOUS_SELECTOR`, split out so the privacy gate can be exercised
+/// without mutating the process environment.
+fn ambiguity_candidate_details(matches: &[&AxNode], count: usize, privacy: bool) -> Value {
+    let candidates: Vec<Value> = matches
+        .iter()
+        .take(8)
+        .map(|m| {
+            json!({
+                "label": mask_diagnostic_text(&m.label, privacy),
+                "role": m.role,
+                "resource_id": m.resource_id,
+                "bounds": m.bounds,
+            })
+        })
+        .collect();
+    json!({ "count": count, "candidates": candidates })
+}
+
 impl SelectorQuery {
     /// Parse either a DSL string (`'label~="Wi-Fi" role=toggle'`) or structured JSON object.
     pub fn parse_value(val: &Value) -> CoreResult<Self> {
@@ -436,6 +496,12 @@ impl SelectorQuery {
             .get("long_clickable")
             .or_else(|| obj.get("long-clickable"))
             .and_then(Value::as_bool);
+        if !q.has_condition() {
+            return Err(CoreError::coded(
+                "INVALID_SELECTOR",
+                "Selector must carry at least one condition (label, text, role, id, hint, package, a spatial anchor or a state predicate); a condition-less selector matches the whole screen.",
+            ));
+        }
         Ok(q)
     }
 
@@ -497,6 +563,12 @@ impl SelectorQuery {
         if !bare_parts.is_empty() && q.label.is_none() {
             let joined = bare_parts.join(" ");
             q.label = Some(parse_text_matcher(&joined, true)?);
+        }
+        if !q.has_condition() {
+            return Err(CoreError::coded(
+                "INVALID_SELECTOR",
+                "Selector must carry at least one condition (label, text, role, id, hint, package, a spatial anchor or a state predicate); a condition-less selector matches the whole screen.",
+            ));
         }
         Ok(q)
     }
@@ -710,7 +782,10 @@ impl SelectorQuery {
 
         // Precision guard: once any candidate matched every text/id predicate exactly, drop the
         // loose substring/fuzzy candidates. `{"label": "Send"}` must not resolve to "Resend code".
-        if tiers.iter().any(|(t, _)| *t == 2) {
+        // It stays OFF when `index=` is set: `index=N` addresses the selector's own candidate set,
+        // so pruning a tier here would renumber the candidates under the caller
+        // (`label~=Send index=1` is the second contains-match, not "nothing").
+        if self.index.is_none() && tiers.iter().any(|(t, _)| *t == 2) {
             tiers.retain(|(t, _)| *t == 2);
         }
         let mut matched: Vec<&AxNode> = tiers.into_iter().map(|(_, n)| n).collect();
@@ -741,6 +816,15 @@ impl SelectorQuery {
     /// this instead of `find_matches(..).first()`, which silently taps the first node in document
     /// order even when several nodes matched.
     pub fn find_unique<'a>(&self, nodes: &'a [AxNode], what: &str) -> CoreResult<&'a AxNode> {
+        // Defense in depth for callers that build a `SelectorQuery` without going through
+        // `parse_value`/`parse_str`: a condition-less query matches every node, so acting on its
+        // "single" match means tapping whatever happened to be alone on screen.
+        if !self.has_condition() {
+            return Err(CoreError::coded(
+                "INVALID_SELECTOR",
+                format!("Selector for {what} carries no condition and would match the whole screen."),
+            ));
+        }
         let matches = self.find_matches(nodes);
         match matches.len() {
             1 => Ok(matches[0]),
@@ -750,36 +834,27 @@ impl SelectorQuery {
                 None,
                 self.explain(nodes),
             )),
-            n => {
-                let candidates: Vec<Value> = matches
-                    .iter()
-                    .take(8)
-                    .map(|m| {
-                        json!({
-                            "label": m.label,
-                            "role": m.role,
-                            "resource_id": m.resource_id,
-                            "bounds": m.bounds,
-                        })
-                    })
-                    .collect();
-                Err(CoreError::with_details(
-                    "AMBIGUOUS_SELECTOR",
-                    format!(
-                        "Selector matched {n} elements for {what}; refusing to guess which one to act on."
-                    ),
-                    Some(
-                        "Narrow the selector with index=N, role=, id= or a more specific label."
-                            .to_string(),
-                    ),
-                    json!({ "count": n, "candidates": candidates }),
-                ))
-            }
+            n => Err(CoreError::with_details(
+                "AMBIGUOUS_SELECTOR",
+                format!(
+                    "Selector matched {n} elements for {what}; refusing to guess which one to act on."
+                ),
+                Some(
+                    "Narrow the selector with index=N, role=, id= or a more specific label."
+                        .to_string(),
+                ),
+                ambiguity_candidate_details(
+                    &matches,
+                    n,
+                    crate::privacy::privacy_mode_env_enabled(),
+                ),
+            )),
         }
     }
 
     /// Produce near-miss diagnostics and visible-label context when a selector returns no matches.
     pub fn explain(&self, nodes: &[AxNode]) -> Value {
+        let privacy = crate::privacy::privacy_mode_env_enabled();
         let mut near_misses: Vec<(usize, Value)> = Vec::new();
         for n in nodes {
             let mut score = 0usize;
@@ -791,7 +866,10 @@ impl SelectorQuery {
                     matched_preds.push("label");
                     score += 3;
                 } else {
-                    failed_preds.push(format!("label(actual={:?})", n.label));
+                    failed_preds.push(format!(
+                        "label(actual={:?})",
+                        mask_diagnostic_text(&n.label, privacy)
+                    ));
                 }
             }
             if let Some(ref r) = self.role {
@@ -889,7 +967,7 @@ impl SelectorQuery {
                 near_misses.push((
                     score,
                     json!({
-                        "label": n.label,
+                        "label": mask_diagnostic_text(&n.label, privacy),
                         "role": n.role,
                         "resource_id": n.resource_id,
                         "matched": matched_preds,
@@ -903,7 +981,7 @@ impl SelectorQuery {
 
         let mut visible_labels: Vec<String> = Vec::new();
         for n in nodes {
-            let lbl = normalize_selector_text(&n.label);
+            let lbl = mask_diagnostic_text(&normalize_selector_text(&n.label), privacy);
             if !lbl.is_empty() && !visible_labels.contains(&lbl) {
                 visible_labels.push(lbl);
                 if visible_labels.len() >= 15 {
@@ -1202,5 +1280,119 @@ mod tests {
         let err = q_twin.find_unique(&twins, "tap target").unwrap_err();
         assert_eq!(err.code(), "AMBIGUOUS_SELECTOR");
         assert!(q_twin.find_unique(&twins[..1], "tap target").is_ok());
+    }
+
+    #[test]
+    fn rejects_condition_less_selectors_instead_of_tapping_the_only_node() {
+        let only = AxNode {
+            label: "Continue".into(),
+            text: "Continue".into(),
+            role: "button".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 100, 200, 80),
+            ..Default::default()
+        };
+        let nodes = vec![only];
+
+        for val in [json!({}), json!({ "index": 0 }), json!({ "fuzzy": true })] {
+            let err = SelectorQuery::parse_value(&val).unwrap_err();
+            assert_eq!(err.code(), "INVALID_SELECTOR", "selector {val} must be rejected");
+        }
+        assert_eq!(
+            SelectorQuery::parse_str("\"\"").unwrap_err().code(),
+            "INVALID_SELECTOR"
+        );
+        assert_eq!(
+            SelectorQuery::parse_str("   ").unwrap_err().code(),
+            "INVALID_SELECTOR"
+        );
+
+        // A query built without the parser still fails closed at resolution time.
+        let err = SelectorQuery::default()
+            .find_unique(&nodes, "tap target")
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_SELECTOR");
+
+        // `{"label": ""}` stays a legal selector that matches nothing.
+        let q_empty = SelectorQuery::parse_value(&json!({ "label": "" })).unwrap();
+        assert!(q_empty.find_matches(&nodes).is_empty());
+        assert_eq!(
+            q_empty.find_unique(&nodes, "tap target").unwrap_err().code(),
+            "ELEMENT_NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn explicit_index_keeps_the_contains_candidate_set() {
+        let send = AxNode {
+            label: "Send".into(),
+            text: "Send".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/send".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 100, 200, 80),
+            ..Default::default()
+        };
+        let send_msg = AxNode {
+            label: "Send message".into(),
+            text: "Send message".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/send_msg".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 300, 200, 80),
+            ..Default::default()
+        };
+        let nodes = vec![send, send_msg];
+
+        // `index=N` addresses the selector's own candidate set: the second contains-match must
+        // stay selectable even though the first one matched exactly.
+        let q1 = SelectorQuery::parse_str("label~=Send index=1").unwrap();
+        let m = q1.find_matches(&nodes);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].label, "Send message");
+        let q0 = SelectorQuery::parse_str("label~=Send index=0").unwrap();
+        assert_eq!(q0.find_matches(&nodes)[0].label, "Send");
+
+        // Without an index the exact tier still wins.
+        let q = SelectorQuery::parse_str("label~=Send").unwrap();
+        assert_eq!(q.find_matches(&nodes).len(), 1);
+        assert_eq!(q.find_matches(&nodes)[0].label, "Send");
+    }
+
+    #[test]
+    fn ambiguity_candidates_are_masked_in_privacy_mode() {
+        let a = AxNode {
+            label: "Owner alice@example.com".into(),
+            text: "Owner alice@example.com".into(),
+            role: "button".into(),
+            bounds: AxBounds::new(0, 0, 400, 80),
+            ..Default::default()
+        };
+        let b = AxNode {
+            label: "Owner bob@example.com".into(),
+            text: "Owner bob@example.com".into(),
+            role: "button".into(),
+            bounds: AxBounds::new(0, 120, 400, 80),
+            ..Default::default()
+        };
+        let nodes = vec![a, b];
+        let q = SelectorQuery::parse_value(&json!({ "label": "Owner" })).unwrap();
+        let matches = q.find_matches(&nodes);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            q.find_unique(&nodes, "tap target").unwrap_err().code(),
+            "AMBIGUOUS_SELECTOR"
+        );
+
+        // The error still reports two candidates, but the raw screen text is gone.
+        let masked = ambiguity_candidate_details(&matches, 2, true);
+        assert_eq!(masked["count"], 2);
+        let text = masked.to_string();
+        assert!(!text.contains("alice@example.com"), "leaked: {text}");
+        assert!(!text.contains("bob@example.com"), "leaked: {text}");
+
+        // Outside privacy mode the labels stay readable for debugging.
+        let plain = ambiguity_candidate_details(&matches, 2, false).to_string();
+        assert!(plain.contains("alice@example.com"));
     }
 }
