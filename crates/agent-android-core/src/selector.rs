@@ -74,7 +74,37 @@ enum TextMatcher {
 }
 
 impl TextMatcher {
+    /// The literal needle behind this matcher, when it has one.
+    fn needle(&self) -> Option<&str> {
+        match self {
+            Self::Exact(s) | Self::Contains(s) | Self::Fuzzy(s, _) => Some(s.as_str()),
+            Self::Regex(_) => None,
+        }
+    }
+
+    /// An empty needle must never match: `{"label": ""}` used to contain-match the whole first
+    /// screen node, so a tap built from it hit whatever came first in document order.
+    fn is_empty_needle(&self) -> bool {
+        self.needle()
+            .is_some_and(|n| normalize_selector_text(n).is_empty())
+    }
+
+    /// Exact tier: the candidate equals the needle (normalized, case-insensitive).
+    fn is_exact(&self, candidate: &str) -> bool {
+        let Some(needle) = self.needle() else {
+            return false;
+        };
+        let norm_s = normalize_selector_text(needle);
+        if norm_s.is_empty() {
+            return false;
+        }
+        normalize_selector_text(candidate).to_lowercase() == norm_s.to_lowercase()
+    }
+
     fn matches(&self, candidate: &str) -> bool {
+        if self.is_empty_needle() {
+            return false;
+        }
         let norm_cand = normalize_selector_text(candidate);
         match self {
             Self::Exact(s) => {
@@ -112,6 +142,45 @@ impl TextMatcher {
             }
         }
         false
+    }
+
+    /// Tier for a resource id: `2` when the full id or its short form matches exactly,
+    /// `1` for a substring/fuzzy/regex match, `None` when it does not match at all.
+    fn id_tier(&self, resource_id: &str) -> Option<u8> {
+        if self.is_empty_needle() {
+            return None;
+        }
+        if self.is_exact(resource_id) {
+            return Some(2);
+        }
+        let short = resource_id
+            .rsplit_once(":id/")
+            .map(|(_, s)| s)
+            .or_else(|| resource_id.rsplit_once('/').map(|(_, s)| s));
+        if short.is_some_and(|s| self.is_exact(s)) {
+            return Some(2);
+        }
+        if self.matches_resource_id(resource_id) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Tier for a set of text candidates: `2` when any candidate equals the needle exactly,
+    /// `1` for a substring/fuzzy/regex match, `None` when nothing matches.
+    fn text_tier(&self, candidates: &[&str]) -> Option<u8> {
+        if self.is_empty_needle() {
+            return None;
+        }
+        if candidates.iter().any(|c| self.is_exact(c)) {
+            return Some(2);
+        }
+        if candidates.iter().any(|c| self.matches(c)) {
+            Some(1)
+        } else {
+            None
+        }
     }
 }
 
@@ -256,6 +325,12 @@ fn parse_text_matcher_kind(raw: &str, kind: MatchKind) -> CoreResult<TextMatcher
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('/') && trimmed.ends_with('/') {
         let pat = &trimmed[1..trimmed.len() - 1];
+        if pat.trim().is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_SELECTOR",
+                "Empty regex selector // is not allowed.",
+            ));
+        }
         let re = Regex::new(&format!("(?i){pat}")).map_err(|e| {
             CoreError::coded("INVALID_SELECTOR", format!("Invalid regex /{pat}/: {e}"))
         })?;
@@ -497,6 +572,26 @@ impl SelectorQuery {
         true
     }
 
+    /// Match tier for `node`: `None` when it does not match, `Some(2)` when every text and id
+    /// predicate matched exactly, `Some(1)` when at least one matched loosely. The tiers let a
+    /// selector prefer `Send` over `Resend code` instead of taking whatever came first.
+    fn match_tier(&self, node: &AxNode, container: Option<&AxNode>) -> Option<u8> {
+        if !self.matches_node(node, container) {
+            return None;
+        }
+        let mut tier = 2u8;
+        if let Some(ref m) = self.label {
+            tier = tier.min(m.text_tier(&[&node.label, &node.text, &node.content_desc])?);
+        }
+        if let Some(ref m) = self.id {
+            tier = tier.min(m.id_tier(&node.resource_id)?);
+        }
+        if let Some(ref m) = self.hint {
+            tier = tier.min(m.text_tier(&[&node.hint])?);
+        }
+        Some(tier)
+    }
+
     fn resolve_anchor<'a>(anchor_spec: &str, nodes: &'a [AxNode]) -> Option<&'a AxNode> {
         let needle = normalize_selector_text(anchor_spec).to_lowercase();
         if needle.is_empty() {
@@ -574,10 +669,10 @@ impl SelectorQuery {
             None => None,
         };
 
-        let mut matched: Vec<&AxNode> = nodes
+        let mut tiers: Vec<(u8, &AxNode)> = nodes
             .iter()
-            .filter(|n| self.matches_node(n, container))
-            .filter(|n| {
+            .filter_map(|n| self.match_tier(n, container).map(|t| (t, n)))
+            .filter(|(_, n)| {
                 let (nx, ny) = n.center();
                 if let Some(a) = below_anchor {
                     let (_, ay) = a.center();
@@ -613,6 +708,13 @@ impl SelectorQuery {
             })
             .collect();
 
+        // Precision guard: once any candidate matched every text/id predicate exactly, drop the
+        // loose substring/fuzzy candidates. `{"label": "Send"}` must not resolve to "Resend code".
+        if tiers.iter().any(|(t, _)| *t == 2) {
+            tiers.retain(|(t, _)| *t == 2);
+        }
+        let mut matched: Vec<&AxNode> = tiers.into_iter().map(|(_, n)| n).collect();
+
         // When spatial anchors are active, order candidates closest-first to the primary anchor.
         if let Some(anchor) = below_anchor
             .or(above_anchor)
@@ -632,6 +734,47 @@ impl SelectorQuery {
             matched.into_iter().nth(idx).into_iter().collect()
         } else {
             matched
+        }
+    }
+
+    /// Resolve exactly one match, failing closed when the selector is ambiguous. Action paths use
+    /// this instead of `find_matches(..).first()`, which silently taps the first node in document
+    /// order even when several nodes matched.
+    pub fn find_unique<'a>(&self, nodes: &'a [AxNode], what: &str) -> CoreResult<&'a AxNode> {
+        let matches = self.find_matches(nodes);
+        match matches.len() {
+            1 => Ok(matches[0]),
+            0 => Err(CoreError::with_details(
+                "ELEMENT_NOT_FOUND",
+                format!("No AX element matched {what}."),
+                None,
+                self.explain(nodes),
+            )),
+            n => {
+                let candidates: Vec<Value> = matches
+                    .iter()
+                    .take(8)
+                    .map(|m| {
+                        json!({
+                            "label": m.label,
+                            "role": m.role,
+                            "resource_id": m.resource_id,
+                            "bounds": m.bounds,
+                        })
+                    })
+                    .collect();
+                Err(CoreError::with_details(
+                    "AMBIGUOUS_SELECTOR",
+                    format!(
+                        "Selector matched {n} elements for {what}; refusing to guess which one to act on."
+                    ),
+                    Some(
+                        "Narrow the selector with index=N, role=, id= or a more specific label."
+                            .to_string(),
+                    ),
+                    json!({ "count": n, "candidates": candidates }),
+                ))
+            }
         }
     }
 
@@ -991,5 +1134,73 @@ mod tests {
         assert!(failed.iter().any(|s| s.starts_with("enabled(")));
         assert!(failed.iter().any(|s| s.starts_with("focused(")));
         assert!(failed.iter().any(|s| s.starts_with("selected(")));
+    }
+
+    #[test]
+    fn selector_precision_prefers_exact_matches_and_fails_closed_on_ambiguity() {
+        let resend = AxNode {
+            label: "Resend code".into(),
+            text: "Resend code".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/resend_code".into(),
+            clickable: true,
+            bounds: AxBounds::new(0, 0, 200, 60),
+            ..Default::default()
+        };
+        let send = AxNode {
+            label: "Send".into(),
+            text: "Send".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/send".into(),
+            clickable: true,
+            bounds: AxBounds::new(0, 80, 200, 60),
+            ..Default::default()
+        };
+        let nodes = vec![resend, send];
+
+        // `{"id": "send"}` used to partial-match `resend_code` and act on it (document order).
+        let q_id = SelectorQuery::parse_value(&json!({ "id": "send" })).unwrap();
+        let m = q_id.find_matches(&nodes);
+        assert_eq!(m.len(), 1, "id selector must not partial-match a sibling id");
+        assert_eq!(m[0].resource_id, "com.example.app:id/send");
+
+        // `{"label": "Send"}` used to contain-match "Resend code" first.
+        let q_label = SelectorQuery::parse_value(&json!({ "label": "Send" })).unwrap();
+        let m = q_label.find_matches(&nodes);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].label, "Send");
+
+        // An empty selector matches nothing instead of the whole first screen node.
+        let q_empty = SelectorQuery::parse_value(&json!({ "label": "" })).unwrap();
+        assert!(q_empty.find_matches(&nodes).is_empty());
+        assert_eq!(
+            q_empty.find_unique(&nodes, "tap target").unwrap_err().code(),
+            "ELEMENT_NOT_FOUND"
+        );
+
+        // Loose matching still works when nothing matches exactly.
+        let q_loose = SelectorQuery::parse_value(&json!({ "label": "end co" })).unwrap();
+        assert_eq!(q_loose.find_matches(&nodes).len(), 1);
+
+        // Two equally exact candidates are ambiguous: fail closed instead of tapping the first.
+        let twin = AxNode {
+            label: "Delete".into(),
+            text: "Delete".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/delete_a".into(),
+            bounds: AxBounds::new(0, 160, 200, 60),
+            ..Default::default()
+        };
+        let twin2 = AxNode {
+            resource_id: "com.example.app:id/delete_b".into(),
+            bounds: AxBounds::new(0, 240, 200, 60),
+            ..twin.clone()
+        };
+        let twins = vec![twin, twin2];
+        let q_twin = SelectorQuery::parse_value(&json!({ "label": "Delete" })).unwrap();
+        assert_eq!(q_twin.find_matches(&twins).len(), 2);
+        let err = q_twin.find_unique(&twins, "tap target").unwrap_err();
+        assert_eq!(err.code(), "AMBIGUOUS_SELECTOR");
+        assert!(q_twin.find_unique(&twins[..1], "tap target").is_ok());
     }
 }
