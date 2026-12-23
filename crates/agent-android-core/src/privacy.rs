@@ -831,6 +831,18 @@ pub fn redact_elements_and_collect_bounds(
     flagged
 }
 
+/// Strip a URL's query string and fragment so tokens, ids and query-borne PII never reach the
+/// model. The CDP path always did this; the WebView DOM path did not.
+pub(crate) fn strip_url_query_and_fragment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
 /// Redact all sensitive text fields on `AxNode`s in-place (for `read`, `ax`, `find`, `scroll --until`,
 /// and `observe`) and return bounding boxes of all redacted, `password=true`, or structural-credential
 /// nodes so visual screenshot masking always covers them even when text is empty.
@@ -884,6 +896,51 @@ pub fn redact_ax_nodes(
                     *field = red;
                     any_changed = true;
                 }
+            }
+        }
+        // Every other text-bearing field reaches the model too. These used to ship in plaintext:
+        // the label reference, the role description, the developer test id, the WebView link
+        // target and the custom action labels.
+        if !n.labeled_by.is_empty() {
+            let (red, ch) = redact_text(&n.labeled_by, structural, mode, store.as_deref_mut());
+            if ch {
+                n.labeled_by = red;
+                any_changed = true;
+            }
+        }
+        if !n.role_desc.is_empty() {
+            let (red, ch) = redact_text(&n.role_desc, false, mode, store.as_deref_mut());
+            if ch {
+                n.role_desc = red;
+                any_changed = true;
+            }
+        }
+        if let Some(tag) = n.test_tag.clone() {
+            if !tag.is_empty() {
+                let (red, ch) = redact_text(&tag, false, mode, store.as_deref_mut());
+                if ch {
+                    n.test_tag = Some(red);
+                    any_changed = true;
+                }
+            }
+        }
+        if !n.target_url.is_empty() {
+            // A link target keeps its origin and path but never its query string or fragment.
+            let stripped = strip_url_query_and_fragment(&n.target_url);
+            let (red, _) = redact_text(&stripped, false, mode, store.as_deref_mut());
+            if red != n.target_url {
+                n.target_url = red;
+                any_changed = true;
+            }
+        }
+        for action in n.custom_actions.iter_mut() {
+            if action.is_empty() {
+                continue;
+            }
+            let (red, ch) = redact_text(action, false, mode, store.as_deref_mut());
+            if ch {
+                *action = red;
+                any_changed = true;
             }
         }
         if any_changed || n.password || structural {
@@ -1199,5 +1256,55 @@ mod tests {
         // Mixed known + plain text.
         let mixed = format!("mail {ph} end");
         assert_eq!(store.substitute_strict(&mixed).unwrap(), "mail a@b.com end");
+    }
+
+    #[test]
+    fn redact_ax_nodes_masks_every_text_bearing_field() {
+        use agent_android_protocol::{AxBounds, AxNode};
+        let mut nodes = vec![AxNode {
+            role: "button".into(),
+            label: "Send".into(),
+            text: "Send".into(),
+            labeled_by: "Email bob@example.com".into(),
+            role_desc: "Tab for bob@example.com".into(),
+            test_tag: Some("bob@example.com-send".into()),
+            target_url: "https://example.invalid/reset?token=bob@example.com&code=1".into(),
+            custom_actions: vec!["Call 010-1234-5678".into(), "Mute".into()],
+            bounds: AxBounds::new(10, 10, 100, 40),
+            ..Default::default()
+        }];
+        let _ = redact_ax_nodes(&mut nodes, RedactionMode::Irreversible, None);
+        let n = &nodes[0];
+        assert!(
+            !n.labeled_by.contains("bob@example.com"),
+            "labeled_by leaked: {}",
+            n.labeled_by
+        );
+        assert!(
+            !n.role_desc.contains("bob@example.com"),
+            "role_desc leaked: {}",
+            n.role_desc
+        );
+        assert!(
+            !n.test_tag
+                .as_deref()
+                .unwrap_or_default()
+                .contains("bob@example.com"),
+            "test_tag leaked: {:?}",
+            n.test_tag
+        );
+        assert!(
+            !n.target_url.contains('?'),
+            "target_url kept its query: {}",
+            n.target_url
+        );
+        assert_eq!(n.target_url, "https://example.invalid/reset");
+        assert!(
+            !n.custom_actions[0].contains("010-1234-5678"),
+            "custom action leaked: {}",
+            n.custom_actions[0]
+        );
+        assert_eq!(n.custom_actions[1], "Mute");
+        assert_eq!(n.label, "Send");
     }
 }
