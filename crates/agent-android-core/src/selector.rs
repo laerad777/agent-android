@@ -204,6 +204,10 @@ pub struct SelectorQuery {
     clickable: Option<bool>,
     scrollable: Option<bool>,
     long_clickable: Option<bool>,
+    /// Set only when the caller asked for a loose label match explicitly (`label~=`, `label%=`,
+    /// `fuzzy: true`). It keeps `index=` addressing that loose candidate set instead of letting the
+    /// exact-tier precision guard renumber it.
+    label_loose: bool,
 }
 
 impl SelectorQuery {
@@ -391,16 +395,17 @@ fn parse_bool(raw: &str) -> CoreResult<bool> {
 }
 
 /// Mask screen text inside diagnostic payloads. An ambiguity or not-found error must not become
-/// the place where the raw screen text (emails, phone numbers, account numbers) leaves the device:
-/// in privacy mode the candidate labels and near-miss labels are redacted, while matching itself
-/// keeps running on the original text.
-fn mask_diagnostic_text(raw: &str, privacy: bool) -> String {
+/// the place where the raw screen text (emails, phone numbers, account numbers, password values)
+/// leaves the device: in privacy mode the candidate labels and near-miss labels are redacted, while
+/// matching itself keeps running on the original text. `structural` marks a node `read` would mask
+/// as a credential input, whose value is sensitive even when it looks like an ordinary string.
+fn mask_diagnostic_text(raw: &str, structural: bool, privacy: bool) -> String {
     if !privacy {
         return raw.to_string();
     }
     crate::privacy::redact_text(
         raw,
-        false,
+        structural,
         crate::privacy::RedactionMode::Irreversible,
         None,
     )
@@ -408,14 +413,24 @@ fn mask_diagnostic_text(raw: &str, privacy: bool) -> String {
 }
 
 /// The `details` payload of `AMBIGUOUS_SELECTOR`, split out so the privacy gate can be exercised
-/// without mutating the process environment.
-fn ambiguity_candidate_details(matches: &[&AxNode], count: usize, privacy: bool) -> Value {
+/// without mutating the process environment. `nodes` is the tree the matches came from, so a
+/// candidate can be judged structurally sensitive (a password field) and not only by its text.
+fn ambiguity_candidate_details(
+    nodes: &[AxNode],
+    matches: &[&AxNode],
+    count: usize,
+    privacy: bool,
+) -> Value {
     let candidates: Vec<Value> = matches
         .iter()
         .take(8)
         .map(|m| {
+            let structural = nodes
+                .iter()
+                .position(|n| std::ptr::eq(n, *m))
+                .is_some_and(|i| crate::privacy::node_is_structurally_sensitive(nodes, i));
             json!({
-                "label": mask_diagnostic_text(&m.label, privacy),
+                "label": mask_diagnostic_text(&m.label, structural, privacy),
                 "role": m.role,
                 "resource_id": m.resource_id,
                 "bounds": m.bounds,
@@ -446,9 +461,11 @@ impl SelectorQuery {
         };
         if let Some(s) = obj.get("label").and_then(Value::as_str) {
             q.label = Some(parse_text_matcher_kind(s, text_kind)?);
+            q.label_loose = use_fuzzy;
         }
         if let Some(s) = obj.get("text").and_then(Value::as_str) {
             q.label = Some(parse_text_matcher_kind(s, text_kind)?);
+            q.label_loose = use_fuzzy;
         }
         if let Some(s) = obj.get("role").and_then(Value::as_str) {
             q.role = Some(s.trim().to_ascii_lowercase());
@@ -527,7 +544,10 @@ impl SelectorQuery {
             };
             let val = val_owned.as_str();
             match key.as_str() {
-                "label" | "text" => q.label = Some(parse_text_matcher_kind(val, kind)?),
+                "label" | "text" => {
+                    q.label = Some(parse_text_matcher_kind(val, kind)?);
+                    q.label_loose = !matches!(kind, MatchKind::Exact);
+                }
                 "role" => q.role = Some(val.trim().to_ascii_lowercase()),
                 "id" | "identifier" | "resource_id" | "resource-id" => {
                     q.id = Some(parse_text_matcher_kind(val, kind)?)
@@ -782,10 +802,12 @@ impl SelectorQuery {
 
         // Precision guard: once any candidate matched every text/id predicate exactly, drop the
         // loose substring/fuzzy candidates. `{"label": "Send"}` must not resolve to "Resend code".
-        // It stays OFF when `index=` is set: `index=N` addresses the selector's own candidate set,
-        // so pruning a tier here would renumber the candidates under the caller
-        // (`label~=Send index=1` is the second contains-match, not "nothing").
-        if self.index.is_none() && tiers.iter().any(|(t, _)| *t == 2) {
+        // It stays OFF only for an explicit loose label (`label~=Send index=1`), where `index=N`
+        // addresses the selector's own loose candidate set. A structured id selector keeps the
+        // exact tier even with `index=`: `{"id": "send", "index": 0}` must stay on `:id/send`
+        // and never renumber `:id/resend_code` back into slot 0.
+        let loose_index_set = self.index.is_some() && self.label_loose;
+        if !loose_index_set && tiers.iter().any(|(t, _)| *t == 2) {
             tiers.retain(|(t, _)| *t == 2);
         }
         let mut matched: Vec<&AxNode> = tiers.into_iter().map(|(_, n)| n).collect();
@@ -844,6 +866,7 @@ impl SelectorQuery {
                         .to_string(),
                 ),
                 ambiguity_candidate_details(
+                    nodes,
                     &matches,
                     n,
                     crate::privacy::privacy_mode_env_enabled(),
@@ -856,7 +879,8 @@ impl SelectorQuery {
     pub fn explain(&self, nodes: &[AxNode]) -> Value {
         let privacy = crate::privacy::privacy_mode_env_enabled();
         let mut near_misses: Vec<(usize, Value)> = Vec::new();
-        for n in nodes {
+        for (i, n) in nodes.iter().enumerate() {
+            let structural = crate::privacy::node_is_structurally_sensitive(nodes, i);
             let mut score = 0usize;
             let mut matched_preds: Vec<&'static str> = Vec::new();
             let mut failed_preds: Vec<String> = Vec::new();
@@ -868,7 +892,7 @@ impl SelectorQuery {
                 } else {
                     failed_preds.push(format!(
                         "label(actual={:?})",
-                        mask_diagnostic_text(&n.label, privacy)
+                        mask_diagnostic_text(&n.label, structural, privacy)
                     ));
                 }
             }
@@ -967,7 +991,7 @@ impl SelectorQuery {
                 near_misses.push((
                     score,
                     json!({
-                        "label": mask_diagnostic_text(&n.label, privacy),
+                        "label": mask_diagnostic_text(&n.label, structural, privacy),
                         "role": n.role,
                         "resource_id": n.resource_id,
                         "matched": matched_preds,
@@ -980,8 +1004,9 @@ impl SelectorQuery {
         let top_misses: Vec<Value> = near_misses.into_iter().take(5).map(|(_, v)| v).collect();
 
         let mut visible_labels: Vec<String> = Vec::new();
-        for n in nodes {
-            let lbl = mask_diagnostic_text(&normalize_selector_text(&n.label), privacy);
+        for (i, n) in nodes.iter().enumerate() {
+            let structural = crate::privacy::node_is_structurally_sensitive(nodes, i);
+            let lbl = mask_diagnostic_text(&normalize_selector_text(&n.label), structural, privacy);
             if !lbl.is_empty() && !visible_labels.contains(&lbl) {
                 visible_labels.push(lbl);
                 if visible_labels.len() >= 15 {
@@ -1385,14 +1410,111 @@ mod tests {
         );
 
         // The error still reports two candidates, but the raw screen text is gone.
-        let masked = ambiguity_candidate_details(&matches, 2, true);
+        let masked = ambiguity_candidate_details(&nodes, &matches, 2, true);
         assert_eq!(masked["count"], 2);
         let text = masked.to_string();
         assert!(!text.contains("alice@example.com"), "leaked: {text}");
         assert!(!text.contains("bob@example.com"), "leaked: {text}");
 
         // Outside privacy mode the labels stay readable for debugging.
-        let plain = ambiguity_candidate_details(&matches, 2, false).to_string();
+        let plain = ambiguity_candidate_details(&nodes, &matches, 2, false).to_string();
         assert!(plain.contains("alice@example.com"));
+    }
+
+    #[test]
+    fn ambiguity_candidates_mask_structural_credential_values() {
+        // A plain EditText holding a value that looks like no PII at all: only its structure
+        // (id/hint/class name a password field) says it must never leave the device.
+        let pw_a = AxNode {
+            label: "hunter2-trial".into(),
+            text: "hunter2-trial".into(),
+            role: "input".into(),
+            class_name: "android.widget.EditText".into(),
+            resource_id: "com.example.app:id/password_entry".into(),
+            bounds: AxBounds::new(0, 0, 600, 90),
+            ..Default::default()
+        };
+        let pw_b = AxNode {
+            label: "hunter3-trial".into(),
+            text: "hunter3-trial".into(),
+            role: "input".into(),
+            class_name: "android.widget.EditText".into(),
+            resource_id: "com.example.app:id/password_confirm".into(),
+            bounds: AxBounds::new(0, 120, 600, 90),
+            ..Default::default()
+        };
+        let nodes = vec![pw_a, pw_b];
+        assert!(crate::privacy::node_is_structurally_sensitive(&nodes, 0));
+        assert!(crate::privacy::node_is_structurally_sensitive(&nodes, 1));
+
+        let q = SelectorQuery::parse_value(&json!({ "role": "input" })).unwrap();
+        let matches = q.find_matches(&nodes);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            q.find_unique(&nodes, "tap target").unwrap_err().code(),
+            "AMBIGUOUS_SELECTOR"
+        );
+
+        let masked = ambiguity_candidate_details(&nodes, &matches, 2, true).to_string();
+        assert!(!masked.contains("hunter2-trial"), "leaked: {masked}");
+        assert!(!masked.contains("hunter3-trial"), "leaked: {masked}");
+        assert!(masked.contains("CREDENTIAL"), "expected a credential mask: {masked}");
+    }
+
+    #[test]
+    fn structured_id_index_keeps_the_exact_match() {
+        let resend = AxNode {
+            label: "Resend code".into(),
+            text: "Resend code".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/resend_code".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 300, 400, 80),
+            ..Default::default()
+        };
+        let send = AxNode {
+            label: "Send".into(),
+            text: "Send".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/send".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 700, 400, 80),
+            ..Default::default()
+        };
+        let nodes = vec![resend, send];
+
+        // `index=0` must not renumber the partial match into slot 0: the exact id wins first.
+        let q = SelectorQuery::parse_value(&json!({ "id": "send", "index": 0 })).unwrap();
+        let m = q.find_matches(&nodes);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].resource_id, "com.example.app:id/send");
+        assert_eq!(m[0].center(), (300, 740));
+    }
+
+    #[test]
+    fn loose_label_index_still_addresses_the_contains_set() {
+        let resend = AxNode {
+            label: "Resend code".into(),
+            text: "Resend code".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/resend_code".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 300, 400, 80),
+            ..Default::default()
+        };
+        let send = AxNode {
+            label: "Send".into(),
+            text: "Send".into(),
+            role: "button".into(),
+            resource_id: "com.example.app:id/send".into(),
+            clickable: true,
+            bounds: AxBounds::new(100, 700, 400, 80),
+            ..Default::default()
+        };
+        let nodes = vec![resend, send];
+        let q = SelectorQuery::parse_str("label~=send index=0").unwrap();
+        let m = q.find_matches(&nodes);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].resource_id, "com.example.app:id/resend_code");
     }
 }

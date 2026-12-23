@@ -394,7 +394,13 @@ pub fn parse_webview_cdp_dom_eval_json(
             "[REDACTED:CREDENTIAL]".to_string()
         } else {
             let raw_lbl = if !label.is_empty() {
-                label.to_string()
+                // A link whose own display text is the URL leaks the query string and fragment the
+                // link target had already stripped, so a URL-valued label is cleaned the same way.
+                if is_url_shaped(label) {
+                    sanitize_cdp_target_url(label)
+                } else {
+                    label.to_string()
+                }
             } else if !href.is_empty() {
                 // An unlabeled link used to copy the raw `href` into `label`/`text`, leaking the
                 // query string and fragment that `target_url` had already stripped.
@@ -6628,6 +6634,14 @@ pub(crate) fn sanitize_cdp_ws_path(ws_url: &str) -> Option<String> {
     Some(raw_path.to_string())
 }
 
+/// Whether a WebView element's display text is itself a URL (a link label like
+/// `https://example.com/page?state=x#frag`). Such text carries the same query and fragment the
+/// link target does, so it is sanitized before it reaches the model as a label.
+fn is_url_shaped(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+}
+
 /// Strip query parameters and fragments (which frequently carry OAuth tokens, emails, or session
 /// secrets) and redact any remaining PII before storing a WebView CDP target URL in AX output.
 pub(crate) fn sanitize_cdp_target_url(raw_url: &str) -> String {
@@ -8615,6 +8629,34 @@ mod tests {
         );
         srv.await.unwrap();
     }
+    #[test]
+    fn url_valued_webview_labels_do_not_leak_query_or_fragment() {
+        let eval = r#"[{"tag":"a","label":"https://example.com/page?state=review-only#private-fragment","href":"https://example.com/page?state=review-only#private-fragment","x":10,"y":20,"width":300,"height":40}]"#;
+        let nodes = parse_webview_cdp_dom_eval_json(
+            eval,
+            "com.example.browser",
+            Some(agent_android_protocol::AxBounds::new(0, 0, 1080, 2000)),
+        );
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        for field in [&n.label, &n.text, &n.target_url] {
+            assert!(
+                !field.contains("review-only"),
+                "leaked query in label/text: {field}"
+            );
+            assert!(
+                !field.contains("private-fragment"),
+                "leaked fragment in label/text: {field}"
+            );
+        }
+        assert_eq!(n.label, "https://example.com/page");
+
+        // Ordinary link text is untouched.
+        let plain = r#"[{"tag":"a","label":"Read the policy","href":"https://example.com/p?x=1","x":0,"y":0,"width":100,"height":40}]"#;
+        let nodes = parse_webview_cdp_dom_eval_json(plain, "com.example.browser", None);
+        assert_eq!(nodes[0].label, "Read the policy");
+    }
+
     #[test]
     fn unlabeled_webview_links_do_not_leak_query_or_fragment() {
         let eval = r#"[{"tag":"a","href":"https://example.com/page?state=secret#section","x":10,"y":20,"width":100,"height":40}]"#;

@@ -843,6 +843,46 @@ pub(crate) fn strip_url_query_and_fragment(raw: &str) -> String {
         .to_string()
 }
 
+/// Whether an `AxNode` is a text input widget. Roles are normalized to `input` for
+/// `EditText`/`TextInputEditText`/`textbox`, but nodes built outside the uiautomator parser keep
+/// their class name, so both are honored.
+fn is_text_input_node(node: &AxNode) -> bool {
+    node.role.eq_ignore_ascii_case("input")
+        || node.class_name.ends_with("EditText")
+        || node.class_name.ends_with("AutoCompleteTextView")
+}
+
+/// Whether a node's text is structurally sensitive: a password field, a credential-context input
+/// (its id, hint, description or label reference names a password/PIN), or an input sitting right
+/// below a credential cue. `read` masks these values, so every other surface that echoes node text
+/// (an ambiguity or near-miss diagnostic) has to mask them the same way instead of relying on the
+/// text looking like PII.
+pub fn node_is_structurally_sensitive(nodes: &[AxNode], idx: usize) -> bool {
+    let Some(n) = nodes.get(idx) else {
+        return false;
+    };
+    if n.password {
+        return true;
+    }
+    if !is_text_input_node(n) {
+        return false;
+    }
+    if is_credential_context(&n.resource_id)
+        || is_credential_context(&n.hint)
+        || is_credential_context(&n.content_desc)
+        || (!n.labeled_by.is_empty() && is_credential_context(&n.labeled_by))
+    {
+        return true;
+    }
+    if idx > 0 && is_credential_context(&nodes[idx - 1].label) {
+        let dy = (n.bounds.y - nodes[idx - 1].bounds.y).abs();
+        if dy <= 220 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Redact all sensitive text fields on `AxNode`s in-place (for `read`, `ax`, `find`, `scroll --until`,
 /// and `observe`) and return bounding boxes of all redacted, `password=true`, or structural-credential
 /// nodes so visual screenshot masking always covers them even when text is empty.
@@ -852,30 +892,8 @@ pub fn redact_ax_nodes(
     mut store: Option<&mut PseudonymStore>,
 ) -> Vec<BBox> {
     let mut flagged = Vec::new();
-    let structural_flags: Vec<bool> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| {
-            if n.password {
-                return true;
-            }
-            if n.role == "input" {
-                if is_credential_context(&n.resource_id)
-                    || is_credential_context(&n.hint)
-                    || is_credential_context(&n.content_desc)
-                    || (!n.labeled_by.is_empty() && is_credential_context(&n.labeled_by))
-                {
-                    return true;
-                }
-                if i > 0 && is_credential_context(&nodes[i - 1].label) {
-                    let dy = (n.bounds.y - nodes[i - 1].bounds.y).abs();
-                    if dy <= 220 {
-                        return true;
-                    }
-                }
-            }
-            false
-        })
+    let structural_flags: Vec<bool> = (0..nodes.len())
+        .map(|i| node_is_structurally_sensitive(nodes, i))
         .collect();
 
     for (i, n) in nodes.iter_mut().enumerate() {

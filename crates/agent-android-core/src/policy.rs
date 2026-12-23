@@ -192,7 +192,7 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
 
     let en_re = IRREV_EN_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|erase\s+(?:device|everything|storage|content|app\s+data)|wipe(?:\s+(?:data|device|phone|all|storage))?|delete\s+all(?:\s+(?:data|storage|content|files|photos|messages|accounts?))?|delete\s+(?:my\s+|your\s+)?(?:account|data|storage)|remove\s+account|close\s+account|clear\s+(?:all(?:\s+(?:data|storage|content|app\s+data|user\s+data))?(?:$|[^A-Za-z0-9\s])|(?:app\s+|user\s+)?(?:data|storage|content))|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
+            r"(?i)(?:^|[^A-Za-z0-9])(factory(?:\s+data)?\s+reset|erase\s+all(?:\s+data)?|erase\s+(?:device|everything|storage|content|app\s+data)|wipe(?:\s+(?:data|device|phone|all|storage))?|delete\s+all(?:\s+(?:data|storage|content|files|photos|messages|accounts?))?|delete\s+(?:my\s+|your\s+)?(?:account|data|storage)|remove\s+account|close\s+account|clear\s+(?:(?:all\s+)?(?:app\s+|user\s+)?(?:data|storage|content)|all(?:$|[^A-Za-z0-9\s]))|format(?:\s+(?:sd|storage|card|device|phone))?|reset\s+(?:phone|device|all\s+settings)|hard\s+reset)(?:$|[^A-Za-z0-9])",
         )
     });
     let ko_re = IRREV_KO_RE.get_or_init(|| {
@@ -504,6 +504,28 @@ pub fn inspect_tap_risk_with_packages(
     // 1. Risky label or resource-id token check inside direct scope
     for m in &scope {
         for s in [&m.text, &m.content_desc, &m.label] {
+            // A high-severity financial or irreversible control is reported with its full field
+            // text, so the action path can bind it as the target label. The generic matcher below
+            // returns only the first risky token ("Clear all" out of "Clear all search filters"),
+            // which must never become the label a policy verdict is taken on.
+            if let Some(_kw) = is_high_severity_payment_or_irreversible(s) {
+                let field = s.trim();
+                if !field.is_empty() {
+                    let kind = if match_irreversible_destructive_label(field).is_some() {
+                        "irreversible_label"
+                    } else {
+                        "financial_label"
+                    };
+                    return (
+                        Some(TapRisk {
+                            kind,
+                            matched: field.to_string(),
+                            package: (!m.package.is_empty()).then(|| m.package.clone()),
+                        }),
+                        scope_packages,
+                    );
+                }
+            }
             if let Some(kw) = match_risky_label(s) {
                 return (
                     Some(TapRisk {
@@ -551,10 +573,19 @@ pub fn inspect_tap_risk_with_packages(
         {
             for s in [&n.text, &n.content_desc, &n.label] {
                 if let Some(kw) = is_high_severity_payment_or_irreversible(s) {
+                    // Keep the severity in the kind. A `risky_label` is only a matched keyword, and
+                    // the action path refuses to let one replace a real target label, so reporting
+                    // this 12px-margin hit as a plain keyword silently dropped the irreversible /
+                    // financial signal the margin exists to catch.
+                    let kind = if match_irreversible_destructive_label(s).is_some() {
+                        "irreversible_label"
+                    } else {
+                        "financial_label"
+                    };
                     push_pkg(&n.package);
                     return (
                         Some(TapRisk {
-                            kind: "risky_label",
+                            kind,
                             matched: kw,
                             package: (!n.package.is_empty()).then(|| n.package.clone()),
                         }),
@@ -2481,7 +2512,10 @@ mod tests {
         );
         let pay_nodes = vec![root.clone(), pay_box, pay_icon.clone(), pay_txt];
         let risk = inspect_tap_risk(&pay_nodes, 170, 1970, Some(&pay_icon)).unwrap();
-        assert_eq!(risk.kind, "risky_label");
+        // A high-severity financial control is reported with its full field text and its own kind,
+        // so the action path can bind "결제하기" as the label instead of the shortened "결제".
+        assert_eq!(risk.kind, "financial_label");
+        assert_eq!(risk.matched, "결제하기");
 
         // 4. Settings Switch toggle blocks without confirm_risky
         let sw = mk_node(
@@ -3476,6 +3510,63 @@ mod tests {
             match_irreversible_destructive_label("Clear all filters"),
             None
         );
+        // A trailing device phrase is part of the destructive control, not a search filter.
+        for label in [
+            "Clear all data on this device",
+            "Clear all data on this phone",
+            "Clear all app data",
+            "Clear user data",
+            "Clear all storage",
+        ] {
+            assert!(
+                match_irreversible_destructive_label(label).is_some(),
+                "expected an irreversible match for {label:?}"
+            );
+        }
+        assert!(is_safe_label("Clear"));
+    }
+
+    #[test]
+    fn irreversible_phrase_with_a_device_description_cannot_be_confirmed_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = ControlPolicy::from_flags(true, false, false, None, Some(tmp.path()));
+        p.min_action_interval_ms = 0.0;
+        for label in [
+            "Clear all data on this device",
+            "Clear all data on this phone",
+            "Clear app data",
+        ] {
+            let err = p
+                .check_action(
+                    "tap",
+                    Some("com.android.settings"),
+                    &["com.android.settings".into()],
+                    Some(label),
+                    None,
+                    true,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "IRREVERSIBLE_ACTION_BLOCKED",
+                "expected IRREVERSIBLE_ACTION_BLOCKED for {label:?}"
+            );
+        }
+        // The search-filter exception still holds.
+        for label in ["Clear all filters", "Clear all search filters"] {
+            assert!(
+                p.check_action(
+                    "tap",
+                    Some("com.android.settings"),
+                    &["com.android.settings".into()],
+                    Some(label),
+                    None,
+                    true,
+                )
+                .is_ok(),
+                "{label:?} must stay a confirmable control"
+            );
+        }
     }
 
     #[test]
