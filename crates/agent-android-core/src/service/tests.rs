@@ -5137,6 +5137,13 @@ async fn v081_end_to_end_wiring_approval_mode_visual_ground_reactive_dag_otg_liv
     assert_eq!(dom_nodes[0].label, "[REDACTED:CREDENTIAL]");
     assert!(!dom_nodes[0].label.contains("secret123"));
     assert!(!dom_nodes[1].label.contains("bob@example.com"));
+
+    // 6b. WebView link targets lose their query string and any PII in the href.
+    let dom_links = r#"[{"tag":"a","label":"Reset","href":"https://example.invalid/reset?token=bob@example.com&code=42","x":10,"y":10,"width":200,"height":40}]"#;
+    let link_nodes =
+        crate::backend::parse_webview_cdp_dom_eval_json(dom_links, "com.example.web", None);
+    assert_eq!(link_nodes.len(), 1);
+    assert_eq!(link_nodes[0].target_url, "https://example.invalid/reset");
 }
 
 #[tokio::test]
