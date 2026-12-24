@@ -5062,6 +5062,64 @@ async fn a_taint_that_cannot_be_saved_blocks_across_restarts_until_it_is_saved()
     start().taint().assert_clean().unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_quarantine_that_cannot_be_saved_blocks_across_restarts_until_it_is_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let start = || rw_client(tmp.path());
+    async fn key(client: &AndroidClient) -> CoreResult<Value> {
+        // Past the minimum interval between actions.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let action = AndroidAction {
+            action: "uhid_key".into(),
+            key: Some("a".into()),
+            ..Default::default()
+        };
+        client.act(&action).await
+    }
+    let writable = |yes: bool| {
+        let mode = std::fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 });
+        std::fs::set_permissions(tmp.path(), mode).unwrap();
+    };
+    let recorded = || std::fs::read_dir(tmp.path().join("quarantine")).is_ok();
+
+    let (mock, client) = start();
+    // A HID input with a known outcome owes nothing.
+    assert_eq!(key(&client).await.unwrap()["ok"], true);
+    assert_eq!(key(&client).await.unwrap()["ok"], true);
+
+    mock.state.lock().unwrap().mock_hid_lost = true;
+    writable(false);
+    key(&client).await.unwrap_err();
+    assert_eq!(
+        key(&client).await.unwrap_err().code(),
+        "INPUT_QUARANTINED"
+    );
+    drop(client);
+    assert_eq!(
+        key(&start().1).await.unwrap_err().code(),
+        "INPUT_QUARANTINED"
+    );
+    assert!(!recorded());
+
+    // Once the disk recovers, an observation lifts the taint and keeps the quarantine.
+    writable(true);
+    let (_, client) = start();
+    client.observe(&ObserveOptions::default()).await.unwrap();
+    assert!(recorded());
+    assert_eq!(
+        key(&client).await.unwrap_err().code(),
+        "INPUT_QUARANTINED"
+    );
+    crate::quarantine::HIDInputQuarantine::new(tmp.path().to_path_buf())
+        .with_skip_lineage_check_for_test(true)
+        .clear_operator_only(crate::backend::MOCK_DEVICE_SERIAL)
+        .unwrap();
+    client.observe(&ObserveOptions::default()).await.unwrap();
+    assert_eq!(key(&client).await.unwrap()["ok"], true);
+}
+
 #[tokio::test]
 async fn an_action_abandoned_mid_dispatch_taints_the_next_start_only() {
     let tmp = tempfile::tempdir().unwrap();

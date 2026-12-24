@@ -90,7 +90,10 @@ impl AndroidClient {
         ) {
             Ok(recorded) => {
                 dispatch = recorded;
-                self.act_inner(req, None).await
+                match self.owe_quarantine(&mut dispatch, &act_name, req.serial.as_deref()) {
+                    Ok(()) => self.act_inner(req, None).await,
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => Err(err),
         };
@@ -145,7 +148,7 @@ impl AndroidClient {
             &res,
             extras,
         );
-        self.taint.end_dispatch(dispatch);
+        self.end_dispatch(dispatch);
         res
     }
 

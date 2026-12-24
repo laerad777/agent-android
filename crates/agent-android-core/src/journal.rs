@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -211,7 +212,26 @@ pub(crate) const PENDING_DIR: &str = "agent-android-pending";
 #[derive(Debug)]
 pub struct Dispatch {
     path: PathBuf,
-    _lock: File,
+    /// Locked for as long as the sender is at work.
+    file: File,
+    /// Serial hash of the quarantine that losing this outcome owes.
+    quarantine: Option<String>,
+}
+
+impl Dispatch {
+    /// Note on the record, before HID input is sent, that losing its outcome owes a quarantine:
+    /// see [`crate::quarantine::HIDInputQuarantine::settle`].
+    pub(crate) fn owe_quarantine(&mut self, serial_hash: &str, action: &str) -> std::io::Result<()> {
+        self.file
+            .write_all(format!("{serial_hash}\n{action}").as_bytes())?;
+        self.file.sync_all()?;
+        self.quarantine = Some(serial_hash.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn owes_quarantine(&self) -> Option<&str> {
+        self.quarantine.as_deref()
+    }
 }
 
 fn create_dispatch(dir: &Path) -> CoreResult<Dispatch> {
@@ -240,12 +260,16 @@ fn create_dispatch(dir: &Path) -> CoreResult<Dispatch> {
     if let Ok(dir) = File::open(dir) {
         let _ = dir.sync_all();
     }
-    Ok(Dispatch { path, _lock: file })
+    Ok(Dispatch {
+        path,
+        file,
+        quarantine: None,
+    })
 }
 
 /// The dispatch records beside `taint` that nobody holds: their sender died, was cancelled or
 /// could not save the taint.
-fn orphaned_dispatches(taint: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn orphaned_dispatches(taint: &Path) -> std::io::Result<Vec<PathBuf>> {
     let gone = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
     let entries = match std::fs::read_dir(taint.with_file_name(PENDING_DIR)) {
         Ok(entries) => entries,
@@ -418,6 +442,13 @@ impl TaintTracker {
             };
             if !orphaned.is_empty() && !st.tainted {
                 self.taint_for_orphan(&mut st);
+            }
+            // A record with a note still owes a quarantine and must not be removed here.
+            if orphaned
+                .iter()
+                .any(|record| !std::fs::metadata(record).is_ok_and(|meta| meta.len() == 0))
+            {
+                return st.clone();
             }
             if (self.unsaved.load(Ordering::SeqCst) || !orphaned.is_empty()) && !saved(p, &st) {
                 return st.clone();

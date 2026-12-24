@@ -7032,6 +7032,8 @@ pub struct MockState {
     pub mock_audio_pcm: Option<Vec<u8>>,
     pub mock_webview_cdp_eval_json: Option<String>,
     pub mock_ax_fail: bool,
+    /// The connection drops during `uhid_key`: whether it reached the device is unknown.
+    pub mock_hid_lost: bool,
 }
 
 impl Default for MockState {
@@ -7077,6 +7079,7 @@ impl Default for MockState {
             mock_audio_pcm: None,
             mock_webview_cdp_eval_json: None,
             mock_ax_fail: false,
+            mock_hid_lost: false,
         }
     }
 }
@@ -7704,6 +7707,17 @@ impl AndroidBackend for MockAndroidBackend {
                 ),
             )
         })?;
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mock_hid_lost
+        {
+            return Err(CoreError::unknown(
+                "TIMEOUT",
+                "Mock HID connection dropped",
+            ));
+        }
         let unavailable = self
             .state
             .lock()

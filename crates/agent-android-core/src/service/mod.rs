@@ -1145,6 +1145,44 @@ impl AndroidClient {
         Ok(None)
     }
 
+    /// Before HID input is sent, note on the write-ahead record the quarantine that losing its
+    /// outcome owes: the record is then what keeps it, should saving the quarantine fail.
+    pub(super) fn owe_quarantine(
+        &self,
+        dispatch: &mut Option<Dispatch>,
+        action: &str,
+        serial: Option<&str>,
+    ) -> CoreResult<()> {
+        if let Some(dispatch) = dispatch
+            && is_hid_input_action(action)
+        {
+            let serial = self.effective_quarantine_serial(serial);
+            let serial_hash = HIDInputQuarantine::serial_hash_prefix(&serial);
+            dispatch
+                .owe_quarantine(&serial_hash, action)
+                .map_err(|err| {
+                    CoreError::session_tainted(
+                        format!("Nothing was sent: the action could not be recorded first: {err}"),
+                        None,
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Drop the write-ahead record of an action whose outcome is recorded. One that owes a
+    /// quarantine which could not be saved stays.
+    pub(super) fn end_dispatch(&self, dispatch: Option<Dispatch>) {
+        if dispatch
+            .as_ref()
+            .and_then(Dispatch::owes_quarantine)
+            .is_some_and(|hash| self.quarantine.is_unsaved(hash))
+        {
+            return;
+        }
+        self.taint.end_dispatch(dispatch);
+    }
+
     /// Record a redacted journal entry for `action` and taint the session on `Outcome::Unknown`.
     pub(super) fn finish_mutation(
         &self,

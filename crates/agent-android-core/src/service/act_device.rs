@@ -1717,6 +1717,7 @@ impl AndroidClient {
         let mut dispatch = None;
         let res = async {
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.owe_quarantine(&mut dispatch, "send_input_fast", serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("send_input_fast")?;
             let mut fg_pkgs = self
@@ -1914,7 +1915,7 @@ impl AndroidClient {
             started,
             &res,
         );
-        self.taint.end_dispatch(dispatch);
+        self.end_dispatch(dispatch);
         res
     }
 
@@ -2006,6 +2007,7 @@ impl AndroidClient {
         let mut dispatch = None;
         let res = async {
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.owe_quarantine(&mut dispatch, &format!("otg_{act}"), serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("otg:{act}"))?;
             let mut fg_pkgs = self
@@ -2489,7 +2491,7 @@ impl AndroidClient {
             started,
             &res,
         );
-        self.taint.end_dispatch(dispatch);
+        self.end_dispatch(dispatch);
         res
     }
 

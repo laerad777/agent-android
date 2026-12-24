@@ -23,3 +23,4 @@
 - A full OAuth client table now evicts an unused registration instead of refusing new ones.
 - A session taint that cannot be saved (full or read-only disk) stays in force, also after a restart, until it has been saved and read back. Each mutating action is recorded in `agent-android-pending/` in the runtime directory before it is sent and refused if that fails; a process that is killed or cancels an action mid-way leaves the session tainted until the next `observe`.
 - Starting a logcat capture for another device drops the previous device's lines.
+- A HID quarantine that cannot be saved stays in force, also after a restart, until it is saved and read back. A HID action (`uhid_*`, `otg_key`, `otg_mouse`, `send_input_fast`) whose process is killed or cancels it mid-way now quarantines the device, as an unknown outcome does.

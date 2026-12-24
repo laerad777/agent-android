@@ -2694,7 +2694,9 @@ impl AndroidClient {
             ax_nodes: raw_ax_nodes,
             ime_bounds,
         });
-        // A fresh successful observation clears any `Outcome::Unknown` session taint.
+        // A fresh successful observation clears any `Outcome::Unknown` session taint. A HID
+        // quarantine still owed is saved first; while it cannot be, the taint stays too.
+        let _ = self.quarantine.settle();
         self.taint.clear_on_observe(&obs_id);
         self.journal.record_with_extras(
             "observe",
