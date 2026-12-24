@@ -227,7 +227,6 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "audit.jsonl",
     "audit.jsonl.1",
     "taint.json",
-    "taint.probe",
     "state_journal.json",
     "request_ids.json",
     "steering.jsonl",
@@ -241,6 +240,7 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
 /// What else [`claim_user_runtime_dir`] looks for: state the MCP path check covers otherwise.
 const OTHER_STATE_NAMES: &[&str] = &[
     crate::service::SESSIONS_DIR,
+    crate::journal::PENDING_DIR,
     "quarantine",
     "device-control",
     "mock-control",
@@ -273,6 +273,7 @@ fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
                 let seg_l = seg.to_string_lossy().to_ascii_lowercase();
                 if matches!(seg_l.as_str(), "quarantine" | "control_lock")
                     || seg_l == crate::service::SESSIONS_DIR
+                    || seg_l == crate::journal::PENDING_DIR
                 {
                     return true;
                 }

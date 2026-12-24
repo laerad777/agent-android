@@ -98,63 +98,6 @@ fn taint_holds_when_it_cannot_be_persisted() {
     assert_eq!(taint.assert_clean().unwrap_err().code(), "SESSION_TAINTED");
 }
 
-#[cfg(unix)]
-#[test]
-fn nothing_is_admitted_while_no_record_can_be_saved() {
-    let tmp = tempfile::tempdir().unwrap();
-    let taint = TaintTracker::with_path(tmp.path().join("t".repeat(250)));
-    assert_eq!(taint.assert_clean().unwrap_err().code(), "SESSION_TAINTED");
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// A directory that takes no new file makes every save fail, as a full disk does. Not for root,
-/// whom the mode does not stop.
-#[cfg(unix)]
-#[test]
-fn a_failed_save_blocks_until_a_record_is_saved_also_after_a_restart() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("taint.json");
-    let taint = TaintTracker::with_path(path.clone());
-    taint.assert_clean().unwrap();
-
-    set_mode(tmp.path(), 0o500);
-    taint.mark_tainted("tap", "socket dropped mid-dispatch", Some(1));
-    taint.clear_on_observe("obs_while_full");
-    let held = taint.assert_clean().unwrap_err().code().to_string();
-    let restarted = TaintTracker::with_path(path.clone());
-    let after_restart = restarted.assert_clean().unwrap_err().code().to_string();
-
-    set_mode(tmp.path(), 0o700);
-    assert_eq!(held, "SESSION_TAINTED");
-    assert_eq!(after_restart, "SESSION_TAINTED");
-    // Freed space alone opens nothing: the change that was blocked stays blocked.
-    let later = TaintTracker::with_path(path.clone());
-    assert_eq!(later.assert_clean().unwrap_err().code(), "SESSION_TAINTED");
-    later.clear_on_observe("obs_after");
-    later.assert_clean().unwrap();
-    TaintTracker::with_path(path).assert_clean().unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn a_clean_record_that_could_not_be_emptied_is_not_trusted_after_a_restart() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("taint.json");
-    std::fs::write(&path, br#"{"tainted":false,"generation":0}"#).unwrap();
-
-    set_mode(&path, 0o400);
-    set_mode(tmp.path(), 0o500);
-    TaintTracker::with_path(path.clone()).mark_tainted("tap", "socket dropped", Some(1));
-    let restarted = TaintTracker::with_path(path).assert_clean();
-    set_mode(tmp.path(), 0o700);
-
-    assert_eq!(restarted.unwrap_err().code(), "SESSION_TAINTED");
-}
-
 #[test]
 fn damaged_takeover_counter_rejects_observations_and_is_not_reset() {
     let tmp = tempfile::tempdir().unwrap();

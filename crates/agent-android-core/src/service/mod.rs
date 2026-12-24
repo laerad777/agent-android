@@ -44,7 +44,7 @@ use crate::control_lock::{ControlLock, KeepAwakeManager};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::estop::EstopController;
 use crate::eval::Postcondition;
-use crate::journal::{ExecutionJournal, TaintTracker};
+use crate::journal::{Dispatch, ExecutionJournal, TaintTracker};
 use crate::policy::ControlPolicy;
 use crate::privacy::PseudonymStore;
 use crate::quarantine::HIDInputQuarantine;
@@ -1073,20 +1073,25 @@ impl AndroidClient {
     /// Fail-closed preflight shared by every mutating entry point: refuses on E-STOP
     /// (`ESTOP_ACTIVE`), quarantined HID input (`INPUT_QUARANTINED`), tainted session
     /// (`SESSION_TAINTED`), and stale `control_epoch` tokens (`EPOCH_MISMATCH`).
+    ///
+    /// The returned write-ahead record goes to [`TaintTracker::end_dispatch`] once the outcome
+    /// has been through `finish_mutation`; left behind, it taints the session.
+    #[must_use = "end the dispatch after recording its outcome"]
     pub(super) fn preflight_mutation(
         &self,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<Dispatch>> {
         self.preflight_mutation_for_serial(None, control_epoch, session_key)
     }
 
+    #[must_use = "end the dispatch after recording its outcome"]
     pub(super) fn preflight_mutation_for_serial(
         &self,
         serial: Option<&str>,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<Dispatch>> {
         self.estop.check_fast()?;
         let eff_serial = self.effective_quarantine_serial(serial);
         self.quarantine.assert_not_quarantined(&eff_serial)?;
@@ -1134,8 +1139,10 @@ impl AndroidClient {
                     self.record_observed_epoch(session_key, lease.epoch);
                 }
             }
+            return self.taint.begin_dispatch();
         }
-        Ok(())
+        // A read-only session sends nothing.
+        Ok(None)
     }
 
     /// Record a redacted journal entry for `action` and taint the session on `Outcome::Unknown`.
