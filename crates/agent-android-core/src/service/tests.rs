@@ -5092,10 +5092,7 @@ async fn a_quarantine_that_cannot_be_saved_blocks_across_restarts_until_it_is_sa
     mock.state.lock().unwrap().mock_hid_lost = true;
     writable(false);
     key(&client).await.unwrap_err();
-    assert_eq!(
-        key(&client).await.unwrap_err().code(),
-        "INPUT_QUARANTINED"
-    );
+    assert_eq!(key(&client).await.unwrap_err().code(), "INPUT_QUARANTINED");
     drop(client);
     assert_eq!(
         key(&start().1).await.unwrap_err().code(),
@@ -5108,10 +5105,7 @@ async fn a_quarantine_that_cannot_be_saved_blocks_across_restarts_until_it_is_sa
     let (_, client) = start();
     client.observe(&ObserveOptions::default()).await.unwrap();
     assert!(recorded());
-    assert_eq!(
-        key(&client).await.unwrap_err().code(),
-        "INPUT_QUARANTINED"
-    );
+    assert_eq!(key(&client).await.unwrap_err().code(), "INPUT_QUARANTINED");
     crate::quarantine::HIDInputQuarantine::new(tmp.path().to_path_buf())
         .with_skip_lineage_check_for_test(true)
         .clear_operator_only(crate::backend::MOCK_DEVICE_SERIAL)

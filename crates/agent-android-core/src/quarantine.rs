@@ -128,7 +128,9 @@ impl HIDInputQuarantine {
         let bytes = serde_json::to_vec_pretty(record)?;
         write_private_bytes(&path, &bytes)?;
         if read_private_bytes(&path)? != Some(bytes) {
-            return Err(std::io::Error::other("the quarantine record reads back differently").into());
+            return Err(
+                std::io::Error::other("the quarantine record reads back differently").into(),
+            );
         }
         Ok(())
     }

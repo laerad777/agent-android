@@ -608,7 +608,10 @@ fn a_users_folder_with_files_under_our_names_is_refused_and_kept() {
     std::fs::write(&mine, "my own notes").unwrap();
 
     for (binary, args) in [
-        (env!("CARGO_BIN_EXE_agent-android"), &["--mock", "pause"][..]),
+        (
+            env!("CARGO_BIN_EXE_agent-android"),
+            &["--mock", "pause"][..],
+        ),
         (env!("CARGO_BIN_EXE_agent-android-mcp"), &["--mock"][..]),
     ] {
         let out = program(binary, tmp.path(), args)

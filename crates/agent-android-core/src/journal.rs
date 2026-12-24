@@ -221,7 +221,11 @@ pub struct Dispatch {
 impl Dispatch {
     /// Note on the record, before HID input is sent, that losing its outcome owes a quarantine:
     /// see [`crate::quarantine::HIDInputQuarantine::settle`].
-    pub(crate) fn owe_quarantine(&mut self, serial_hash: &str, action: &str) -> std::io::Result<()> {
+    pub(crate) fn owe_quarantine(
+        &mut self,
+        serial_hash: &str,
+        action: &str,
+    ) -> std::io::Result<()> {
         self.file
             .write_all(format!("{serial_hash}\n{action}").as_bytes())?;
         self.file.sync_all()?;

@@ -216,8 +216,8 @@ impl TypedSecrets {
         for node in &mut dump.nodes {
             let in_app = shown.iter().any(|f| f.package == node.package);
             // A keyboard may offer what was typed as a suggestion.
-            let pin =
-                (node.is_ime && any_pin) || known.iter().any(|f| f.pin && f.package == node.package);
+            let pin = (node.is_ime && any_pin)
+                || known.iter().any(|f| f.pin && f.package == node.package);
             let ime_short = node.is_ime && shown.iter().any(|f| f.before.is_some());
             let before: Vec<&BTreeSet<String>> = shown
                 .iter()
@@ -279,7 +279,12 @@ impl TypedSecrets {
     fn withhold(&self, texts: Vec<&mut String>) -> CoreResult<bool> {
         let fields = self.fields()?;
         let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        let running = || fields.iter().filter(|(_, lasting)| *lasting).map(|(f, _)| f);
+        let running = || {
+            fields
+                .iter()
+                .filter(|(_, lasting)| *lasting)
+                .map(|(f, _)| f)
+        };
         let any_pin = running().any(|f| f.pin);
         let any_short = running().any(|f| f.before.is_some());
         for text in texts {
@@ -7713,10 +7718,7 @@ impl AndroidBackend for MockAndroidBackend {
             .unwrap_or_else(|e| e.into_inner())
             .mock_hid_lost
         {
-            return Err(CoreError::unknown(
-                "TIMEOUT",
-                "Mock HID connection dropped",
-            ));
+            return Err(CoreError::unknown("TIMEOUT", "Mock HID connection dropped"));
         }
         let unavailable = self
             .state
