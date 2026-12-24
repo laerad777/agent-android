@@ -994,6 +994,80 @@ async fn a_receipt_covers_only_the_risk_the_first_read_showed() {
     }
 }
 
+/// A selector, label or point is looked at again once a banner is closed, and what the second read
+/// shows is judged like the first: hidden keypads and web pages that tell nothing included.
+#[tokio::test]
+async fn the_second_read_judges_every_way_of_naming_a_target() {
+    use ApprovalPolicyMode::{BrokerRequired, ConfirmFlag, DenyAll};
+    let plain = button("Continue", WIDE);
+    let secret = secret_field() + &plain;
+    let web = format!(
+        r#"<node class="android.webkit.WebView" package="{APP}" enabled="true" bounds="[0,100][1080,2300]" />"#
+    );
+    let keypad: String = (1..=9)
+        .map(|d| {
+            let (x, y) = (40 + (d - 1) % 3 * 340, 1100 + (d - 1) / 3 * 120);
+            node(
+                "Button",
+                &format!(r#"text="{d}" resource-id="{APP}:id/secure_keypad_{d}" clickable="true""#),
+                [x, y, x + 300, y + 100],
+            )
+        })
+        .collect();
+    let by_selector = json!({"action": "tap", "selector": "Continue"});
+    let by_label = json!({"action": "tap", "label": "Continue"});
+    for (mode, code) in [
+        (ConfirmFlag, "APPROVAL_REQUIRED"),
+        (BrokerRequired, "APPROVAL_RECEIPT_REQUIRED"),
+        (DenyAll, "APPROVAL_DENIED_BY_POLICY"),
+    ] {
+        for (how, value, second, want) in [
+            (ReadAgain::Banner, &by_selector, &secret, code),
+            (ReadAgain::Banner, &by_label, &secret, code),
+            (ReadAgain::Banner, &tap(false), &secret, code),
+            (ReadAgain::Keyboard, &by_selector, &web, code),
+            (ReadAgain::Banner, &tap(false), &web, code),
+            (
+                ReadAgain::Keyboard,
+                &by_selector,
+                &(keypad.clone() + &plain),
+                "HIDDEN_KEYPAD_BLOCKED",
+            ),
+        ] {
+            let mut device = Device::new();
+            device.client = client_on(&device.backend, &device.runtime).with_approval_mode(mode);
+            device.show(&plain);
+            cover(&device, how, &plain, second);
+            let mut value = value.clone();
+            value["confirm_risky"] = json!(false);
+            value["banner_guard"] = json!(how == ReadAgain::Banner);
+            let got = device.act(value.clone()).await;
+            let case = format!("{mode:?} {how:?} {value}");
+            assert_eq!(got.err().as_deref(), Some(want), "{case}");
+            assert_eq!(taps(&device), 0, "{case}");
+        }
+    }
+}
+
+/// A receipt for one amount is none for another that shows only on the second read.
+#[tokio::test]
+async fn a_receipt_does_not_cover_another_button_of_the_same_risk() {
+    let device = {
+        let mut device = Device::new();
+        device.client = client_on(&device.backend, &device.runtime)
+            .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+        device
+    };
+    let (first, second) = (button("Pay ₩1,000", WIDE), button("Pay ₩900,000", WIDE));
+    device.show(&first);
+    cover(&device, ReadAgain::Keyboard, &first, &second);
+    let mut value = json!({"action": "tap", "selector": "Pay"});
+    value["approval_receipt"] = receipt_for(&device, &value);
+    let got = device.act(value).await;
+    assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
+    assert_eq!(taps(&device), 0);
+}
+
 /// An app on the block list that only the second read shows is judged as it is on the first.
 #[tokio::test]
 async fn a_blocked_app_shown_by_the_second_read_is_not_pressed() {

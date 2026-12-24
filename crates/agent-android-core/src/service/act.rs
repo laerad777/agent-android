@@ -1245,8 +1245,12 @@ impl AndroidClient {
         // `confirm_flag` only; otherwise an approval covers just the risk the first read showed.
         let flag_approves =
             req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag;
-        let judge_second = |risk: TapRisk| -> CoreResult<()> {
-            if flag_approves || tap_risk.as_ref() == Some(&risk) {
+        // An approval of "Pay ₩1,000" is none of "Pay ₩900,000", though "pay" is the risk of both.
+        let first_target = resolved_target_idx
+            .and_then(|i| resolved_ax_nodes.get(i))
+            .map(|n| n.label.clone());
+        let judge_second = |risk: TapRisk, same_target: bool| -> CoreResult<()> {
+            if flag_approves || (same_target && tap_risk.as_ref() == Some(&risk)) {
                 return Ok(());
             }
             let (code, next) = match self.policy.approval_mode {
@@ -1273,6 +1277,15 @@ impl AndroidClient {
                     "package": risk.package,
                 }),
             ))
+        };
+        // The first match of the selector or label on another read of the screen.
+        let found_again = |nodes: &[AxNode], label: Option<&str>| -> Option<usize> {
+            let query = match req.selector {
+                Some(ref selector) => SelectorQuery::parse_value(selector).ok()?,
+                None => SelectorQuery::parse_str(label?).ok()?,
+            };
+            let first = query.find_matches(nodes).first().copied()?;
+            nodes.iter().position(|n| std::ptr::eq(n, first))
         };
         if req.banner_guard {
             let st_opt = match cached_status {
@@ -1355,7 +1368,7 @@ impl AndroidClient {
                     .map_err(|err| unread_target(raw_ref, &err, &act_name, effective_confirm))?;
                 resolved_ime_bounds = live_ax.ime_bounds;
                 if let Some(reason) = cut_short(&live_ax) {
-                    judge_second(TapRisk::screen_unreadable(reason))?;
+                    judge_second(TapRisk::screen_unreadable(reason), true)?;
                 }
                 // Closing a banner moves the page, so the element may be anywhere on it now.
                 let live_idx =
@@ -1364,6 +1377,43 @@ impl AndroidClient {
                 resolved_xy = Some(pick_unoccluded_tap_point(&live_ax.nodes, live_idx));
                 resolved_target_idx = Some(live_idx);
                 resolved_ax_nodes = live_ax.nodes;
+                looked_again = true;
+            } else if matches!(
+                act_name.as_str(),
+                "tap" | "double_tap" | "long_press" | "fill" | "set_slider"
+            ) && let Some((x, y)) = resolved_xy
+            {
+                // A selector, label or point names something on the screen behind the banner too.
+                let (ax, _) = self
+                    .backend
+                    .dump_ax_tree(
+                        serial_opt,
+                        false,
+                        false,
+                        req.display_id,
+                        Some(Duration::from_secs(5)),
+                    )
+                    .await
+                    .map_err(|err| {
+                        unread_target("the target", &err, &act_name, effective_confirm)
+                    })?;
+                resolved_ime_bounds = ax.ime_bounds;
+                if let Some(reason) = cut_short(&ax) {
+                    judge_second(TapRisk::screen_unreadable(reason), true)?;
+                }
+                resolved_target_idx = if target_from_raw_coords {
+                    resolve_node_at_point(&ax.nodes, x, y).0
+                } else {
+                    let idx = found_again(&ax.nodes, req.label.as_deref()).ok_or_else(|| {
+                        CoreError::coded(
+                            "ELEMENT_NOT_FOUND",
+                            "The target is not on the screen behind the banner.",
+                        )
+                    })?;
+                    resolved_xy = Some(pick_unoccluded_tap_point(&ax.nodes, idx));
+                    Some(idx)
+                };
+                resolved_ax_nodes = ax.nodes;
                 looked_again = true;
             }
         }
@@ -1405,7 +1455,7 @@ impl AndroidClient {
                     unread_target(target, &err, &act_name, effective_confirm)
                 })?;
                 if let Some(reason) = cut_short(&ax2) {
-                    judge_second(TapRisk::screen_unreadable(reason))?;
+                    judge_second(TapRisk::screen_unreadable(reason), true)?;
                 }
                 {
                     resolved_ime_bounds = ax2.ime_bounds;
@@ -1420,22 +1470,8 @@ impl AndroidClient {
                             )
                             .map_err(|stale| gone_ref(raw_ref, stale))?,
                         )
-                    } else if let Some(ref sel_val) = req.selector {
-                        SelectorQuery::parse_value(sel_val).ok().and_then(|q| {
-                            let ms = q.find_matches(&ax2.nodes);
-                            ms.first()
-                                .copied()
-                                .and_then(|f| ax2.nodes.iter().position(|n| std::ptr::eq(n, f)))
-                        })
-                    } else if let Some(ref lbl) = resolved_label {
-                        SelectorQuery::parse_str(lbl).ok().and_then(|q| {
-                            let ms = q.find_matches(&ax2.nodes);
-                            ms.first()
-                                .copied()
-                                .and_then(|f| ax2.nodes.iter().position(|n| std::ptr::eq(n, f)))
-                        })
                     } else {
-                        None
+                        found_again(&ax2.nodes, resolved_label.as_deref())
                     };
                     if let Some(idx) = re_idx {
                         resolved_xy = Some(pick_unoccluded_tap_point(&ax2.nodes, idx));
@@ -1462,6 +1498,7 @@ impl AndroidClient {
 
         // What is pressed is what that second read showed, so that has to pass the gates as well.
         if looked_again && let Some((x, y)) = resolved_xy {
+            detect_hidden_secure_keypad(&resolved_ax_nodes)?;
             let target = resolved_target_idx.and_then(|i| resolved_ax_nodes.get(i));
             let presses = press_gate::presses_of(
                 &act_name,
@@ -1511,13 +1548,18 @@ impl AndroidClient {
                     flag_approves,
                 )?;
             }
-            let risk = risk.or_else(|| {
-                press_gate::inspect(&resolved_ax_nodes, &presses)
-                    .risk()
-                    .cloned()
-            });
+            let risk = risk
+                .or_else(|| {
+                    press_gate::inspect(&resolved_ax_nodes, &presses)
+                        .risk()
+                        .cloned()
+                })
+                .or_else(|| {
+                    is_on_silent_web_page(&resolved_ax_nodes, x, y)
+                        .then(|| TapRisk::screen_unreadable(SILENT_WEB_PAGE.to_string()))
+                });
             if let Some(risk) = risk {
-                judge_second(risk)?;
+                judge_second(risk, target.map(|n| &n.label) == first_target.as_ref())?;
             }
         }
 
