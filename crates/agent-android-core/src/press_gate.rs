@@ -189,6 +189,11 @@ pub(crate) fn presses_of(act_name: &str, req: &AndroidAction, at: Resolved) -> V
                 presses.push(PressAt::tap(x, y));
                 let submit = req.submit.then_some(PressAt::Submit(x, y));
                 typed_presses(&mut presses, text, Some((x, y)), submit);
+                // The mixed text a caller could slip past a numeric field is not the caller's
+                // here: the owner of a secret chose it, and a password may well hold digits.
+                if req.secret_alias.is_some() && text.chars().any(char::is_alphabetic) {
+                    presses.retain(|press| !matches!(press, PressAt::Digits(_)));
+                }
             }
         }
         Reach::Path => {
