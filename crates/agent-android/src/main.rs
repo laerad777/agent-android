@@ -569,7 +569,7 @@ enum Commands {
         #[arg(long)]
         control_epoch: Option<u64>,
     },
-    /// Type a stored secret (by alias) into a target field; the value is never printed, logged or journaled (--allow-control).
+    /// Type a stored secret (by alias) into a password field of a host-bound app; the value is never printed, logged or journaled (--allow-control).
     FillSecret {
         /// Secret alias resolved host-side by the configured secret provider.
         #[arg(long)]
@@ -580,7 +580,7 @@ enum Commands {
         /// Foreground package allowlist (exact name, or prefix ending with `.`); repeatable.
         #[arg(long = "allowed-package")]
         allowed_package: Vec<String>,
-        /// Permit any foreground package that is not financial / auth / keyguard / SystemUI.
+        /// Do not narrow the host binding by package (financial / auth / keyguard / SystemUI stay refused).
         #[arg(long)]
         allow_any_non_sensitive: bool,
         /// Target element ref (e.g. `@e3`).

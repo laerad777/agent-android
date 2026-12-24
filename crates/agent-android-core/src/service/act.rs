@@ -22,7 +22,9 @@ use crate::policy::{
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
-use crate::secrets::{SecretAccessScope, ZeroizingSecret, validate_secret_alias};
+use crate::secrets::{
+    SecretAccessScope, ZeroizingSecret, alias_packages_env_name, validate_secret_alias,
+};
 use crate::selector::SelectorQuery;
 use crate::state_journal::zen_mode_to_dnd_name;
 use agent_android_protocol::DeviceStatus;
@@ -84,7 +86,7 @@ impl AndroidClient {
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req).await,
+            Ok(()) => self.act_inner(req, None).await,
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {
@@ -142,7 +144,12 @@ impl AndroidClient {
     }
 
     /// Inner `act` pipeline (policy gates + backend dispatch) without taint/journal bookkeeping.
-    pub(super) async fn act_inner(&self, req: &AndroidAction) -> CoreResult<Value> {
+    /// `secret_binding` is set when `text` is a secret: the packages its alias is bound to.
+    pub(super) async fn act_inner(
+        &self,
+        req: &AndroidAction,
+        secret_binding: Option<&SecretAccessScope>,
+    ) -> CoreResult<Value> {
         let act_name = normalize_action_name(&req.action);
         let serial_opt = self.eff_serial(req.serial.as_deref());
 
@@ -1194,6 +1201,10 @@ impl AndroidClient {
                     .tap(x, y, serial_opt, false, 0.04, req.display_id)
                     .await?;
                 tokio::time::sleep(Duration::from_millis(180)).await;
+                if let Some(binding) = secret_binding {
+                    self.require_secret_field(binding, serial_opt, req.display_id)
+                        .await?;
+                }
                 let method = req.type_method.as_deref().unwrap_or("auto");
                 if req.display_id.is_some()
                     || req.no_clipboard_no_argv
@@ -1990,6 +2001,41 @@ impl AndroidClient {
         }
     }
 
+    /// A secret goes only into a password field that holds input focus after the tap, in a
+    /// package bound to its alias: the tap can miss the field or bring another app forward.
+    async fn require_secret_field(
+        &self,
+        binding: &SecretAccessScope,
+        serial_opt: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<()> {
+        let (ax, _) = self
+            .backend
+            .dump_ax_tree(
+                serial_opt,
+                false,
+                true,
+                display_id,
+                Some(Duration::from_secs(5)),
+            )
+            .await?;
+        let mut focused = ax
+            .nodes
+            .iter()
+            .filter(|n| n.focused && (n.password || n.role == "input"))
+            .peekable();
+        if focused.peek().is_some()
+            && focused.all(|n| n.password && binding.is_explicitly_allowlisted(&n.package))
+        {
+            return Ok(());
+        }
+        self.policy.record_policy_refusal();
+        Err(CoreError::policy(
+            "SECRET_FIELD_REQUIRED",
+            "Refusing secret injection: the focused field is not a password field of a package bound to this alias. Hand other fields, such as a one-time code box, to the human.",
+        ))
+    }
+
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
     /// field without ever exposing the raw value in responses, audit logs, journal entries or
     /// error strings.
@@ -2193,6 +2239,22 @@ impl AndroidClient {
                 "Host secret resolution task failed to complete.",
             )
         })??;
+        // The request scope above can only narrow what the host has bound to this alias.
+        let binding = SecretAccessScope {
+            allowed_packages: self.secret_provider.allowed_packages(&alias),
+            allow_any_non_sensitive: false,
+        };
+        if !binding.is_explicitly_allowlisted(&fg_pkg) {
+            self.policy.record_policy_refusal();
+            let setting = alias_packages_env_name(&alias);
+            return Err(CoreError::policy_with_details(
+                "SECRET_SCOPE_DENIED",
+                format!(
+                    "Secret alias '{alias}' is not bound to package '{fg_pkg}'. On the host running agent-android set {setting}=com.example.app (comma-separated names of the apps this secret belongs to), then restart it."
+                ),
+                json!({ "foreground_package": fg_pkg, "setting": setting }),
+            ));
+        }
         let provider_name = req
             .provider
             .as_deref()
@@ -2222,7 +2284,7 @@ impl AndroidClient {
             no_clipboard_no_argv: true,
             ..Default::default()
         };
-        let outcome = self.act_inner(&fill).await;
+        let outcome = self.act_inner(&fill, Some(&binding)).await;
         if let Some(raw) = fill.text.take() {
             // Zeroize the transient plaintext copy handed to the typing path.
             drop(ZeroizingSecret::new(raw));

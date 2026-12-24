@@ -1,4 +1,4 @@
-//! Audit F3, F4, F5 through the built binary. Every invocation is offline: `--mock`, or a
+//! Audit F2 to F5 through the built binary. Every invocation is offline: `--mock`, or a
 //! `--mock` daemon on a private runtime dir.
 
 #![cfg(unix)]
@@ -169,9 +169,14 @@ impl Drop for Mcp {
 
 impl Mcp {
     fn start(runtime_dir: &Path, global: &[&str]) -> Self {
+        Self::start_with_env(runtime_dir, global, &[])
+    }
+
+    fn start_with_env(runtime_dir: &Path, global: &[&str], env: &[(&str, &str)]) -> Self {
         let mut args = global.to_vec();
         args.extend(["--allow-control", "mcp"]);
         let mut child = cli(runtime_dir, &args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -188,6 +193,13 @@ impl Mcp {
     }
 
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let (is_error, text) = self.call_raw(tool, arguments);
+        assert!(!is_error, "{tool}: {text}");
+        serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+
+    /// The tool result's `isError` flag and text.
+    fn call_raw(&mut self, tool: &str, arguments: Value) -> (bool, String) {
         self.next_id += 1;
         let req = json!({
             "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
@@ -199,9 +211,9 @@ impl Mcp {
             assert!(self.stdout.read_line(&mut line).unwrap() > 0, "mcp closed");
             let msg: Value = serde_json::from_str(&line).unwrap();
             if msg["id"] == self.next_id {
-                let text = msg["result"]["content"][0]["text"].as_str().unwrap_or("");
-                assert_ne!(msg["result"]["isError"], true, "{tool}: {msg}");
-                return serde_json::from_str(text).unwrap_or(Value::Null);
+                let result = &msg["result"];
+                let text = result["content"][0]["text"].as_str().unwrap_or("");
+                return (result["isError"] == true, text.to_string());
             }
         }
     }
@@ -309,4 +321,34 @@ fn mcp_exit_leaves_a_live_daemons_captures_until_the_daemon_stops() {
     ok(cli(tmp.path(), &["daemon", "stop"]));
     assert!(wait_exit(&mut daemon.0).success());
     assert!(!observations.exists(), "captures outlived the daemon");
+}
+
+#[test]
+fn fill_secret_is_bound_by_the_host_and_refuses_a_plain_field() {
+    const SECRET: &str = "Zq9-SYNTHETIC-pw!42";
+    let attempt = |binding: &[(&str, &str)]| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = vec![("AGENT_ANDROID_SECRET_DEMO", SECRET)];
+        env.extend_from_slice(binding);
+        let mut mcp = Mcp::start_with_env(tmp.path(), &["--mock"], &env);
+        mcp.call("android_control_lock", json!({ "operation": "acquire" }));
+        mcp.call("android_observe", json!({}));
+        // The mock's focused search box is not a password field.
+        let (is_error, text) = mcp.call_raw(
+            "android_fill_secret",
+            json!({ "alias": "demo", "selector": "Search settings", "allow_any_non_sensitive": true }),
+        );
+        assert!(is_error, "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+        text
+    };
+
+    let unbound = attempt(&[]);
+    assert!(unbound.contains("SECRET_SCOPE_DENIED"), "{unbound}");
+    assert!(
+        unbound.contains("AGENT_ANDROID_ALIAS_PACKAGES_DEMO=com.example.app"),
+        "{unbound}"
+    );
+    let bound = attempt(&[("AGENT_ANDROID_ALIAS_PACKAGES_DEMO", "com.android.settings")]);
+    assert!(bound.contains("SECRET_FIELD_REQUIRED"), "{bound}");
 }

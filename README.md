@@ -34,6 +34,21 @@ agent-android --allow-control type "안녕하세요 Wi-Fi 123"
 agent-android add-mcp claude --allow-control
 ```
 
+### Stored secrets (`fill-secret`)
+
+`fill-secret` (MCP `android_fill_secret`) types a value the agent only knows by alias. Both settings live in the environment of the process that runs `agent-android` (the daemon or MCP server):
+
+```bash
+export AGENT_ANDROID_SECRET_DEMO='...'                     # the value (or keychain / vault CLI)
+export AGENT_ANDROID_ALIAS_PACKAGES_DEMO=com.example.app   # apps it may be typed into
+
+agent-android --allow-control fill-secret --alias demo --selector 'Password' --allowed-package com.example.app
+```
+
+- Every alias needs the package binding, whichever provider holds the value. Separate packages with commas; an entry ending in `.` matches a prefix. In the variable name the alias is upper case, with `.` and `-` as `_`.
+- The field that holds focus after the tap must be a password field of a bound app. Any other field, such as a one-time code box, is refused.
+- `--allowed-package` or `--allow-any-non-sensitive` is still required and can only narrow the binding.
+
 ---
 
 > **Status:** `v0.9.4` live on [crates.io](https://crates.io/crates/agent-android) (`cargo install agent-android`).  

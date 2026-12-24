@@ -6746,6 +6746,13 @@ mod tests {
         let mock = Arc::new(agent_android_core::MockAndroidBackend::new());
         let provider = agent_android_core::InMemorySecretProvider::new();
         provider.insert("login_pw", MCP_TEST_SECRET).unwrap();
+        provider
+            .bind("login_pw", &["com.android.settings"])
+            .unwrap();
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy rotation="0"><node class="android.widget.EditText" package="com.android.settings" content-desc="Search settings" password="true" focused="true" clickable="true" enabled="true" bounds="[48,240][1032,360]" /></hierarchy>"#
+                .into(),
+        );
         let client = Arc::new(
             AndroidClient::with_backend(
                 mock.clone(),

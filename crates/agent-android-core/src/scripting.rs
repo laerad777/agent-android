@@ -1719,9 +1719,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(InMemorySecretProvider::new());
         secrets.insert("app_pin", "948271").unwrap();
+        secrets.bind("app_pin", &["com.android.settings"]).unwrap();
+        let mock = Arc::new(crate::MockAndroidBackend::new());
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy rotation="0"><node class="android.widget.EditText" package="com.android.settings" content-desc="Search settings" password="true" focused="true" clickable="true" enabled="true" bounds="[48,240][1032,360]" /></hierarchy>"#
+                .into(),
+        );
         let client = Arc::new(
-            AndroidClient::mock(true, false, false, None, Some(tmp.path()))
-                .with_secret_provider(secrets),
+            AndroidClient::with_backend(
+                mock,
+                None,
+                true,
+                false,
+                false,
+                None,
+                tmp.path().to_path_buf(),
+            )
+            .with_secret_provider(secrets),
         );
         let res = run_script(
             client,

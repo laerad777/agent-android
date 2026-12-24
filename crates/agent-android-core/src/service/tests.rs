@@ -1887,12 +1887,104 @@ async fn observe_search_ref(client: &AndroidClient) -> (String, String) {
     (target["ref"].as_str().unwrap().to_string(), obs_id)
 }
 
+/// A login field and a notes field of `package`; `focused_password` says which holds focus.
+fn secret_screen(package: &str, focused_password: bool) -> String {
+    let node = |label: &str, password: bool, focused: bool, top: u32| {
+        format!(
+            r#"<node text="" class="android.widget.EditText" package="{package}" content-desc="{label}" password="{password}" focused="{focused}" clickable="true" enabled="true" bounds="[48,{top}][1032,{}]" />"#,
+            top + 120
+        )
+    };
+    format!(
+        r#"<hierarchy rotation="0">{}{}</hierarchy>"#,
+        node("Search settings", true, focused_password, 240),
+        node("Note", false, !focused_password, 480),
+    )
+}
+
+#[tokio::test]
+async fn fill_secret_needs_a_bound_package_and_a_focused_password_field() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, client) = rw_client(tmp.path());
+    let provider = Arc::new(InMemorySecretProvider::new());
+    provider.insert("login_pw", TEST_SECRET).unwrap();
+    let client = client.with_secret_provider(provider.clone());
+    client
+        .control_lock_op("acquire", Some("sess"), Some("qa"), None, Some(60), false)
+        .await
+        .unwrap();
+    let show = |package: &str, focused_password: bool| {
+        mock.state.lock().unwrap().custom_ax_xml = Some(secret_screen(package, focused_password));
+    };
+    show("com.android.settings", true);
+    let (target_ref, _) = observe_search_ref(&client).await;
+    let req = FillSecretRequest {
+        alias: "login_pw".into(),
+        allow_any_non_sensitive: true,
+        target_ref: Some(target_ref),
+        session_key: Some("sess".into()),
+        ..Default::default()
+    };
+    let refused = |want: &'static str| {
+        let attempt = client.fill_secret(req.clone());
+        let mock = mock.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let err = attempt.await.expect_err(want);
+            assert_eq!(err.code(), want, "{err}");
+            assert_eq!(err.exit_code(), EXIT_POLICY);
+            assert!(!err.to_string().contains(TEST_SECRET));
+            assert!(mock.state.lock().unwrap().typed_text.is_empty());
+            err.to_string()
+        }
+    };
+
+    // No binding: the request cannot grant one, and the error says what to set.
+    let message = refused("SECRET_SCOPE_DENIED").await;
+    assert!(
+        message.contains("AGENT_ANDROID_ALIAS_PACKAGES_LOGIN_PW=com.example.app"),
+        "{message}"
+    );
+    provider.bind("login_pw", &["com.example.bank"]).unwrap();
+    refused("SECRET_SCOPE_DENIED").await;
+
+    provider
+        .bind("login_pw", &["com.android.settings"])
+        .unwrap();
+    // The tap left the notes field focused.
+    show("com.android.settings", false);
+    refused("SECRET_FIELD_REQUIRED").await;
+    // The tap opened another app's password field.
+    show("com.example.other", true);
+    refused("SECRET_FIELD_REQUIRED").await;
+
+    show("com.android.settings", true);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(client.fill_secret(req.clone()).await.unwrap()["ok"], true);
+    assert_eq!(mock.state.lock().unwrap().typed_text, TEST_SECRET);
+
+    // The mock now echoes the value into the notes field, as a revealed password would, and a
+    // toast repeats it. No later dump shows it.
+    mock.state.lock().unwrap().toasts = vec![format!("saved {TEST_SECRET}")];
+    let (observed, _) = client.observe(&ObserveOptions::default()).await.unwrap();
+    assert!(!observed.to_string().contains(TEST_SECRET), "{observed}");
+    let read = client
+        .dispatch("read", json!({ "include_xml": true }))
+        .await
+        .unwrap();
+    assert!(!read.to_string().contains(TEST_SECRET), "{read}");
+}
+
 #[tokio::test]
 async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let (mock, client) = rw_client(tmp.path());
     let provider = InMemorySecretProvider::new();
     provider.insert("login_pw", TEST_SECRET).unwrap();
+    provider
+        .bind("login_pw", &["com.android.settings"])
+        .unwrap();
+    mock.state.lock().unwrap().custom_ax_xml = Some(secret_screen("com.android.settings", true));
     let client = client
         .with_blocked_prefixes(vec![
             "viva.republica.toss".into(),

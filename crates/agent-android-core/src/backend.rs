@@ -41,6 +41,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{CoreError, CoreResult};
 use crate::eval::{DeviceFileProbe, validate_content_provider_uri, validate_device_eval_path};
+use crate::secrets::ZeroizingSecret;
 
 const DISABLE_SCRCPY_ENV: &str = "AGENT_ANDROID_DISABLE_SCRCPY";
 const WEBVIEW_CDP_ENV: &str = "AGENT_ANDROID_WEBVIEW_CDP";
@@ -49,6 +50,54 @@ const SCRCPY_CRASH_COOLDOWN: Duration = Duration::from_secs(300);
 const KEYCODE_MOVE_END: i32 = 123;
 const KEYCODE_FORWARD_DEL: i32 = 112;
 const KEYCODE_UNKNOWN: i32 = 0;
+
+/// Values typed with `no_clipboard_no_argv` (`fill_secret`) through a backend. Its later AX dumps
+/// are masked against them, so that a "show password" toggle or a field that echoes its input
+/// does not hand one back.
+#[derive(Debug, Clone, Default)]
+struct TypedSecrets(Arc<Mutex<Vec<ZeroizingSecret>>>);
+
+impl TypedSecrets {
+    fn remember(&self, value: &str) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !value.is_empty() && !held.iter().any(|s| s.expose() == value) {
+            held.push(ZeroizingSecret::new(value));
+        }
+    }
+
+    /// Blank every node showing a remembered value and mark it as a password field, which also
+    /// blacks it out in `observe` screenshots.
+    fn masked(
+        &self,
+        mut dump: AxDumpResult,
+        mut toasts: Vec<String>,
+    ) -> (AxDumpResult, Vec<String>) {
+        let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_empty() {
+            return (dump, toasts);
+        }
+        let shows = |text: &str| held.iter().any(|s| text.contains(s.expose()));
+        for node in &mut dump.nodes {
+            let texts = [
+                &mut node.text,
+                &mut node.content_desc,
+                &mut node.label,
+                &mut node.hint,
+                &mut node.state_desc,
+                &mut node.role_desc,
+                &mut node.error,
+            ];
+            if texts.iter().any(|t| shows(t)) {
+                texts.into_iter().for_each(String::clear);
+                node.password = true;
+            }
+        }
+        toasts.retain(|t| !shows(t));
+        // The XML carries the same text entity-escaped, so it cannot be matched reliably.
+        dump.raw_xml = None;
+        (dump, toasts)
+    }
+}
 
 fn scrcpy_disabled_by_env() -> bool {
     std::env::var(DISABLE_SCRCPY_ENV)
@@ -1151,6 +1200,7 @@ pub struct AdbBackend {
     helper_capabilities_cache: Mutex<HashMap<String, Value>>,
     window_windows_silent: Mutex<HashSet<String>>,
     rotation_snapshots: RotationSnapshots,
+    typed_secrets: TypedSecrets,
 }
 
 impl AdbBackend {
@@ -1191,6 +1241,7 @@ impl AdbBackend {
             helper_capabilities_cache: Mutex::new(HashMap::new()),
             window_windows_silent: Mutex::new(HashSet::new()),
             rotation_snapshots: AsyncMutex::new(HashMap::new()),
+            typed_secrets: TypedSecrets::default(),
         }
     }
 
@@ -4060,7 +4111,7 @@ impl AndroidBackend for AdbBackend {
                             dump.nodes.extend(cdp_nodes);
                         }
                     }
-                    return Ok((
+                    return Ok(self.typed_secrets.masked(
                         AxDumpResult {
                             nodes: dump.nodes,
                             source: "helper_dex".into(),
@@ -4240,7 +4291,7 @@ impl AndroidBackend for AdbBackend {
                 parsed.nodes.extend(cdp_nodes);
             }
         }
-        Ok((
+        Ok(self.typed_secrets.masked(
             AxDumpResult {
                 nodes: parsed.nodes,
                 source: "uiautomator".into(),
@@ -5512,6 +5563,9 @@ impl AndroidBackend for AdbBackend {
         no_clipboard_no_argv: bool,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
+        if no_clipboard_no_argv {
+            self.typed_secrets.remember(text);
+        }
         self.type_text_inner(
             text,
             serial,
@@ -6726,6 +6780,7 @@ impl Default for MockState {
 pub struct MockAndroidBackend {
     pub state: Arc<Mutex<MockState>>,
     video_channel: Arc<Mutex<Option<Arc<agent_android_protocol::mpa_pipe::MpaChannel>>>>,
+    typed_secrets: TypedSecrets,
 }
 
 impl MockAndroidBackend {
@@ -7064,7 +7119,7 @@ impl AndroidBackend for MockAndroidBackend {
                 }
             }
         }
-        Ok((
+        Ok(self.typed_secrets.masked(
             AxDumpResult {
                 nodes,
                 source: "mock".into(),
@@ -7623,6 +7678,9 @@ impl AndroidBackend for MockAndroidBackend {
                     "Secret input refuses `{m}` transport; only ACTION_SET_TEXT or UHID is allowed."
                 ),
             ));
+        }
+        if no_clipboard_no_argv {
+            self.typed_secrets.remember(text);
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.typed_text.push_str(text);
