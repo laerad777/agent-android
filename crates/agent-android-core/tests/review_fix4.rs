@@ -1,13 +1,15 @@
-//! Findings of the fix4 review, and what only the merge of fix4 (secret masking) and fix6 (press
-//! gate) can get wrong. All screens are synthetic and run on the mock backend.
+//! Findings of the fix4 and fix5 reviews, and what only the merge of fix4 (secret masking) and fix6
+//! (press gate) can get wrong. All screens are synthetic and run on the mock backend.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, FillSecretRequest, InMemorySecretProvider, MockAndroidBackend,
-    ObserveOptions,
+    AndroidAction, AndroidClient, FillSecretRequest, FlowRunOptions, InMemorySecretProvider,
+    MockAndroidBackend, ObserveOptions, RpcDispatcher, ScriptRunOptions, execute_flow,
+    parse_flow_str, run_script,
 };
+use agent_android_protocol::InputFastEvent;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -50,20 +52,25 @@ fn secret_field() -> String {
     )
 }
 
+/// A client as one process makes it.
+fn client_on(backend: &Arc<MockAndroidBackend>, runtime: &TempDir) -> AndroidClient {
+    AndroidClient::with_backend(
+        backend.clone(),
+        Some("REVIEW-FIX4".into()),
+        true,
+        false,
+        false,
+        None,
+        runtime.path().to_path_buf(),
+    )
+}
+
 impl Device {
     fn new() -> Self {
         let backend = Arc::new(MockAndroidBackend::new());
         backend.state.lock().unwrap().foreground_package = APP.into();
         let runtime = TempDir::new().unwrap();
-        let client = AndroidClient::with_backend(
-            backend.clone(),
-            Some("REVIEW-FIX4".into()),
-            true,
-            false,
-            false,
-            None,
-            runtime.path().to_path_buf(),
-        );
+        let client = client_on(&backend, &runtime);
         Self {
             client,
             backend,
@@ -396,4 +403,265 @@ async fn a_keypad_stays_readable_after_a_pin_was_filled() {
             "{observed}"
         );
     }
+}
+
+/// A screen with a password field and nothing that says log in: after a fill recorded the field,
+/// the field is masked, and it has to stay the thing that makes this a sign-in screen.
+async fn filled_sign_in() -> Device {
+    let mut device = Device::new();
+    device.fill("4821").await;
+    device.show(&(secret_field() + &button("Continue", WIDE)));
+    device
+}
+
+/// The error code of a press sent over `route`, or what came of it instead.
+async fn over(route: &str, device: &mut Device) -> String {
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (x, y) = (f64::from(AT_WIDE.0), f64::from(AT_WIDE.1));
+    let events = [
+        InputFastEvent::touch(0, 0, 0, x as f32, y as f32, 1.0, 0),
+        InputFastEvent::touch(0, 0, 1, x as f32, y as f32, 0.0, 0),
+    ];
+    // The same point in the 0..=32767 space of OTG, on the 1080x2400 screen of the mock.
+    let otg_point = "16383,12970";
+    let act = |value: Value| {
+        let mut value = value;
+        value["session_key"] = json!("sess");
+        value
+    };
+    let result = match route {
+        "fill_secret submit" | "rpc fill_secret submit" => {
+            let observed = device.observe().await;
+            let request = json!({
+                "alias": "shop",
+                "allow_any_non_sensitive": true,
+                "selector": "Entry box",
+                "submit": true,
+                "observation_id": observed["observation_id"],
+                "session_key": "sess",
+            });
+            if route.starts_with("rpc") {
+                device.client.dispatch("fill_secret", request).await
+            } else {
+                let request: FillSecretRequest = serde_json::from_value(request).unwrap();
+                device.client.fill_secret(request).await
+            }
+        }
+        "type_text submit" | "press_key enter" | "tap point" | "tap selector" | "tap label"
+        | "tap ref" | "type digits" => {
+            let value = match route {
+                "type_text submit" => json!({"action": "type_text", "text": "x", "submit": true}),
+                "press_key enter" => json!({"action": "press_key", "key": "enter"}),
+                "tap point" => tap(false),
+                "tap selector" => json!({"action": "tap", "selector": "Continue"}),
+                "tap label" => json!({"action": "tap", "label": "Continue"}),
+                "tap ref" => {
+                    let observed = device.observe().await;
+                    let found = reference(&observed, "Continue", 0);
+                    json!({"action": "tap", "ref": found, "display_id": 0})
+                }
+                _ => json!({"action": "type_text", "text": "9999"}),
+            };
+            let action: AndroidAction = serde_json::from_value(act(value)).unwrap();
+            device.client.act(&action).await
+        }
+        "send_input_fast" => {
+            device
+                .client
+                .send_input_fast(&events, None, Some("sess"), None, false)
+                .await
+        }
+        "batch" | "rpc batch" => {
+            let steps = vec![tap(false)];
+            let done = if route == "batch" {
+                device
+                    .client
+                    .batch(&steps, None, true, false, false, None, Some("sess"))
+                    .await
+            } else {
+                let request = json!({"steps": steps, "session_key": "sess"});
+                device.client.dispatch("batch", request).await
+            };
+            return match done {
+                Ok(done) => done["halted_reason"].as_str().unwrap_or("done").to_string(),
+                Err(err) => err.code().to_string(),
+            };
+        }
+        "otg tap" | "otg enter" => {
+            let (name, text) = match route {
+                "otg tap" => ("tap", otg_point),
+                _ => ("key", "ENTER"),
+            };
+            device
+                .client
+                .otg_op_with_options(name, Some(text), 0, 0, 0, None, Some("sess"), None, false)
+                .await
+        }
+        "rpc act tap" => device.client.dispatch("act", act(tap(false))).await,
+        "rpc act enter" => {
+            let value = json!({"action": "press_key", "key": "enter"});
+            device.client.dispatch("act", act(value)).await
+        }
+        "rpc send_input_fast" => {
+            let touch = |action: u8| json!({"action": action, "x": x, "y": y});
+            let request = json!({"events": [touch(0), touch(1)], "session_key": "sess"});
+            device.client.dispatch("send_input_fast", request).await
+        }
+        "rpc otg tap" => {
+            let request = json!({"action": "tap", "text": otg_point, "session_key": "sess"});
+            device.client.dispatch("otg", request).await
+        }
+        "flow tapOn" | "flow pressKey" | "flow inputText" => {
+            let step = match route {
+                "flow tapOn" => "tapOn: \"Continue\"",
+                "flow pressKey" => "pressKey: Enter",
+                _ => "inputText: \"9999\"",
+            };
+            let spec = parse_flow_str(&format!("appId: {APP}\n---\n- {step}\n")).unwrap();
+            let opts = FlowRunOptions {
+                session_key: Some("sess".into()),
+                ..Default::default()
+            };
+            let report = execute_flow(&device.client, &spec, &opts).await;
+            let report = serde_json::to_string(&report).unwrap();
+            return refusal_in(report);
+        }
+        "script tap" | "script key" | "script type" => {
+            let code = match route {
+                "script tap" => "android.tap({x: 540, y: 950});",
+                "script key" => "android.key('enter');",
+                _ => "android.type('9999');",
+            };
+            let placeholder = AndroidClient::mock(false, false, false, None, None);
+            let client = Arc::new(std::mem::replace(&mut device.client, placeholder));
+            let opts = ScriptRunOptions {
+                session_key: Some("sess".into()),
+                ..Default::default()
+            };
+            return match run_script(client, code.into(), opts).await {
+                Ok(done) => refusal_in(serde_json::to_string(&done).unwrap()),
+                Err(err) => refusal_in(err.to_json_envelope().to_string()),
+            };
+        }
+        other => unreachable!("{other}"),
+    };
+    match result {
+        Ok(done) => format!("done: {done}"),
+        Err(err) => err.code().to_string(),
+    }
+}
+
+/// A flow or script report names the refusal somewhere inside.
+fn refusal_in(report: String) -> String {
+    if report.contains("APPROVAL_REQUIRED") {
+        "APPROVAL_REQUIRED".into()
+    } else {
+        report
+    }
+}
+
+/// F1: after a fill, a password field still asks for approval on every way to press.
+#[tokio::test]
+async fn a_password_field_still_asks_for_approval_after_a_fill() {
+    let mut through = Vec::new();
+    for route in [
+        "fill_secret submit",
+        "type_text submit",
+        "press_key enter",
+        "tap point",
+        "tap selector",
+        "tap label",
+        "tap ref",
+        "type digits",
+        "send_input_fast",
+        "batch",
+        "otg tap",
+        "otg enter",
+        "flow tapOn",
+        "flow pressKey",
+        "flow inputText",
+        "script tap",
+        "script key",
+        "script type",
+    ] {
+        let mut device = filled_sign_in().await;
+        let before = device.presses();
+        let got = over(route, &mut device).await;
+        if got != "APPROVAL_REQUIRED" || device.presses() != before {
+            through.push(format!("{route}: {got}"));
+        }
+    }
+    assert!(through.is_empty(), "{through:#?}");
+}
+
+/// F1: the routes of a resident server.
+#[tokio::test]
+async fn a_resident_server_asks_for_approval_after_a_fill_too() {
+    let mut through = Vec::new();
+    for route in [
+        "rpc fill_secret submit",
+        "rpc act tap",
+        "rpc act enter",
+        "rpc batch",
+        "rpc send_input_fast",
+        "rpc otg tap",
+    ] {
+        let mut device = Device::new();
+        let session = device.client.start_resident_session().await.unwrap();
+        device.fill("4821").await;
+        device.show(&(secret_field() + &button("Continue", WIDE)));
+        let before = device.presses();
+        let got = over(route, &mut device).await;
+        if got != "APPROVAL_REQUIRED" || device.presses() != before {
+            through.push(format!("{route}: {got}"));
+        }
+        device.client.close_resident_session(session).await.unwrap();
+    }
+    assert!(through.is_empty(), "{through:#?}");
+}
+
+/// F1: a later process, long after the fill, still sees the field on the screen.
+#[tokio::test]
+async fn an_old_secret_record_keeps_its_password_field_a_sign_in() {
+    let mut device = filled_sign_in().await;
+    let record = device
+        .runtime
+        .path()
+        .join("agent-android-sessions/one-shot/secret_fields.json");
+    let mut fields: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    for field in fields.as_array_mut().unwrap() {
+        field["at"] = json!(0);
+    }
+    std::fs::write(&record, serde_json::to_vec(&fields).unwrap()).unwrap();
+    device.client = client_on(&device.backend, &device.runtime);
+    for route in ["tap point", "press_key enter"] {
+        assert_eq!(
+            over(route, &mut device).await,
+            "APPROVAL_REQUIRED",
+            "{route}"
+        );
+    }
+}
+
+/// F1: with the screen read as a sign-in, the repeat guard holds one approved press in a batch.
+#[tokio::test]
+async fn one_batch_presses_one_button_under_a_filled_password_field() {
+    let mut device = Device::new();
+    device.fill("4821").await;
+    device.show(
+        &(secret_field() + &button("Continue", WIDE) + &button("Next", [40, 1100, 1040, 1200])),
+    );
+    let before = device.presses();
+    let steps = [
+        json!({"action": "tap", "x": 540, "y": 950, "confirm_risky": true}),
+        json!({"action": "sleep", "duration": 0.1}),
+        json!({"action": "tap", "x": 540, "y": 1150, "confirm_risky": true}),
+    ];
+    let result = device
+        .client
+        .batch(&steps, None, false, false, false, None, Some("sess"))
+        .await
+        .unwrap();
+    assert_eq!(result["halted_reason"], "ACTION_GUARD_BLOCKED", "{result}");
+    assert_eq!(device.presses(), before + 1);
 }

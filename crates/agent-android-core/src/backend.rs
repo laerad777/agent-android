@@ -312,6 +312,9 @@ impl TypedSecrets {
                 continue;
             }
             node.masked_identity = identity;
+            // Also for the app's own password fields: one left unset reads as hidden on an
+            // ordinary screen, and the press gate then looks past it.
+            node.masked_on_sensitive = sensitive;
             // The app's own name for the field still selects it.
             if relabel {
                 node.label = if node.content_desc.is_empty() {
@@ -324,7 +327,6 @@ impl TypedSecrets {
                 node.state_desc.clear();
                 node.state_desc.push_str(MASKED_STATE);
                 node.password = true;
-                node.masked_on_sensitive = sensitive;
             }
         }
         // A toast says no app and no screen.
