@@ -4565,13 +4565,17 @@ async fn dispatch_command(
             }
         }
         Commands::Quarantine { action } => match action.trim().to_ascii_lowercase().as_str() {
-            "status" | "" => client.quarantine_status(serial),
+            "status" | "" => {
+                client.identify_device(serial).await;
+                client.quarantine_status(serial)
+            }
             "clear" => {
                 authorize_operator_resume(
                     std::io::stdin().is_terminal(),
                     std::io::stdout().is_terminal(),
                     confirm_resume_on_tty,
                 )?;
+                client.identify_device(serial).await;
                 client.quarantine_clear_local(serial)
             }
             other => Err(CoreError::coded(

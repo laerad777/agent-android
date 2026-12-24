@@ -514,7 +514,9 @@ impl RpcDispatcher for AndroidClient {
                 "`estop_clear` is rejected unconditionally over daemon IPC; run `agent-android estop clear` directly in a local interactive terminal.",
             )),
             "quarantine_status" => {
-                self.quarantine_status(params.get("serial").and_then(Value::as_str))
+                let serial = params.get("serial").and_then(Value::as_str);
+                self.identify_device(serial).await;
+                self.quarantine_status(serial)
             }
             "quarantine_clear" | "quarantine_clear_local" => Err(CoreError::policy(
                 "OPERATOR_ONLY",

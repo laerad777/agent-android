@@ -98,6 +98,7 @@ impl AndroidClient {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
         let mut dispatch = None;
+        self.identify_device(req.serial.as_deref()).await;
         let mut res = match self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,
@@ -2428,6 +2429,7 @@ impl AndroidClient {
         package_out: &mut Option<String>,
         dispatch: &mut Option<Dispatch>,
     ) -> CoreResult<Value> {
+        self.identify_device(req.serial.as_deref()).await;
         *dispatch = self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,

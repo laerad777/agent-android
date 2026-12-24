@@ -189,8 +189,35 @@ impl HIDInputQuarantine {
     /// Fails closed (returns an active quarantine record) if the quarantine file is a symlink
     /// or contains corrupted JSON.
     pub fn status(&self, serial: &str) -> CoreResult<Option<QuarantineRecord>> {
-        let path = self.record_path(serial);
-        let serial_hash = Self::serial_hash_prefix(serial);
+        self.status_of(Self::serial_hash_prefix(serial))
+    }
+
+    /// Every quarantine in force, of whichever device.
+    pub fn records(&self) -> CoreResult<Vec<QuarantineRecord>> {
+        let mut records = self.settle()?;
+        let entries = match std::fs::read_dir(self.quarantine_dir()) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(hash) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".quarantine.json"))
+            else {
+                continue;
+            };
+            if records.iter().any(|r| r.serial_hash == hash) {
+                continue;
+            }
+            records.extend(self.status_of(hash.to_string())?);
+        }
+        Ok(records)
+    }
+
+    fn status_of(&self, serial_hash: String) -> CoreResult<Option<QuarantineRecord>> {
+        let path = self.path_for_hash(&serial_hash);
         // What cannot be saved yet quarantines all the same.
         if let Some(record) = self
             .settle()?

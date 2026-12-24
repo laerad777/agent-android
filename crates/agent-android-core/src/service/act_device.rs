@@ -202,21 +202,53 @@ impl AndroidClient {
     /// Inspect persistent HID input quarantine status for `serial`.
     pub fn quarantine_status(&self, serial: Option<&str>) -> CoreResult<Value> {
         let eff = self.effective_quarantine_serial(serial);
-        let rec = self.quarantine.status(&eff)?;
+        let records = self.quarantine.records()?;
+        let hash = HIDInputQuarantine::serial_hash_prefix(&eff);
+        // A call without a known device is refused by any record.
+        let rec = records
+            .iter()
+            .find(|r| r.serial_hash == hash)
+            .or_else(|| records.first().filter(|_| eff == UNKNOWN_SERIAL));
         Ok(json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
             "quarantined": rec.is_some(),
-            "serial_hash": HIDInputQuarantine::serial_hash_prefix(&eff),
+            "serial_hash": hash,
             "record": rec,
+            "records": records,
         }))
     }
 
     /// Operator-only local terminal clear of HID quarantine for `serial` (refuses agent
     /// descendants). Never exposed over daemon IPC or MCP.
+    ///
+    /// Every lifted quarantine is written to the audit log and announced to whoever drives the
+    /// device next: a process of the same user that detached itself cannot be told from a person.
     pub fn quarantine_clear_local(&self, serial: Option<&str>) -> CoreResult<Value> {
         let eff = self.effective_quarantine_serial(serial);
-        let cleared = self.quarantine.clear_operator_only(&eff)?;
+        let mut lifted = Vec::new();
+        // A call that names no device also lifts the record of one nobody knew.
+        let unknown = (self.named_serial(serial).is_none() && eff != UNKNOWN_SERIAL)
+            .then_some(UNKNOWN_SERIAL);
+        for key in std::iter::once(eff.as_str()).chain(unknown) {
+            if self.quarantine.clear_operator_only(key)? {
+                lifted.push(HIDInputQuarantine::serial_hash_prefix(key));
+            }
+        }
+        for hash in &lifted {
+            self.policy.record_audit(
+                "quarantine_clear",
+                &json!({ "serial_hash": hash }),
+                Outcome::Done.as_str(),
+                true,
+                None,
+            );
+            self.steering.push(
+                &format!("Notice: the HID input quarantine of device {hash} was cleared."),
+                "quarantine_clear",
+            )?;
+        }
+        let cleared = !lifted.is_empty();
         Ok(json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
@@ -253,11 +285,8 @@ impl AndroidClient {
     pub async fn keep_awake_heartbeat(&self, serial: Option<&str>) -> CoreResult<Value> {
         self.estop.check_fast()?;
         self.enforce_control_enabled_and_not_paused("keep_awake_heartbeat")?;
-        let eff_serial = self.effective_quarantine_serial(serial);
-        self.quarantine.assert_not_quarantined(&eff_serial)?;
-        if eff_serial != "default" {
-            self.quarantine.assert_not_quarantined("default")?;
-        }
+        self.identify_device(serial).await;
+        self.assert_device_not_quarantined(serial)?;
         self.taint.assert_clean()?;
         if self.effective_has_active_lease()? {
             let keys: Vec<String> = self
@@ -908,6 +937,7 @@ impl AndroidClient {
         let started = Instant::now();
         let mut dispatch = None;
         let res = async {
+            self.identify_device(serial).await;
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("vdisplay")?;
@@ -1055,6 +1085,7 @@ impl AndroidClient {
         let act = action.trim().to_ascii_lowercase();
         match act.as_str() {
             "start" => {
+                self.identify_device(serial).await;
                 let dispatch = self.preflight_mutation_for_serial(serial, None, None)?;
                 // A host-side capture: nothing on the device is left unknown.
                 self.taint.end_dispatch(dispatch);
@@ -1166,6 +1197,7 @@ impl AndroidClient {
                 let started = Instant::now();
                 let mut dispatch = None;
                 let res = async {
+                    self.identify_device(serial).await;
                     dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
                     self.effective_check_admitted(session_key)?;
                     // P0-CO-03: `record start` enforces allow_control, !is_paused(), and non-bypassable
@@ -1727,10 +1759,8 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
-        let guard_serial = match serial {
-            Some(s) => s.trim().to_string(),
-            None => self.effective_quarantine_serial(None),
-        };
+        self.identify_device(serial).await;
+        let guard_serial = self.effective_quarantine_serial(serial);
         if !events.is_empty() && events.iter().all(InputFastEvent::is_release) {
             self.follow_fingers(&guard_serial, events);
             // Lifting fingers is not refused for a taint or a quarantine, so there is no preflight;
@@ -1756,6 +1786,7 @@ impl AndroidClient {
         }
         let mut dispatch = None;
         let res = async {
+            self.identify_device(serial).await;
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
             self.owe_quarantine(&mut dispatch, "send_input_fast", serial)?;
             self.effective_check_admitted(session_key)?;
@@ -2221,6 +2252,7 @@ impl AndroidClient {
         let target_opt = self.eff_serial(serial);
         let mut dispatch = None;
         let res = async {
+            self.identify_device(serial).await;
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
             self.owe_quarantine(&mut dispatch, &format!("otg_{act}"), serial)?;
             self.effective_check_admitted(session_key)?;

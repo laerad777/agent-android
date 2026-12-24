@@ -12,7 +12,7 @@ use agent_android_protocol::AdbClient;
 
 /// Run health for one target (alias or literal serial) or all live devices.
 pub async fn run_health(
-    _client: &Arc<AndroidClient>,
+    client: &Arc<AndroidClient>,
     adb: &AdbClient,
     config: &FleetConfigFile,
     serial: Option<&str>,
@@ -64,6 +64,7 @@ pub async fn run_health(
                     }
                 }
             }
+            add_quarantine(client, &mut v, &target.serial)?;
             if v["ok"].as_bool() != Some(true) {
                 ok = false;
             }
@@ -89,7 +90,9 @@ pub async fn run_health(
             ),
             None => (None, None, None),
         };
-        return probe_health_with_alias(adb, &resolved, check_sms, alias.as_deref(), configured.as_deref(), lock_path).await;
+        let mut v = probe_health_with_alias(adb, &resolved, check_sms, alias.as_deref(), configured.as_deref(), lock_path).await?;
+        add_quarantine(client, &mut v, &resolved)?;
+        return Ok(v);
     }
     let (live_serial, alias_json) = resolve_candidate(adb, config, &candidate).await?;
     let configured = config
@@ -100,6 +103,7 @@ pub async fn run_health(
         .profile(&candidate)
         .and_then(external_lock_path_for);
     let mut v = probe_health_with_alias(adb, &live_serial, check_sms, alias_name.as_deref(), configured.as_deref(), lock_path).await?;
+    add_quarantine(client, &mut v, &live_serial)?;
     if let Some(a) = alias_json.as_object() {
         if let Some(obj) = v.as_object_mut() {
             obj.insert("alias".into(), Value::String(a["alias"].as_str().unwrap_or("").into()));
@@ -111,4 +115,16 @@ pub async fn run_health(
         }
     }
     Ok(v)
+}
+
+/// Say in a device's report whether its input is quarantined.
+fn add_quarantine(client: &AndroidClient, report: &mut Value, serial: &str) -> CoreResult<()> {
+    let status = client.quarantine_status(Some(serial))?;
+    if let Some(report) = report.as_object_mut() {
+        report.insert(
+            "quarantine".into(),
+            json!({ "quarantined": status["quarantined"], "record": status["record"] }),
+        );
+    }
+    Ok(())
 }

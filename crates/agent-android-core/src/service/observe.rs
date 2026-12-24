@@ -60,7 +60,6 @@ use crate::privacy::{
     RedactionMode, detect_pii_spans, is_credential_context, privacy_mode_env_enabled,
     redact_ax_nodes, redact_elements_and_collect_bounds, redact_toasts,
 };
-use crate::quarantine::HIDInputQuarantine;
 use crate::runtime_paths::{
     create_missing_private_dirs, ensure_private_dir, read_private_bytes, validate_mcp_output_path,
     write_private_bytes,
@@ -355,12 +354,12 @@ impl AndroidClient {
             .as_ref()
             .map(|o| o.observation_id.clone());
         let estop_rec = self.estop.status()?;
-        let eff_q_serial = self.effective_quarantine_serial(Some(&st.serial));
-        let q_rec = self.quarantine.status(&eff_q_serial)?;
+        let q_val = self.quarantine_status(Some(&st.serial))?;
         let q_val = json!({
-            "quarantined": q_rec.is_some(),
-            "serial_hash": HIDInputQuarantine::serial_hash_prefix(&eff_q_serial),
-            "record": q_rec,
+            "quarantined": q_val["quarantined"],
+            "serial_hash": q_val["serial_hash"],
+            "record": q_val["record"],
+            "records": q_val["records"],
         });
         let pending_steering = self.steering.peek().unwrap_or_default();
         let mut val = serde_json::to_value(&st)?;

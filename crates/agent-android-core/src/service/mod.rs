@@ -38,7 +38,7 @@ use agent_android_protocol::{
 };
 use agent_android_vision::{FrameOcrCache, MatchOrder, RegionCrop, UiElement};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::approval::{APPROVALS_FILENAME, ApprovalBroker};
 use crate::backend::{AdbBackend, AndroidBackend, MockAndroidBackend};
@@ -456,6 +456,9 @@ fn default_true() -> bool {
     true
 }
 
+/// Quarantine key of a call whose device nobody knows.
+const UNKNOWN_SERIAL: &str = "default";
+
 #[derive(Debug, Clone)]
 struct CachedObservation {
     observation_id: String,
@@ -580,6 +583,8 @@ pub struct AndroidClient {
     recorder: ScreenRecorder,
     obs_seq: AtomicU64,
     last_obs: Mutex<Option<CachedObservation>>,
+    /// The device a call that names none reaches, as last asked.
+    resolved_serial: Mutex<Option<String>>,
     ref_stabilizer: Mutex<RefStabilizer>,
     prior_zen: Mutex<HashMap<String, String>>,
     tree_busy_until: Mutex<Option<Instant>>,
@@ -752,6 +757,7 @@ impl AndroidClient {
             recorder,
             obs_seq: AtomicU64::new(0),
             last_obs: Mutex::new(None),
+            resolved_serial: Mutex::new(None),
             ref_stabilizer: Mutex::new(RefStabilizer::default()),
             prior_zen: Mutex::new(HashMap::new()),
             tree_busy_until: Mutex::new(None),
@@ -1005,18 +1011,48 @@ impl AndroidClient {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The serial a quarantine of this call is kept under: the named one, else that of the device
+    /// [`Self::identify_device`] found, else `default`, which stands for a device nobody knows.
     pub(super) fn effective_quarantine_serial(&self, serial: Option<&str>) -> String {
-        self.eff_serial(serial)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                if self.is_mock() {
-                    crate::backend::MOCK_DEVICE_SERIAL.to_string()
-                } else {
-                    "default".to_string()
-                }
-            })
+        if let Some(named) = self.named_serial(serial) {
+            return named.to_string();
+        }
+        if self.is_mock() {
+            return crate::backend::MOCK_DEVICE_SERIAL.to_string();
+        }
+        let resolved = self.resolved_serial.lock().unwrap_or_else(|e| e.into_inner());
+        resolved.clone().unwrap_or_else(|| UNKNOWN_SERIAL.to_string())
+    }
+
+    fn named_serial<'a>(&'a self, serial: Option<&'a str>) -> Option<&'a str> {
+        self.eff_serial(serial).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Ask which device a call without a serial reaches, so that its quarantine is looked up and
+    /// saved under that device's own number.
+    pub async fn identify_device(&self, serial: Option<&str>) {
+        if self.named_serial(serial).is_some() || self.is_mock() {
+            return;
+        }
+        let found = self.backend.resolve_serial(None).await.ok();
+        *self.resolved_serial.lock().unwrap_or_else(|e| e.into_inner()) = found;
+    }
+
+    /// Fail closed when the device is unknown and any device is quarantined: it may be that one.
+    fn assert_device_not_quarantined(&self, serial: Option<&str>) -> CoreResult<()> {
+        let eff_serial = self.effective_quarantine_serial(serial);
+        self.quarantine.assert_not_quarantined(&eff_serial)?;
+        if eff_serial != UNKNOWN_SERIAL {
+            return self.quarantine.assert_not_quarantined(UNKNOWN_SERIAL);
+        }
+        if let Some(rec) = self.quarantine.records()?.first() {
+            return Err(CoreError::policy_with_details(
+                "INPUT_QUARANTINED",
+                "A device is quarantined and the serial of this one is unknown; connect one device or pass --serial.",
+                json!({ "quarantined": true, "serial_hash": rec.serial_hash, "reason": rec.reason }),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn is_ilux_primary(&self) -> CoreResult<bool> {
@@ -1098,7 +1134,7 @@ impl AndroidClient {
         control_epoch: Option<u64>,
         session_key: Option<&str>,
     ) -> CoreResult<Option<Dispatch>> {
-        self.preflight_mutation_for_serial(None, control_epoch, session_key)
+        self.preflight(None, control_epoch, session_key)
     }
 
     #[must_use = "end the dispatch after recording its outcome"]
@@ -1109,10 +1145,22 @@ impl AndroidClient {
         session_key: Option<&str>,
     ) -> CoreResult<Option<Dispatch>> {
         self.estop.check_fast()?;
+        self.assert_device_not_quarantined(serial)?;
+        self.preflight(serial, control_epoch, session_key)
+    }
+
+    /// The checks of [`Self::preflight_mutation`], also for calls that press nothing.
+    fn preflight(
+        &self,
+        serial: Option<&str>,
+        control_epoch: Option<u64>,
+        session_key: Option<&str>,
+    ) -> CoreResult<Option<Dispatch>> {
+        self.estop.check_fast()?;
         let eff_serial = self.effective_quarantine_serial(serial);
         self.quarantine.assert_not_quarantined(&eff_serial)?;
-        if eff_serial != "default" {
-            self.quarantine.assert_not_quarantined("default")?;
+        if eff_serial != UNKNOWN_SERIAL {
+            self.quarantine.assert_not_quarantined(UNKNOWN_SERIAL)?;
         }
         self.taint.assert_clean()?;
         if self.policy.allow_control {

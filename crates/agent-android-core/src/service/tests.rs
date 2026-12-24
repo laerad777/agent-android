@@ -6107,3 +6107,23 @@ async fn v091_default_autonomy_allows_apps_without_hardcoded_blocklist() {
         "FLAG_SECURE_BLOCKED"
     );
 }
+
+/// D7: a person cannot be told from a detached program, so every lifted quarantine shows.
+#[tokio::test]
+async fn a_cleared_quarantine_is_audited_and_announced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    client.finish_mutation(
+        "uhid_mouse",
+        None,
+        None,
+        None,
+        std::time::Instant::now(),
+        &Err(CoreError::unknown("TIMEOUT", "HID write timed out")),
+    );
+    assert_eq!(client.quarantine_clear_local(None).unwrap()["cleared"], true);
+    let notices = client.steering_peek().unwrap().to_string();
+    assert!(notices.contains("quarantine_clear"), "{notices}");
+    let audit = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap();
+    assert!(audit.contains(r#""action":"quarantine_clear""#), "{audit}");
+}
