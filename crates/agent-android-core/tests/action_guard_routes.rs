@@ -677,7 +677,8 @@ async fn an_amount_typed_in_one_batch_arrives_whole() {
                     }
                     let device = device_with_keypad(texts, |d| format!(r#"text="{d}""#));
                     let mut steps: Vec<Value> = digits(amount).into_iter().map(step).collect();
-                    steps.push(tap_step(NEXT, false));
+                    // "다음" on an amount/payment screen needs approval; a keypad digit does not.
+                    steps.push(tap_step(NEXT, true));
                     let res = batch(&device, &steps, stop_on_error).await;
                     let case = format!("{texts} / {amount} / {way} / stop={stop_on_error}: {res}");
                     assert_eq!(res["ok"], true, "{case}");

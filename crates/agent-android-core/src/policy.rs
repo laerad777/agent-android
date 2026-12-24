@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
@@ -811,6 +811,20 @@ pub fn inspect_tap_risk_with_packages(
         }
     }
 
+    // A generic control ("확인", "다음") on a screen that names a payment, transfer or sign-in
+    // takes its meaning from that screen.
+    let generic_control = clickable_box
+        .filter(|c| is_button_like_node(c) && is_generic_confirm_control(c))
+        .is_some()
+        || target
+            .filter(|t| is_button_like_node(t) && is_generic_confirm_control(t))
+            .is_some();
+    if generic_control
+        && let Some(risk) = sensitive_screen_risk(nodes)
+    {
+        return (Some(risk), scope_packages);
+    }
+
     (None, scope_packages)
 }
 
@@ -838,11 +852,20 @@ pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option
         }
     }
     let split = std::iter::once_with(|| split_labels(nodes)).flatten();
+    let generic_screen = std::iter::once_with(|| {
+        nodes
+            .iter()
+            .any(is_generic_confirm_control)
+            .then(|| sensitive_screen_risk(nodes))
+            .flatten()
+    })
+    .flatten();
     first_risk(
         nodes
             .iter()
             .filter_map(sensitive_node_risk)
-            .chain(split.map(|label| split_label_risk(nodes, &label))),
+            .chain(split.map(|label| split_label_risk(nodes, &label)))
+            .chain(generic_screen),
     )
 }
 
@@ -876,10 +899,63 @@ fn split_label_risk(nodes: &[AxNode], label: &SplitLabel) -> TapRisk {
     }
 }
 
+/// Whether the node is a text input or search field rather than a pressable control.
+fn is_text_input_node(node: &AxNode) -> bool {
+    let class = node.class_name.to_ascii_lowercase();
+    node.password
+        || node.role == "input"
+        || class.contains("edittext")
+        || class.contains("textinput")
+        || class.contains("autocompletetextview")
+}
+
+/// Whether pressing at this node presses a button-like control rather than a field or blank area.
+fn is_button_like_node(node: &AxNode) -> bool {
+    if is_text_input_node(node) {
+        return false;
+    }
+    let class = node.class_name.to_ascii_lowercase();
+    node.clickable
+        || class.contains("button")
+        || matches!(
+            node.role.as_str(),
+            "button" | "tab" | "switch" | "checkbox" | "radio" | "link"
+        )
+}
+
+/// Generic confirmation / navigation controls that take their meaning from the screen around them.
+fn is_generic_confirm_control(node: &AxNode) -> bool {
+    static CONFIRM_RE: LazyLock<Regex> = LazyLock::new(|| {
+        crate::error::static_regex(
+            r"(?i)^\s*(?:확인|확인하기|다음|예|계속|진행|제출|완료|ok|okay|yes|confirm|next|continue|proceed|submit|done|accept)\s*$",
+        )
+    });
+    [&node.text, &node.content_desc, &node.label]
+        .into_iter()
+        .any(|s| CONFIRM_RE.is_match(&normalize_for_matching(s)))
+}
+
+/// Payment, transfer or authentication wording in a control's resource-id.
+fn risky_resource_id(node: &AxNode) -> Option<String> {
+    if node.resource_id.is_empty() {
+        return None;
+    }
+    let tokens = split_resource_id_tokens(&node.resource_id);
+    let id_name = node.resource_id.rsplit('/').next().unwrap_or_default();
+    tokens
+        .iter()
+        .map(String::as_str)
+        .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(t))
+        .or_else(|| match_sensitive_text(id_name).map(|keyword| keyword.name))
+        .map(|tok| format!("id:{tok}"))
+}
+
 /// Payment, transfer, authentication or irreversible wording on the node itself.
 fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
-    let matched = [&node.text, &node.content_desc, &node.label]
-        .into_iter()
+    let texts = [&node.text, &node.content_desc, &node.label];
+    let matched = texts
+        .iter()
+        .copied()
         .find_map(|s| {
             let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
             is_high_severity_payment_or_irreversible(s).or_else(|| {
@@ -888,13 +964,49 @@ fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
                     .flatten()
                     .map(|keyword| keyword.name.to_string())
             })
-        })?;
+        })
+        .or_else(|| risky_resource_id(node))?;
     Some(TapRisk {
         kind: "risky_label",
         matched,
         package: (!node.package.is_empty()).then(|| node.package.clone()),
         payment: names_payment(node),
     })
+}
+
+/// Screen-level context: payment, transfer, authentication or order wording on the page,
+/// including a title or static label beside a generic "확인"/"다음" control.
+pub(crate) fn sensitive_screen_risk(nodes: &[AxNode]) -> Option<TapRisk> {
+    for node in nodes {
+        for s in [&node.text, &node.content_desc, &node.label] {
+            let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
+            if let Some(kw) = is_high_severity_payment_or_irreversible(s).or_else(|| {
+                short
+                    .then(|| match_sensitive_text(s))
+                    .flatten()
+                    .map(|keyword| keyword.name.to_string())
+            }) {
+                return Some(TapRisk {
+                    kind: "sensitive_screen",
+                    matched: kw,
+                    package: (!node.package.is_empty()).then(|| node.package.clone()),
+                    payment: names_payment(node),
+                });
+            }
+            if !node.clickable
+                && short
+                && let Some(kw) = match_financial_action_label(s)
+            {
+                return Some(TapRisk {
+                    kind: "sensitive_screen",
+                    matched: kw,
+                    package: (!node.package.is_empty()).then(|| node.package.clone()),
+                    payment: false,
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Whether the screen shows a payment, a transfer or authentication, so that pressing the same

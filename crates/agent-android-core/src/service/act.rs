@@ -23,7 +23,7 @@ use crate::policy::{
     inspect_tap_risk_with_packages, is_on_silent_web_page, may_press_silent_web_page, screen_content,
     inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
     match_irreversible_destructive_label, focused_control, pressed_control,
-    sensitive_packages_by_area,
+    sensitive_packages_by_area, sensitive_screen_risk,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
@@ -1037,6 +1037,38 @@ impl AndroidClient {
             return Err(err);
         }
 
+        // One approved call may press a sensitive control only once, whatever the request shape.
+        let sensitive_call = tap_risk_triggered
+            || dangerous_key_triggered
+            || matches!(
+                risk_assessment.level,
+                crate::policy::RiskLevel::Confirm
+                    | crate::policy::RiskLevel::TakeOver
+                    | crate::policy::RiskLevel::Block
+            );
+        let multi_press_call = presses_sensitive_control_more_than_once(&act_name, req);
+        // A touch plan spells out its whole gesture; a plan that presses twice is refused.
+        if sensitive_call && multi_press_call && act_name == "multi_touch" {
+            let err = CoreError::policy(
+                "ACTION_GUARD_BLOCKED",
+                "One call can press a sensitive control only once. Look at the screen, then press it again in a call of its own.",
+            );
+            self.policy.record_policy_refusal();
+            req_id_guard.commit(Outcome::NotSent);
+            self.policy.record_audit_with_risk(
+                &act_name,
+                &sanitized_audit_params(req),
+                Outcome::NotSent.as_str(),
+                false,
+                Some(err.code()),
+                risk_assessment.category,
+                risk_assessment.level,
+            );
+            return Err(err);
+        }
+        // Double taps and repeated keys keep their intent but run as one press on a sensitive control.
+        let single_press_only = sensitive_call && multi_press_call;
+
         if self.policy.dry_run {
             req_id_guard.commit(Outcome::NotSent);
             let out = json!({
@@ -1279,7 +1311,7 @@ impl AndroidClient {
                         "tap requires coordinates (x, y), ref, selector, or label.",
                     )
                 })?;
-                let double = act_name == "double_tap";
+                let double = act_name == "double_tap" && !single_press_only;
                 let hold = if act_name == "long_press" {
                     req.hold.unwrap_or(0.8)
                 } else {
@@ -1615,10 +1647,11 @@ impl AndroidClient {
                     CoreError::coded("INVALID_PARAMS", "uhid_key requires `key`.")
                 })?;
                 let stroke = resolve_key_spec(key)?;
+                let count = if single_press_only { 1 } else { req.count.unwrap_or(1) };
                 self.backend
                     .uhid_key(
                         &stroke,
-                        req.count.unwrap_or(1),
+                        count,
                         req.hold.unwrap_or(0.03),
                         req.display_id,
                         serial_opt,
@@ -1810,11 +1843,12 @@ impl AndroidClient {
                     CoreError::coded("INVALID_PARAMS", "press_key requires `key`.")
                 })?;
                 let stroke = resolve_key_spec(key)?;
+                let count = if single_press_only { 1 } else { req.count.unwrap_or(1) };
                 self.backend
                     .press_key(
                         &stroke,
                         serial_opt,
-                        req.count.unwrap_or(1),
+                        count,
                         req.hold.unwrap_or(0.03),
                         req.display_id,
                     )
@@ -2179,13 +2213,21 @@ impl AndroidClient {
             .await;
         let sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
         let risk = match path {
-            None => inspect_untargeted_press_risk(&nodes, true).or_else(|| {
-                unreadable
-                    .or_else(|| {
-                        may_press_silent_web_page(&nodes, true).then(|| SILENT_WEB_PAGE.to_string())
-                    })
-                    .map(TapRisk::screen_unreadable)
-            }),
+            None => inspect_untargeted_press_risk(&nodes, true)
+                .or_else(|| {
+                    unreadable
+                        .or_else(|| {
+                            may_press_silent_web_page(&nodes, true)
+                                .then(|| SILENT_WEB_PAGE.to_string())
+                        })
+                        .map(TapRisk::screen_unreadable)
+                })
+                // `fill` / `type_text` with submit presses the IME action even when focus is a field.
+                .or_else(|| {
+                    (matches!(act_name, "fill" | "type_text") && req.submit)
+                        .then(|| sensitive_screen_risk(&nodes))
+                        .flatten()
+                }),
             Some(path) => path.risk(&nodes, unreadable),
         };
         let control = match path {
@@ -3106,6 +3148,25 @@ fn resolve_node_at_point(
     (smallest_idx, label, package)
 }
 
+/// Whether one call would press a sensitive control more than once (double tap, repeated key,
+/// or a touch plan with more than one press).
+fn presses_sensitive_control_more_than_once(act_name: &str, req: &AndroidAction) -> bool {
+    match act_name {
+        "double_tap" => true,
+        "press_key" | "uhid_key" => {
+            req.count.unwrap_or(1) > 1 && presses_focused_control(act_name, req)
+        }
+        "multi_touch" => req.touch_plan.as_ref().is_some_and(|plan| {
+            plan.steps
+                .iter()
+                .filter(|step| matches!(step.action, agent_android_protocol::TouchAction::Down))
+                .count()
+                > 1
+        }),
+        _ => false,
+    }
+}
+
 fn action_kind_from_android_action(
     act_name: &str,
     req: &AndroidAction,
@@ -3174,23 +3235,28 @@ fn action_kind_from_android_action(
                 .trim()
                 .to_ascii_lowercase();
             match resolve_button_keycode(&btn) {
-                Ok(keycode) => key_action(keycode, btn),
+                Ok(keycode) => key_action(keycode, format!("key:{keycode}")),
                 Err(_) => ActionKind::KeyPress { key: btn },
             }
         }
         "press_key" | "uhid_key" => {
             let key = req.key.as_deref().or(req.button.as_deref()).unwrap_or("").trim();
             match resolve_key_spec(key) {
-                Ok(stroke) => key_action(stroke.keycode, key.to_string()),
+                Ok(stroke) => key_action(
+                    stroke.keycode,
+                    // Key aliases and casing press the same key; fingerprint only the effect.
+                    format!("key:{}:meta:{}", stroke.keycode, stroke.metastate),
+                ),
                 Err(_) => ActionKind::KeyPress { key: key.to_string() },
             }
         }
         "uhid_mouse" => {
             let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
             let (wheel, pan) = (req.wheel.unwrap_or(0), req.pan.unwrap_or(0));
-            if mouse_buttons(req) != 0 {
+            let buttons = mouse_buttons(req);
+            if buttons != 0 {
                 ActionKind::KeyPress {
-                    key: format!("mouse_button:{dx}:{dy}"),
+                    key: format!("mouse_button:{buttons}:{dx}:{dy}"),
                 }
             } else if (wheel, pan) != (0, 0) {
                 ActionKind::Scroll { dx: pan, dy: wheel }
@@ -3216,37 +3282,73 @@ fn action_kind_from_android_action(
     }
 }
 
-/// Hash of everything that makes this press, text or key different from another one. Session
-/// bookkeeping is left out, and so is how the target was addressed once its point is known:
-/// refs change with every observation, so a stuck loop would never look like a repeat.
+/// Hash of what makes this press, text, key or gesture differ in effect from another one.
+/// Session bookkeeping, ignored arguments (hold/count on a tap) and how the target was addressed
+/// are left out; `ActionKind` already carries the pressed control or key.
 fn action_detail(act_name: &str, req: &AndroidAction, resolved_xy: Option<(i32, i32)>) -> u64 {
-    const BOOKKEEPING: &[&str] = &[
-        "action",
-        "serial",
-        "request_id",
-        "session_key",
-        "control_epoch",
-        "approval_token",
-        "approval_receipt",
-        "confirm_risky",
-        "observation_id",
-        "observe_after",
-        "observe_delay",
-        "observe_output_path",
-        "restrict_output_to_runtime",
-        "som",
-        "call_guard",
-        "banner_guard",
-    ];
-    const ADDRESSING: &[&str] = &["x", "y", "coord_space", "ref", "selector", "label"];
-    let mut args = serde_json::to_value(req).unwrap_or(Value::Null);
-    if let Some(map) = args.as_object_mut() {
-        map.retain(|key, _| {
-            !BOOKKEEPING.contains(&key.as_str())
-                && (resolved_xy.is_none() || !ADDRESSING.contains(&key.as_str()))
-        });
+    let mut parts: Vec<String> = vec![act_name.to_string()];
+    match act_name {
+        "press_key" | "uhid_key" => {
+            let count = req.count.unwrap_or(1);
+            if count > 1 {
+                parts.push(format!("x{count}"));
+            }
+        }
+        "type_text" | "fill" => {
+            if req.clear {
+                parts.push("clear".into());
+            }
+            if req.submit {
+                parts.push("submit".into());
+            }
+            if act_name == "fill" {
+                parts.push(format!("{resolved_xy:?}"));
+            }
+        }
+        "uhid_mouse" => {
+            let buttons = mouse_buttons(req);
+            if buttons != 0 {
+                parts.push(format!("buttons:{buttons}"));
+            }
+        }
+        "multi_touch" => {
+            parts.push(serde_json::to_string(&req.touch_plan).unwrap_or_default());
+        }
+        "set_slider" => {
+            if let Some(percent) = req.percent {
+                parts.push(format!("percent:{percent}"));
+            }
+            if let Some(value) = req.value {
+                parts.push(format!("value:{value}"));
+            }
+            parts.push(format!("{resolved_xy:?}"));
+        }
+        "swipe" | "drag" => {
+            if let Some(duration) = req.duration {
+                parts.push(format!("duration:{duration}"));
+            }
+            if let Some(steps) = req.steps {
+                parts.push(format!("steps:{steps}"));
+            }
+        }
+        "launch_app" => {
+            parts.push(req.component.clone().unwrap_or_default());
+            parts.push(req.uri.clone().unwrap_or_default());
+            parts.push(req.kill_existing.to_string());
+            parts.push(req.clear_task.to_string());
+        }
+        "terminate_app" | "push_file" => {
+            parts.push(req.package.clone().unwrap_or_default());
+            parts.push(req.local_path.clone().unwrap_or_default());
+            parts.push(req.remote_path.clone().unwrap_or_default());
+        }
+        "rotate" | "vdisplay" | "display_power" | "dnd" => {
+            parts.push(req.direction.clone().unwrap_or_default());
+            parts.push(req.display_id.map(|d| d.to_string()).unwrap_or_default());
+        }
+        _ => {}
     }
-    super::fnv64_meta(format!("{act_name}:{resolved_xy:?}:{args}").as_bytes())
+    super::fnv64_meta(parts.join("|").as_bytes())
 }
 
 #[cfg(test)]

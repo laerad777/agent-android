@@ -1911,7 +1911,8 @@ impl AndroidClient {
                 } else {
                     input_press_target(&nodes, ev, &events[i + 1..], geom)
                 };
-                let detail = u64::from(ev.meta as u32);
+                // Meta is not part of the press effect; varying it must not reset the repeat guard.
+                let detail = 0u64;
                 let again = group.admit(&guard_action, detail, target)?;
                 presses.push((guard_action, detail, again));
             }
