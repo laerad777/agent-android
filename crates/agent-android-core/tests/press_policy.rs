@@ -5,7 +5,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_android_core::{AndroidAction, AndroidClient, MockAndroidBackend, ObserveOptions};
+use agent_android_core::{
+    AndroidAction, AndroidClient, FillSecretRequest, InMemorySecretProvider, MockAndroidBackend,
+    ObserveOptions,
+};
 use agent_android_protocol::InputFastEvent;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -683,4 +686,37 @@ async fn a_repeat_refusal_says_nothing_about_the_typed_text() {
     }
     assert!(refusals[0].contains("exact_repeat"), "{}", refusals[0]);
     assert_eq!(refusals[0], refusals[1]);
+}
+
+/// Putting a secret into a field presses nothing, so asking again is not a repeat.
+#[tokio::test]
+async fn filling_a_secret_again_is_not_a_repeat() {
+    let mut screen = device(&(title("Enter your password") + &field(r#"password="true""#)));
+    let secrets = InMemorySecretProvider::new();
+    secrets.insert("pw", "s3cr3t-value").unwrap();
+    screen.client = screen.client.with_secret_provider(Arc::new(secrets));
+    screen
+        .client
+        .control_lock_op("acquire", Some("sess"), Some("qa"), None, None, false)
+        .await
+        .unwrap();
+    let (observation, _) = screen
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    let request: FillSecretRequest = serde_json::from_value(json!({
+        "alias": "pw",
+        "allow_any_non_sensitive": true,
+        "x": 540,
+        "y": 350,
+        "observation_id": observation["observation_id"],
+        "session_key": "sess",
+    }))
+    .unwrap();
+    for attempt in 0..4 {
+        tick().await;
+        let got = screen.client.fill_secret(request.clone()).await;
+        assert!(got.is_ok(), "#{attempt}: {got:?}");
+    }
 }

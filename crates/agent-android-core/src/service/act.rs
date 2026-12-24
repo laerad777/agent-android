@@ -3315,6 +3315,13 @@ fn action_kind_from_android_action(
             };
             ActionKind::Scroll { dx, dy }
         }
+        // `fill_secret` without ENTER only puts a value into a field, and what stops it there (the
+        // field is not one it may type into) is no reason to count it: asking again is no repeat.
+        "fill" if req.secret_alias.is_some() && !presses_focused_control(act_name, req) => {
+            ActionKind::Command {
+                name: "fill_secret".to_string(),
+            }
+        }
         "fill" | "type_text" => {
             // Empty text is a real action: it clears the field.
             let raw = req.text.as_deref().unwrap_or("");
