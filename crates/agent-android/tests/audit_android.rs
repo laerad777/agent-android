@@ -152,3 +152,161 @@ fn daemon_socket_in_a_shared_directory_keeps_its_mode() {
     ));
     assert!(wait_exit(&mut daemon.0).success());
 }
+
+struct Mcp {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Mcp {
+    fn start(runtime_dir: &Path, global: &[&str]) -> Self {
+        let mut args = global.to_vec();
+        args.extend(["--allow-control", "mcp"]);
+        let mut child = cli(runtime_dir, &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp");
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 0,
+        }
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.next_id += 1;
+        let req = json!({
+            "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        writeln!(self.stdin.as_mut().unwrap(), "{req}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "mcp closed");
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == self.next_id {
+                let text = msg["result"]["content"][0]["text"].as_str().unwrap_or("");
+                assert_ne!(msg["result"]["isError"], true, "{tool}: {msg}");
+                return serde_json::from_str(text).unwrap_or(Value::Null);
+            }
+        }
+    }
+
+    fn close(&mut self) -> ExitStatus {
+        self.stdin = None;
+        wait_exit(&mut self.child)
+    }
+}
+
+fn file_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| entries.count())
+}
+
+/// The mock only writes the file when the recording is stopped.
+fn start_recording(mcp: &mut Mcp) -> std::path::PathBuf {
+    let started = mcp.call(
+        "android_record",
+        json!({ "action": "start", "output_path": "clip.mp4" }),
+    );
+    let path = std::path::PathBuf::from(
+        started["output_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no output_path: {started}")),
+    );
+    assert!(!path.exists());
+    path
+}
+
+#[test]
+fn mcp_stdio_exit_stops_the_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::start(tmp.path(), &["--mock"]);
+    let clip = start_recording(&mut mcp);
+    assert!(mcp.close().success());
+    assert!(clip.exists(), "recording was never stopped");
+}
+
+#[test]
+fn mcp_signals_run_the_same_cleanup() {
+    for name in ["-INT", "-TERM"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mcp = Mcp::start(tmp.path(), &["--mock"]);
+        let clip = start_recording(&mut mcp);
+        signal(&mcp.child, name);
+        // Stdin stays open: only the signal ends the server.
+        let status = wait_exit(&mut mcp.child);
+        assert!(status.success(), "{name}: {status}");
+        assert!(clip.exists(), "{name}: recording was never stopped");
+    }
+}
+
+#[test]
+fn mcp_http_exits_cleanly_on_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = cli(tmp.path(), &["--mock", "mcp", "--http", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp http");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("listening") {
+        line.clear();
+        assert!(
+            stderr.read_line(&mut line).unwrap() > 0,
+            "http never listened"
+        );
+    }
+    std::fs::create_dir_all(tmp.path().join("observations")).unwrap();
+    signal(&child, "-TERM");
+    let status = wait_exit(&mut child);
+    assert!(status.success(), "{status}");
+    assert!(!tmp.path().join("observations").exists());
+}
+
+#[test]
+fn observation_screenshots_are_capped_and_removed_on_mcp_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::start(tmp.path(), &["--mock"]);
+    let observations = tmp.path().join("observations");
+    let mut last = Value::Null;
+    for _ in 0..25 {
+        last = mcp.call("android_observe", json!({}));
+    }
+    assert_eq!(file_count(&observations), 20);
+    let newest = last["image_path"].as_str().expect("image_path");
+    assert!(Path::new(newest).exists(), "the newest capture was pruned");
+    assert!(mcp.close().success());
+    assert!(!observations.exists(), "captures outlived the server");
+}
+
+#[test]
+fn mcp_exit_leaves_a_live_daemons_captures_until_the_daemon_stops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut daemon = start_mock_daemon(tmp.path(), &[]);
+    let observations = tmp.path().join("observations");
+
+    let mut mcp = Mcp::start(tmp.path(), &[]);
+    mcp.call("android_observe", json!({}));
+    assert!(mcp.close().success());
+    assert_eq!(file_count(&observations), 1);
+
+    ok(cli(tmp.path(), &["daemon", "stop"]));
+    assert!(wait_exit(&mut daemon.0).success());
+    assert!(!observations.exists(), "captures outlived the daemon");
+}

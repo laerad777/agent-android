@@ -1520,7 +1520,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     if let Err(err) = serve_res {
                         Err(err)
                     } else {
-                        client.sleep_session().await;
+                        close_resident_session(&client).await;
                         Ok(
                             json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() }),
                         )
@@ -1593,9 +1593,14 @@ async fn run_cli(mut cli: Cli) -> i32 {
         };
         let runtime_dir = client.runtime_dir().to_path_buf();
         let srv = Arc::new(
-            McpServer::new(client, tool_prefix.clone(), filter.as_deref(), profile)
-                .with_tool_profile(tool_profile)
-                .with_optional_daemon_endpoint(daemon_ep),
+            McpServer::new(
+                Arc::clone(&client),
+                tool_prefix.clone(),
+                filter.as_deref(),
+                profile,
+            )
+            .with_tool_profile(tool_profile)
+            .with_optional_daemon_endpoint(daemon_ep.clone()),
         );
         struct ActiveAgentPidGuard {
             runtime_dir: PathBuf,
@@ -1614,11 +1619,29 @@ async fn run_cli(mut cli: Cli) -> i32 {
         if let Err(err) = register_active_agent_pids_in_dir(&runtime_dir, pid) {
             eprintln!("agent-android mcp: failed to register active agent PID: {err}");
         }
-        let res = if http {
-            serve_http_mcp_with_options(srv, host, port, enable_oauth).await
-        } else {
-            srv.run_stdio().await.map_err(CoreError::Io)
+        // The handlers are installed before serving so that a signal cannot skip the cleanup.
+        let res = match shutdown_signal() {
+            Err(err) => Err(CoreError::Io(err)),
+            Ok(shutdown) => tokio::select! {
+                res = async {
+                    if http {
+                        serve_http_mcp_with_options(srv, host, port, enable_oauth).await
+                    } else {
+                        srv.run_stdio().await.map_err(CoreError::Io)
+                    }
+                } => res,
+                () = shutdown => Ok(()),
+            },
         };
+        // A live daemon did this server's device work, and owns the settings journal and the
+        // captures in this runtime directory.
+        let daemon_owns_session = match &daemon_ep {
+            Some(ep) => daemon_is_alive(ep).await,
+            None => false,
+        };
+        if !daemon_owns_session {
+            close_resident_session(&client).await;
+        }
         return match res {
             Ok(()) => EXIT_OK,
             Err(err) => {
@@ -3398,6 +3421,37 @@ fn display_power_action(
         session_key,
         ..Default::default()
     })
+}
+
+/// Resolves on SIGINT or SIGTERM. The handlers are installed by the call, not by the first poll.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
+/// Undo what a resident server (daemon, MCP) left on the device and the host.
+async fn close_resident_session(client: &AndroidClient) {
+    client.sleep_session().await;
+    if let Err(err) = client.purge_captures() {
+        eprintln!("agent-android: failed to delete captures on exit: {err}");
+    }
 }
 
 fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
