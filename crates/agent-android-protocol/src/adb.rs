@@ -4720,10 +4720,11 @@ mod tests {
                     }
                 } else if last.starts_with("shell,v2") {
                     let failed = last.contains("screencap -p") && file.is_none();
-                    out.extend(encode_shell_v2_packet(
-                        SHELL_V2_ID_EXIT,
-                        &[u8::from(failed)],
-                    ));
+                    // Closing with the client's CLOSE_STDIN unread resets the connection.
+                    s.write_all(&out).await.unwrap();
+                    let mut close_stdin = [0u8; 5];
+                    s.read_exact(&mut close_stdin).await.unwrap();
+                    out = encode_shell_v2_packet(SHELL_V2_ID_EXIT, &[u8::from(failed)]);
                 } else if last == "sync:" {
                     s.write_all(&out).await.unwrap();
                     let mut hdr = [0u8; 8];
