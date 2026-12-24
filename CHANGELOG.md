@@ -12,6 +12,8 @@
 
 - When the helper socket cannot start, clipboard writes and helper text input now return an error instead of passing the text on the `adb` command line.
 - Output files, `daemon --socket` and model downloads no longer change the mode of existing directories.
-- Ending an MCP server (end of input, SIGINT, SIGTERM) restores device settings and stops captures, unless a running daemon owns them.
-- At most 20 screenshots and 20 audio captures (64 MiB each) are kept in the runtime directory, and the daemon and MCP server delete them on exit. Pass an output path to keep one.
+- Ending an MCP server (`agent-android-mcp` or `agent-android mcp`: end of input, SIGINT, SIGTERM, SIGHUP) restores the device settings and stops the captures that this process changed or started. State of a daemon or of another server is left alone. A server that was killed with SIGKILL is cleaned up after by the next server or daemon start.
+- At most 20 screenshots and 20 audio captures (64 MiB each) are kept in the runtime directory, and the daemon and MCP server delete the ones they wrote on exit. Pass an output path to keep one.
+- Files in the runtime directory that agent-android did not record writing are never pruned or deleted, including captures from earlier versions. An existing directory keeps its mode; a world-writable one is refused.
+- After `fill_secret`, screen reads blank the text of the target app's input and password fields for every process sharing the runtime directory (and after a short PIN, any of the app's text with four digits in a row). The `fill_secret` result no longer has `length`.
 - A full OAuth client table now evicts an unused registration instead of refusing new ones.

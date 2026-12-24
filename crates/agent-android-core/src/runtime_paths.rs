@@ -60,15 +60,24 @@ pub(crate) fn create_missing_private_dirs(dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// Ensure `dir` exists as a non-symlink `0700` directory. Only for directories the tool owns:
-/// an existing directory is re-moded.
+/// Ensure `dir` exists as a non-symlink directory to keep private files in. What is missing is
+/// created `0700`; a directory the user already has keeps its mode, and is refused if anyone on
+/// the host may write to it.
 pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
-    refuse_symlink_dir(dir)?;
-    std::fs::create_dir_all(dir)?;
+    create_missing_private_dirs(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        if !dir.as_os_str().is_empty() && std::fs::metadata(dir)?.permissions().mode() & 0o002 != 0
+        {
+            return Err(CoreError::coded(
+                "UNSAFE_RUNTIME_DIR",
+                format!(
+                    "Refusing world-writable runtime directory: {}",
+                    dir.display()
+                ),
+            ));
+        }
     }
     Ok(dir.to_path_buf())
 }
@@ -211,7 +220,9 @@ fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
         for comp in rel.components() {
             if let Component::Normal(seg) = comp {
                 let seg_l = seg.to_string_lossy().to_ascii_lowercase();
-                if matches!(seg_l.as_str(), "quarantine" | "control_lock") {
+                if matches!(seg_l.as_str(), "quarantine" | "control_lock")
+                    || seg_l == crate::service::SESSIONS_DIR
+                {
                     return true;
                 }
             }
@@ -382,6 +393,8 @@ mod tests {
             "audit.jsonl.1",
             "taint.json",
             "state_journal.json",
+            "secret_fields.json",
+            "agent-android-sessions/a/captures",
             "request_ids.json",
             "steering.jsonl",
             "steering.lock",

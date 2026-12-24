@@ -23,14 +23,12 @@ use agent_android_core::{
     check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
     ensure_private_dir, find_script, flow_report_to_junit, format_bench_summary_markdown,
     format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
-    parse_flow_file, register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir,
+    parse_flow_file, render_junit_xml, resolve_runtime_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_safety_bench, run_script, serve_ipc,
-    unregister_active_agent_pids_in_dir, write_private_bytes,
+    run_safety_bench, run_script, serve_ipc, write_private_bytes,
 };
 use agent_android_mcp::{
-    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
-    serve_http_mcp_with_options, validate_catalog,
+    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile, validate_catalog,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -1493,8 +1491,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     {
                         return finish_result("daemon", Err(err), &cli);
                     }
-                    let client = build_client(&cli, &rt_dir);
-                    let _ = client.recover_orphaned_settings().await;
+                    let mut client = new_client(&cli, &rt_dir);
+                    let session = match client.start_resident_session().await {
+                        Ok(session) => session,
+                        Err(err) => return finish_result("daemon", Err(err), &cli),
+                    };
+                    let client = Arc::new(client);
                     let disp: Arc<dyn RpcDispatcher> = client.clone();
                     let serve_res = if let Some(uid) = operator_uid {
                         #[cfg(unix)]
@@ -1517,14 +1519,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     } else {
                         serve_ipc(ep.clone(), disp).await
                     };
-                    if let Err(err) = serve_res {
-                        Err(err)
-                    } else {
-                        close_resident_session(&client).await;
-                        Ok(
-                            json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() }),
-                        )
+                    if let Err(err) = client.close_resident_session(session).await {
+                        eprintln!("agent-android daemon: cleanup on exit failed: {err}");
                     }
+                    serve_res.map(|()| {
+                        json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() })
+                    })
                 }
             }
             other => Err(CoreError::coded(
@@ -1574,7 +1574,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 return EXIT_FAILED;
             }
         };
-        let client = build_client(&cli, &rt_dir);
+        let mut client = new_client(&cli, &rt_dir);
+        let session = match client.start_resident_session().await {
+            Ok(session) => session,
+            Err(err) => return finish_result("mcp", Err(err), &cli),
+        };
+        let client = Arc::new(client);
         let filter: Option<Vec<String>> = tools.as_ref().map(|s| {
             s.split(',')
                 .map(|p| p.trim().to_string())
@@ -1591,7 +1596,6 @@ async fn run_cli(mut cli: Cli) -> i32 {
         } else {
             Some(default_ipc_endpoint(Some(&rt_dir)))
         };
-        let runtime_dir = client.runtime_dir().to_path_buf();
         let srv = Arc::new(
             McpServer::new(
                 Arc::clone(&client),
@@ -1600,49 +1604,10 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 profile,
             )
             .with_tool_profile(tool_profile)
-            .with_optional_daemon_endpoint(daemon_ep.clone()),
+            .with_optional_daemon_endpoint(daemon_ep),
         );
-        struct ActiveAgentPidGuard {
-            runtime_dir: PathBuf,
-            pid: u32,
-        }
-        impl Drop for ActiveAgentPidGuard {
-            fn drop(&mut self) {
-                let _ = unregister_active_agent_pids_in_dir(&self.runtime_dir, &[self.pid]);
-            }
-        }
-        let pid = std::process::id();
-        let _pid_guard = ActiveAgentPidGuard {
-            runtime_dir: runtime_dir.clone(),
-            pid,
-        };
-        if let Err(err) = register_active_agent_pids_in_dir(&runtime_dir, pid) {
-            eprintln!("agent-android mcp: failed to register active agent PID: {err}");
-        }
-        // The handlers are installed before serving so that a signal cannot skip the cleanup.
-        let res = match shutdown_signal() {
-            Err(err) => Err(CoreError::Io(err)),
-            Ok(shutdown) => tokio::select! {
-                res = async {
-                    if http {
-                        serve_http_mcp_with_options(srv, host, port, enable_oauth).await
-                    } else {
-                        srv.run_stdio().await.map_err(CoreError::Io)
-                    }
-                } => res,
-                () = shutdown => Ok(()),
-            },
-        };
-        // A live daemon did this server's device work, and owns the settings journal and the
-        // captures in this runtime directory.
-        let daemon_owns_session = match &daemon_ep {
-            Some(ep) => daemon_is_alive(ep).await,
-            None => false,
-        };
-        if !daemon_owns_session {
-            close_resident_session(&client).await;
-        }
-        return match res {
+        let http = http.then_some((host.as_str(), port, enable_oauth));
+        return match srv.serve_until_shutdown(session, http).await {
             Ok(()) => EXIT_OK,
             Err(err) => {
                 emit_output(
@@ -3423,38 +3388,11 @@ fn display_power_action(
     })
 }
 
-/// Resolves on SIGINT or SIGTERM. The handlers are installed by the call, not by the first poll.
-#[cfg(unix)]
-fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-        }
-    })
-}
-
-#[cfg(not(unix))]
-fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
-    Ok(async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    })
-}
-
-/// Undo what a resident server (daemon, MCP) left on the device and the host.
-async fn close_resident_session(client: &AndroidClient) {
-    client.sleep_session().await;
-    if let Err(err) = client.purge_captures() {
-        eprintln!("agent-android: failed to delete captures on exit: {err}");
-    }
-}
-
 fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
+    Arc::new(new_client(cli, rt_dir))
+}
+
+fn new_client(cli: &Cli, rt_dir: &Path) -> AndroidClient {
     let client = if cli.mock {
         AndroidClient::mock(
             cli.allow_control,
@@ -3474,14 +3412,13 @@ fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
             cli.direct_adb,
         )
     };
-    let client = if let Some(ref raw_mode) = cli.approval_mode {
+    if let Some(ref raw_mode) = cli.approval_mode {
         client.with_approval_mode(agent_android_core::ApprovalPolicyMode::from_env_value(
             Some(raw_mode.as_str()),
         ))
     } else {
         client
-    };
-    Arc::new(client)
+    }
 }
 
 fn is_policy_error_code(code: &str) -> bool {

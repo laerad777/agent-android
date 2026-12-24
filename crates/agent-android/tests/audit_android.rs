@@ -13,7 +13,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 fn cli(runtime_dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-android"));
+    program(env!("CARGO_BIN_EXE_agent-android"), runtime_dir, args)
+}
+
+fn program(binary: &str, runtime_dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(binary);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("AGENT_ANDROID_") {
             cmd.env_remove(name);
@@ -120,6 +124,11 @@ fn start_mock_daemon(runtime_dir: &Path, extra: &[&str]) -> Daemon {
         .spawn()
         .expect("spawn mock daemon");
     let daemon = Daemon(child);
+    wait_for_daemon(runtime_dir, extra);
+    daemon
+}
+
+fn wait_for_daemon(runtime_dir: &Path, extra: &[&str]) {
     let mut status = vec!["daemon", "status"];
     status.extend_from_slice(extra);
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -127,9 +136,9 @@ fn start_mock_daemon(runtime_dir: &Path, extra: &[&str]) -> Daemon {
         let out = cli(runtime_dir, &status).output().unwrap();
         let payload: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
         if payload["ok"] == true && payload["running"] != false {
-            return daemon;
+            return;
         }
-        assert!(Instant::now() < deadline, "mock daemon did not come up");
+        assert!(Instant::now() < deadline, "daemon did not come up");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -175,7 +184,19 @@ impl Mcp {
     fn start_with_env(runtime_dir: &Path, global: &[&str], env: &[(&str, &str)]) -> Self {
         let mut args = global.to_vec();
         args.extend(["--allow-control", "mcp"]);
-        let mut child = cli(runtime_dir, &args)
+        Self::spawn(cli(runtime_dir, &args), env)
+    }
+
+    /// The server `add-mcp` registers.
+    fn dedicated(runtime_dir: &Path, flags: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut args = flags.to_vec();
+        args.push("--allow-control");
+        let binary = env!("CARGO_BIN_EXE_agent-android-mcp");
+        Self::spawn(program(binary, runtime_dir, &args), env)
+    }
+
+    fn spawn(mut command: Command, env: &[(&str, &str)]) -> Self {
+        let mut child = command
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -254,7 +275,7 @@ fn mcp_stdio_exit_stops_the_recording() {
 
 #[test]
 fn mcp_signals_run_the_same_cleanup() {
-    for name in ["-INT", "-TERM"] {
+    for name in ["-INT", "-TERM", "-HUP"] {
         let tmp = tempfile::tempdir().unwrap();
         let mut mcp = Mcp::start(tmp.path(), &["--mock"]);
         let clip = start_recording(&mut mcp);
@@ -288,7 +309,7 @@ fn mcp_http_exits_cleanly_on_sigterm() {
     signal(&child, "-TERM");
     let status = wait_exit(&mut child);
     assert!(status.success(), "{status}");
-    assert!(!tmp.path().join("observations").exists());
+    assert_eq!(sessions(tmp.path()), 0, "the server did not clean up");
 }
 
 #[test]
@@ -304,7 +325,7 @@ fn observation_screenshots_are_capped_and_removed_on_mcp_exit() {
     let newest = last["image_path"].as_str().expect("image_path");
     assert!(Path::new(newest).exists(), "the newest capture was pruned");
     assert!(mcp.close().success());
-    assert!(!observations.exists(), "captures outlived the server");
+    assert_eq!(file_count(&observations), 0, "captures outlived the server");
 }
 
 #[test]
@@ -320,7 +341,234 @@ fn mcp_exit_leaves_a_live_daemons_captures_until_the_daemon_stops() {
 
     ok(cli(tmp.path(), &["daemon", "stop"]));
     assert!(wait_exit(&mut daemon.0).success());
-    assert!(!observations.exists(), "captures outlived the daemon");
+    assert_eq!(file_count(&observations), 0, "captures outlived the daemon");
+}
+
+/// Directories of resident servers that have not cleaned up.
+fn sessions(runtime_dir: &Path) -> usize {
+    std::fs::read_dir(runtime_dir.join("agent-android-sessions")).map_or(0, |entries| {
+        entries
+            .filter(|e| e.as_ref().is_ok_and(|e| e.path().is_dir()))
+            .count()
+    })
+}
+
+/// An `adb` for one device whose settings are files, so that a restore can be seen from outside.
+struct FakeDevice {
+    dir: tempfile::TempDir,
+    adb: String,
+}
+
+const STAY_ON: &str = "stay_on_while_plugged_in";
+
+impl FakeDevice {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let adb = dir.path().join("adb");
+        let script = format!(
+            r#"#!/bin/sh
+d='{}'
+all="$*"
+case "$all" in
+  *devices*) printf 'List of devices attached\nfake-serial device product:p model:m\n' ;;
+  *"settings get "*) set -- ${{all#*settings get }}; cat "$d/$2" 2>/dev/null || echo null ;;
+  *"settings put "*) set -- ${{all#*settings put }}; echo "$3" > "$d/$2" ;;
+  *"settings delete "*) set -- ${{all#*settings delete }}; rm -f "$d/$2" ;;
+esac
+exit 0
+"#,
+            dir.path().display()
+        );
+        std::fs::write(&adb, script).unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.path().join(STAY_ON), "0\n").unwrap();
+        let adb = adb.to_str().unwrap().to_string();
+        Self { dir, adb }
+    }
+
+    fn env(&self) -> [(&str, &str); 1] {
+        [("AGENT_ANDROID_ADB_PATH", self.adb.as_str())]
+    }
+
+    fn stay_on(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join(STAY_ON))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    fn daemon(&self, runtime_dir: &Path) -> Daemon {
+        let child = cli(runtime_dir, &["--allow-control", "daemon", "start"])
+            .envs(self.env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+        let daemon = Daemon(child);
+        wait_for_daemon(runtime_dir, &[]);
+        daemon
+    }
+}
+
+fn acquire(mcp: &mut Mcp) {
+    mcp.call("android_control_lock", json!({ "operation": "acquire" }));
+}
+
+#[test]
+fn both_mcp_programs_restore_the_device_on_every_way_out_that_can_be_handled() {
+    for dedicated in [true, false] {
+        for way in ["eof", "-TERM", "-INT", "-HUP"] {
+            let device = FakeDevice::new();
+            let tmp = tempfile::tempdir().unwrap();
+            let mut mcp = if dedicated {
+                Mcp::dedicated(tmp.path(), &["--no-daemon"], &device.env())
+            } else {
+                Mcp::start_with_env(tmp.path(), &["--no-daemon"], &device.env())
+            };
+            acquire(&mut mcp);
+            assert_eq!(device.stay_on(), "7");
+            let status = if way == "eof" {
+                mcp.close()
+            } else {
+                signal(&mcp.child, way);
+                wait_exit(&mut mcp.child)
+            };
+            assert!(status.success(), "dedicated={dedicated} {way}: {status}");
+            assert_eq!(device.stay_on(), "0", "dedicated={dedicated} {way}");
+        }
+    }
+}
+
+#[test]
+fn the_next_start_clears_what_a_killed_server_left_and_nothing_of_the_users() {
+    for dedicated in [true, false] {
+        let device = FakeDevice::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let observations = tmp.path().join("observations");
+        let start = |flags: &[&str], env: &[(&str, &str)]| {
+            if dedicated {
+                Mcp::dedicated(tmp.path(), flags, env)
+            } else {
+                Mcp::start_with_env(tmp.path(), flags, env)
+            }
+        };
+
+        let mut killed = start(&["--mock"], &[]);
+        killed.call("android_observe", json!({}));
+        signal(&killed.child, "-KILL");
+        wait_exit(&mut killed.child);
+        std::fs::write(observations.join("obs_notes.png"), "the user's").unwrap();
+
+        let mut holder = start(&["--no-daemon"], &device.env());
+        acquire(&mut holder);
+        signal(&holder.child, "-KILL");
+        wait_exit(&mut holder.child);
+        assert_eq!(device.stay_on(), "7");
+        assert_eq!(file_count(&observations), 1, "only the user's file is left");
+
+        assert!(start(&["--no-daemon"], &device.env()).close().success());
+        assert_eq!(device.stay_on(), "0", "dedicated={dedicated}");
+        assert_eq!(sessions(tmp.path()), 0);
+    }
+}
+
+#[test]
+fn a_server_leaves_a_live_servers_settings_alone() {
+    let device = FakeDevice::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut daemon = device.daemon(tmp.path());
+    let mut holder = Mcp::start_with_env(tmp.path(), &[], &device.env());
+    acquire(&mut holder);
+    assert_eq!(device.stay_on(), "7");
+
+    for flag in ["--no-daemon", "--strict-block"] {
+        let mut other = Mcp::start_with_env(tmp.path(), &[flag], &device.env());
+        assert!(other.close().success());
+        assert_eq!(device.stay_on(), "7", "torn down by {flag}");
+        let mut other = Mcp::dedicated(tmp.path(), &[flag], &device.env());
+        assert!(other.close().success());
+        assert_eq!(device.stay_on(), "7", "torn down by dedicated {flag}");
+    }
+
+    assert!(holder.close().success());
+    ok(cli(tmp.path(), &["daemon", "stop"]));
+    assert!(wait_exit(&mut daemon.0).success());
+    assert_eq!(device.stay_on(), "0");
+}
+
+#[test]
+fn a_server_leaves_a_live_daemons_captures_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _daemon = start_mock_daemon(tmp.path(), &[]);
+    let mut forwarding = Mcp::start(tmp.path(), &[]);
+    forwarding.call("android_observe", json!({}));
+
+    for dedicated in [false, true] {
+        let mut other = if dedicated {
+            Mcp::dedicated(tmp.path(), &["--no-daemon"], &[])
+        } else {
+            Mcp::start(tmp.path(), &["--no-daemon"])
+        };
+        assert!(other.close().success());
+        assert_eq!(
+            file_count(&tmp.path().join("observations")),
+            1,
+            "dedicated={dedicated}"
+        );
+    }
+}
+
+#[test]
+fn what_a_server_did_itself_is_undone_although_a_daemon_is_up() {
+    let device = FakeDevice::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let _daemon = device.daemon(tmp.path());
+    let mut mcp = Mcp::dedicated(tmp.path(), &[], &device.env());
+    // `android_script` runs inside the MCP process.
+    mcp.call(
+        "android_script",
+        json!({ "code": "android.controlLock({ operation: 'acquire' })" }),
+    );
+    assert_eq!(device.stay_on(), "7");
+    assert!(mcp.close().success());
+    assert_eq!(device.stay_on(), "0");
+}
+
+#[test]
+fn a_runtime_dir_the_user_made_keeps_its_files_and_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    shared_dir(&proj);
+    let mine = ["audio/audio_interview.wav", "observations/obs_notes.png"];
+    for file in mine {
+        std::fs::create_dir_all(proj.join(file).parent().unwrap()).unwrap();
+        std::fs::write(proj.join(file), "the user's").unwrap();
+    }
+    std::fs::set_permissions(
+        proj.join("observations"),
+        std::fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+
+    let mut mcp = Mcp::start(&proj, &["--mock"]);
+    mcp.call("android_status", json!({}));
+    // More than the retention limit, so that pruning runs too.
+    for _ in 0..25 {
+        mcp.call("android_observe", json!({}));
+    }
+    assert!(mcp.close().success());
+
+    for file in mine {
+        assert_eq!(
+            std::fs::read_to_string(proj.join(file)).ok().as_deref(),
+            Some("the user's"),
+            "{file}"
+        );
+    }
+    assert_eq!(mode(&proj), 0o775);
+    assert_eq!(mode(&proj.join("observations")), 0o775);
+    assert_eq!(file_count(&proj.join("observations")), 1);
 }
 
 #[test]

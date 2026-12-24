@@ -5,13 +5,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_android_core::{
-    AndroidClient, ApprovalPolicyMode, default_ipc_endpoint, register_active_agent_pids_in_dir,
-    unregister_active_agent_pids_in_dir,
-};
-use agent_android_mcp::{
-    McpServer, SchemaProfile, ToolProfile, serve_http_mcp_with_options, validate_catalog,
-};
+use agent_android_core::{AndroidClient, ApprovalPolicyMode, default_ipc_endpoint};
+use agent_android_mcp::{McpServer, SchemaProfile, ToolProfile, validate_catalog};
 use anyhow::Result;
 use clap::Parser;
 
@@ -111,7 +106,7 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let client = Arc::new(if args.mock || args.print_tools {
+    let mut client = if args.mock || args.print_tools {
         AndroidClient::mock(
             args.allow_control,
             args.strict_block,
@@ -129,7 +124,14 @@ async fn main() -> Result<()> {
             args.runtime_dir.as_deref(),
             args.direct_adb,
         )
-    });
+    };
+    // `--print-tools` does no device I/O and serves nothing.
+    let session = if args.print_tools {
+        None
+    } else {
+        Some(client.start_resident_session().await?)
+    };
+    let client = Arc::new(client);
 
     let filter: Option<Vec<String>> = args.tools.map(|s| {
         s.split(',')
@@ -150,14 +152,13 @@ async fn main() -> Result<()> {
     } else {
         Some(default_ipc_endpoint(args.runtime_dir.as_deref()))
     };
-    let runtime_dir = client.runtime_dir().to_path_buf();
     let server = Arc::new(
         McpServer::new(client, args.tool_prefix, filter.as_deref(), profile)
             .with_tool_profile(tool_profile)
             .with_optional_daemon_endpoint(daemon_ep),
     );
 
-    if args.print_tools {
+    let Some(session) = session else {
         let violations = validate_catalog(server.tools(), profile);
         let payload = serde_json::json!({
             "ok": violations.is_empty(),
@@ -175,32 +176,18 @@ async fn main() -> Result<()> {
             );
         }
         return Ok(());
-    }
+    };
 
-    struct ActiveAgentPidGuard {
-        runtime_dir: PathBuf,
-        pid: u32,
-    }
-
-    impl Drop for ActiveAgentPidGuard {
-        fn drop(&mut self) {
-            let _ = unregister_active_agent_pids_in_dir(&self.runtime_dir, &[self.pid]);
+    let http = args
+        .http
+        .then_some((args.host.as_str(), args.port, args.enable_oauth));
+    let served = server.serve_until_shutdown(session, http).await;
+    // A signal leaves a thread blocked reading stdin, which returning from `main` would wait for.
+    match served {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(1)
         }
     }
-
-    let pid = std::process::id();
-    let _pid_guard = ActiveAgentPidGuard {
-        runtime_dir: runtime_dir.clone(),
-        pid,
-    };
-    if let Err(err) = register_active_agent_pids_in_dir(&runtime_dir, pid) {
-        eprintln!("agent-android-mcp: failed to register active agent PID: {err}");
-    }
-
-    if args.http {
-        serve_http_mcp_with_options(server, &args.host, args.port, args.enable_oauth).await?;
-    } else {
-        server.run_stdio().await?;
-    }
-    Ok(())
 }

@@ -77,34 +77,36 @@ use agent_android_vision::{
 
 impl AndroidClient {
     /// Write a capture the caller did not name into its runtime subdirectory and drop the oldest
-    /// ones beyond the retention limits.
+    /// ones beyond the retention limits. A file there that no process recorded writing is the
+    /// user's: it is neither overwritten nor pruned.
     fn write_capture(&self, kind: &CaptureKind, name: &str, bytes: &[u8]) -> CoreResult<PathBuf> {
+        // Keeps a concurrent call from dropping a name recorded here before its file exists.
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ensure_private_dir(&self.runtime_dir.join(kind.dir))?;
-        let path = dir.join(name);
+        let mut listed = self.listed_captures()?;
+        let stem = name.strip_suffix(kind.suffix).unwrap_or(name);
+        let mut file = name.to_string();
+        let mut taken = 0u32;
+        let mut entry = format!("{}/{file}", kind.dir);
+        while dir.join(&file).symlink_metadata().is_ok() && !listed.contains(&entry) {
+            taken += 1;
+            file = format!("{stem}-{taken}{}", kind.suffix);
+            entry = format!("{}/{file}", kind.dir);
+        }
+        self.record_capture(&entry)?;
+        listed.insert(entry);
+        let path = dir.join(file);
         write_private_bytes(&path, bytes)?;
         prune_captures(
             &dir,
             kind,
-            Some(&path),
+            &path,
+            |file| listed.contains(&format!("{}/{file}", kind.dir)),
             MAX_CAPTURE_FILES,
             MAX_CAPTURE_BYTES,
         )?;
         Ok(path)
-    }
-
-    /// Delete the screenshots and audio kept in the runtime directory. For resident servers to
-    /// call on exit; files the caller named are elsewhere and stay.
-    pub fn purge_captures(&self) -> CoreResult<()> {
-        for kind in [&OBSERVATIONS, &AUDIO] {
-            let dir = self.runtime_dir.join(kind.dir);
-            if !dir.is_dir() {
-                continue;
-            }
-            prune_captures(&dir, kind, None, 0, 0)?;
-            // Stays behind if it holds anything that is not a capture.
-            let _ = std::fs::remove_dir(&dir);
-        }
-        Ok(())
     }
 
     pub async fn devices(&self, include_mdns: bool) -> CoreResult<Value> {
@@ -3910,12 +3912,14 @@ const AUDIO: CaptureKind = CaptureKind {
 const MAX_CAPTURE_FILES: usize = 20;
 const MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Delete the oldest `kind` files in `dir` beyond `max_files` / `max_bytes`. `newest` counts
-/// against both limits but is never deleted. Other files are left alone.
+/// Delete the oldest `kind` files in `dir` that the program `wrote` beyond `max_files` /
+/// `max_bytes`. `newest` counts against both limits but is never deleted. Other files are left
+/// alone.
 fn prune_captures(
     dir: &Path,
     kind: &CaptureKind,
-    newest: Option<&Path>,
+    newest: &Path,
+    wrote: impl Fn(&str) -> bool,
     max_files: usize,
     max_bytes: u64,
 ) -> CoreResult<()> {
@@ -3924,7 +3928,7 @@ fn prune_captures(
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(kind.prefix) || !name.ends_with(kind.suffix) {
+        if !name.starts_with(kind.prefix) || !name.ends_with(kind.suffix) || !wrote(&name) {
             continue;
         }
         // Another process sharing the runtime directory may prune the same file.
@@ -3932,7 +3936,7 @@ fn prune_captures(
             continue;
         };
         let path = entry.path();
-        let older = newest != Some(path.as_path());
+        let older = newest != path;
         found.push((older, std::cmp::Reverse(meta.modified()?), path, meta.len()));
     }
     found.sort();
@@ -5167,12 +5171,12 @@ mod capture_file_tests {
         let newest = tmp.path().join("obs_3_c.png");
         let exists = |name: &str| tmp.path().join(name).exists();
 
-        prune_captures(tmp.path(), &OBSERVATIONS, Some(&newest), 20, 250).unwrap();
+        prune_captures(tmp.path(), &OBSERVATIONS, &newest, |_| true, 20, 250).unwrap();
         assert!(!exists("obs_1_a.png"));
         assert!(exists("obs_2_b.png") && exists("obs_3_c.png") && exists("notes.txt"));
 
         // A capture larger than the byte limit is still returned to its caller.
-        prune_captures(tmp.path(), &OBSERVATIONS, Some(&newest), 20, 50).unwrap();
+        prune_captures(tmp.path(), &OBSERVATIONS, &newest, |_| true, 20, 50).unwrap();
         assert!(!exists("obs_2_b.png"));
         assert!(exists("obs_3_c.png") && exists("notes.txt"));
     }
