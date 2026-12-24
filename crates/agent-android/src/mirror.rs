@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use agent_android_core::approval::{ApprovalBroker, ApprovalDecisionKind, PasskeyAssertion};
 use agent_android_core::{AndroidClient, DEFAULT_BLOCKED_PACKAGE_PREFIXES};
-use agent_android_protocol::InputFastEvent;
+use agent_android_protocol::{
+    INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_RELEASE_ALL, InputFastEvent,
+};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -1581,16 +1583,32 @@ async fn handle_ws_text_message(shared: &Shared, raw: &str) -> Value {
             "message": "mirror pointer input requires --allow-control"
         });
     }
-    let (curtain, _) = gate_status(shared).await;
-    if curtain.active {
-        return json!({
-            "type": "error",
-            "error": "PRIVACY_CURTAIN_ACTIVE",
-            "message": "mirror pointer input refused while privacy curtain is active",
-            "reason": curtain.reason,
-        });
+    let kind = val
+        .get("kind")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .min(255) as u8;
+    // Lifting a finger is always let through; the curtain would leave the screen pressed.
+    let lifts = kind == INPUT_FAST_KIND_RELEASE_ALL
+        || matches!(
+            val.get("action").and_then(Value::as_u64),
+            Some(a) if a == u64::from(INPUT_FAST_ACTION_UP) || a == u64::from(INPUT_FAST_ACTION_CANCEL)
+        );
+    if !lifts {
+        let (curtain, _) = gate_status(shared).await;
+        if curtain.active {
+            return json!({
+                "type": "error",
+                "error": "PRIVACY_CURTAIN_ACTIVE",
+                "message": "mirror pointer input refused while privacy curtain is active",
+                "reason": curtain.reason,
+            });
+        }
     }
-    let Some(action_u64) = val.get("action").and_then(Value::as_u64) else {
+    let release_all = kind == INPUT_FAST_KIND_RELEASE_ALL;
+    let action = val.get("action").and_then(Value::as_u64);
+    let Some(action_u64) = action.or(release_all.then_some(u64::from(INPUT_FAST_ACTION_CANCEL)))
+    else {
         return json!({
             "type": "error",
             "error": "INVALID_PARAMS",
@@ -1608,6 +1626,7 @@ async fn handle_ws_text_message(shared: &Shared, raw: &str) -> Value {
         .get("x")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
+        .or(release_all.then_some(0.0))
     else {
         return json!({
             "type": "error",
@@ -1619,6 +1638,7 @@ async fn handle_ws_text_message(shared: &Shared, raw: &str) -> Value {
         .get("y")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
+        .or(release_all.then_some(0.0))
     else {
         return json!({
             "type": "error",
@@ -1626,11 +1646,6 @@ async fn handle_ws_text_message(shared: &Shared, raw: &str) -> Value {
             "message": "input_fast requires finite `x` and `y`"
         });
     };
-    let kind = val
-        .get("kind")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .min(255) as u8;
     let display_id = val.get("display_id").and_then(Value::as_i64).unwrap_or(0) as i32;
     let pointer_id = val.get("pointer_id").and_then(Value::as_i64).unwrap_or(0) as i32;
     let pressure = val
@@ -1657,9 +1672,13 @@ async fn handle_ws_text_message(shared: &Shared, raw: &str) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let control_epoch = val.get("control_epoch").and_then(Value::as_u64);
+    let confirm_risky = val
+        .get("confirm_risky")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match shared
         .client
-        .send_input_fast(&[ev], None, session_key, control_epoch)
+        .send_input_fast(&[ev], None, session_key, control_epoch, confirm_risky)
         .await
     {
         Ok(res) => json!({
@@ -3903,6 +3922,60 @@ mod tests {
         }
         assert!(saw_curtain_err, "privacy curtain must refuse input_fast");
         h_ctl.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_releases_reach_the_device_behind_the_privacy_curtain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = agent_android_core::MockAndroidBackend::new();
+        let client = Arc::new(AndroidClient::with_backend(
+            Arc::new(backend.clone()),
+            None,
+            true,
+            false,
+            false,
+            None,
+            tmp.path().to_path_buf(),
+        ));
+        let handle = start_mirror(client.clone(), MirrorConfig::default()).await.unwrap();
+        let h = Harness {
+            handle,
+            backend,
+            client,
+            _dir: tmp,
+        };
+        let (mut stream, mut buf) = ws_connect(&h, &[], true).await.ok().unwrap();
+        h.backend.state.lock().unwrap().flag_secure = true;
+        for message in [
+            &br#"{"type":"input_fast","kind":1,"action":2,"x":150,"y":250}"#[..],
+            br#"{"type":"input_fast","kind":1,"action":3,"x":150,"y":250}"#,
+            br#"{"type":"input_fast","kind":2,"pointer_id":66,"action":2,"x":0,"y":0}"#,
+            br#"{"type":"input_fast","kind":3}"#,
+        ] {
+            stream
+                .write_all(&encode_ws_frame_masked(WS_OP_TEXT, message, [4, 3, 2, 1]))
+                .await
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                let frame = next_ws_frame(
+                    &mut stream,
+                    &mut buf,
+                    until.saturating_duration_since(Instant::now()),
+                )
+                .await
+                .expect("a reply to the release");
+                if frame.opcode != WS_OP_TEXT {
+                    continue;
+                }
+                let reply: Value = serde_json::from_slice(&frame.payload).unwrap();
+                assert_ne!(reply["type"], "error", "{reply}");
+                if reply["type"] == "input_ack" {
+                    break;
+                }
+            }
+        }
+        h.handle.shutdown().await;
     }
 
     #[tokio::test]

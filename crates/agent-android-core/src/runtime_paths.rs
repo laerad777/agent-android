@@ -124,6 +124,37 @@ pub fn read_private_bytes(path: &Path) -> CoreResult<Option<Vec<u8>>> {
     }
 }
 
+/// Open (creating if needed) a `0600` lock file and hold it exclusively until the handle is
+/// dropped. Waits for other processes; refuses symlinks.
+pub fn lock_private_file(lock_path: &Path) -> CoreResult<std::fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::coded(
+            "UNSAFE_OUTPUT_PATH",
+            format!("Refusing symlink lock file: {}", lock_path.display()),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
 /// Reserved control-plane state filenames inside the private runtime directory that MCP tools
 /// (`pull`, `diagnose`, `observe`, `push`, etc.) must NEVER read or overwrite.
 const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[

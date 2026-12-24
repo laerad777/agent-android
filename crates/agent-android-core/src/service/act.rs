@@ -4,21 +4,26 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AxBounds, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
-    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_ESCAPE, KeyStroke, ScreenGeometry,
+    AxBounds, AxDumpResult, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
+    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_ESCAPE,
+    KeyStroke, ScreenGeometry,
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
-    resolve_key_spec, scroll_swipe_coords,
+    resolve_button_keycode, resolve_key_spec, scroll_swipe_coords,
 };
 use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
 
 use super::*;
+use crate::backend::{is_valid_android_component, resolve_app_alias};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
-    ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, TapRisk, detect_hidden_secure_keypad,
-    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, match_financial_action_label,
-    match_irreversible_destructive_label, sensitive_packages_by_area, sensitive_screen_risk,
+    ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
+    detect_hidden_secure_keypad, first_risk, inspect_slide_risk, inspect_slider_risk,
+    inspect_tap_risk_with_packages, is_on_silent_web_page, may_press_silent_web_page, screen_content,
+    inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
+    match_irreversible_destructive_label, focused_control, pressed_control,
+    sensitive_packages_by_area, sensitive_screen_risk,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
@@ -77,6 +82,15 @@ impl AndroidClient {
     /// (`EPOCH_MISMATCH`), journals a redacted outcome (never typed text) and taints the session
     /// whenever the outcome is `unknown`.
     pub async fn act(&self, req: &AndroidAction) -> CoreResult<Value> {
+        self.act_in_group(req, None).await
+    }
+
+    /// `act` as one step of a batch, which `group` keeps track of.
+    async fn act_in_group(
+        &self,
+        req: &AndroidAction,
+        group: Option<&mut PressGroup>,
+    ) -> CoreResult<Value> {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
         let mut res = match self.preflight_mutation_for_serial(
@@ -84,7 +98,7 @@ impl AndroidClient {
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req).await,
+            Ok(()) => self.act_inner(req, group).await,
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {
@@ -142,7 +156,11 @@ impl AndroidClient {
     }
 
     /// Inner `act` pipeline (policy gates + backend dispatch) without taint/journal bookkeeping.
-    pub(super) async fn act_inner(&self, req: &AndroidAction) -> CoreResult<Value> {
+    pub(super) async fn act_inner(
+        &self,
+        req: &AndroidAction,
+        group: Option<&mut PressGroup>,
+    ) -> CoreResult<Value> {
         let act_name = normalize_action_name(&req.action);
         let serial_opt = self.eff_serial(req.serial.as_deref());
 
@@ -219,11 +237,19 @@ impl AndroidClient {
             req.label.clone()
         };
 
+        // Every gate below judges the app that would really start.
+        let launch_package = if act_name == "launch_app" {
+            launch_target(req)?
+        } else {
+            None
+        };
+        let target_package = launch_package.as_deref().or(req.package.as_deref());
+
         // Fail-closed static policy preflight BEFORE ANY backend call (`banner_guard`, IME,
         // `get_status`, `get_foreground_state`, `dump_ax_tree`, etc.): ZERO device mutations!
         if let Err(err) = self.policy.check_action_preflight(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &[],
             initial_label.as_deref(),
             req.uri.as_deref(),
@@ -234,7 +260,7 @@ impl AndroidClient {
             if err.code() != "APPROVAL_RECEIPT_REQUIRED" {
                 let early_risk = self.policy.assess_action_risk_with_uri(
                     &act_name,
-                    req.package.as_deref(),
+                    target_package,
                     &[],
                     initial_label.as_deref(),
                     req.uri.as_deref(),
@@ -290,7 +316,7 @@ impl AndroidClient {
         };
         if let Err(err) = self.policy.check_action_preflight(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &fg_pkgs,
             initial_label.as_deref(),
             req.uri.as_deref(),
@@ -299,7 +325,7 @@ impl AndroidClient {
             if err.code() != "APPROVAL_RECEIPT_REQUIRED" {
                 let fg_risk = self.policy.assess_action_risk_with_uri(
                     &act_name,
-                    req.package.as_deref(),
+                    target_package,
                     &fg_pkgs,
                     initial_label.as_deref(),
                     req.uri.as_deref(),
@@ -346,6 +372,7 @@ impl AndroidClient {
         let mut resolved_target_idx: Option<usize> = None;
         let mut resolved_ime_bounds: Option<AxBounds> = None;
         let mut target_from_raw_coords = false;
+        let mut screen_unreadable: Option<String> = None;
         let mut pinned_el_for_banner_recheck: Option<agent_android_vision::UiElement> = None;
         let mut multi_touch_points: Vec<(i32, i32)> = Vec::new();
 
@@ -404,8 +431,8 @@ impl AndroidClient {
                 })?;
 
                 // Re-verify live AX coordinates on live devices (TOCTOU guard — fail closed if vanished)
-                if !self.is_mock() && req.display_id.is_none() {
-                    if let Ok((live_ax, _)) = self
+                if !self.is_mock() || req.display_id.is_some() {
+                    match self
                         .backend
                         .dump_ax_tree(
                             serial_opt,
@@ -416,16 +443,21 @@ impl AndroidClient {
                         )
                         .await
                     {
-                        resolved_ime_bounds = live_ax.ime_bounds;
-                        let (live_pt, live_idx) =
-                            resolve_live_ref_match(raw_ref, &el, &live_ax.nodes)?;
-                        resolved_xy = Some(live_pt);
-                        resolved_target_idx = Some(live_idx);
-                        resolved_ax_nodes = live_ax.nodes;
-                    } else {
-                        resolved_xy = Some(el.center);
-                        resolved_ax_nodes = cached_nodes;
-                        resolved_ime_bounds = cached_ime;
+                        Ok((live_ax, _)) => {
+                            resolved_ime_bounds = live_ax.ime_bounds;
+                            let (live_pt, live_idx) =
+                                resolve_live_ref_match(raw_ref, &el, &live_ax.nodes)?;
+                            resolved_xy = Some(live_pt);
+                            resolved_target_idx = Some(live_idx);
+                            screen_unreadable = cut_short(&live_ax);
+                            resolved_ax_nodes = live_ax.nodes;
+                        }
+                        Err(err) => {
+                            resolved_xy = Some(el.center);
+                            resolved_ax_nodes = cached_nodes;
+                            resolved_ime_bounds = cached_ime;
+                            screen_unreadable = Some(read_failure(&err));
+                        }
                     }
                 } else {
                     if let Some(idx) = find_matching_live_node(&el, &cached_nodes) {
@@ -454,6 +486,7 @@ impl AndroidClient {
                     )
                     .await?;
                 resolved_ime_bounds = ax.ime_bounds;
+                screen_unreadable = cut_short(&ax);
                 let first_idx = {
                     let matches = q.find_matches(&ax.nodes);
                     let first = matches.first().copied().ok_or_else(|| {
@@ -483,37 +516,13 @@ impl AndroidClient {
                 let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
                 let (pt, _phys_pt) = resolve_rotated_point(rx, ry, space, geom)?;
                 resolved_xy = Some(pt);
-                // Always fetch fresh live AX nodes before coordinate taps (falling back to cached
-                // `last_obs` only if live dump fails) so `BlockedAppTapGuard`, `inspect_tap_risk`,
-                // `detect_hidden_secure_keypad`, and IME-occlusion guard cannot be bypassed by stale `last_obs`.
-                let (cached, cached_ime) = {
-                    let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        guard
-                            .as_ref()
-                            .map(|o| o.ax_nodes.clone())
-                            .unwrap_or_default(),
-                        guard.as_ref().and_then(|o| o.ime_bounds),
-                    )
-                };
-                if let Ok((ax, _)) = self
-                    .backend
-                    .dump_ax_tree(
-                        serial_opt,
-                        false,
-                        false,
-                        req.display_id,
-                        Some(Duration::from_secs(5)),
-                    )
-                    .await
-                    && !ax.nodes.is_empty()
-                {
-                    resolved_ime_bounds = ax.ime_bounds;
-                    resolved_ax_nodes = ax.nodes;
-                } else if !cached.is_empty() && req.display_id.is_none() {
-                    resolved_ax_nodes = cached;
-                    resolved_ime_bounds = cached_ime;
-                }
+                // Always fetch fresh live AX nodes before coordinate taps so `BlockedAppTapGuard`,
+                // `inspect_tap_risk`, `detect_hidden_secure_keypad`, and IME-occlusion guard cannot
+                // be bypassed by stale `last_obs`.
+                let screen = self.read_press_screen(serial_opt, req.display_id, false).await;
+                resolved_ax_nodes = screen.nodes;
+                resolved_ime_bounds = screen.ime_bounds;
+                screen_unreadable = screen.unreadable;
                 if let Some((tx, ty)) = resolved_xy {
                     let (idx, node_lbl, _node_pkg) =
                         resolve_node_at_point(&resolved_ax_nodes, tx, ty);
@@ -535,6 +544,7 @@ impl AndroidClient {
                     )
                     .await?;
                 resolved_ime_bounds = ax.ime_bounds;
+                screen_unreadable = cut_short(&ax);
                 let first_idx = {
                     let matches = q.find_matches(&ax.nodes);
                     let first = matches.first().copied().ok_or_else(|| {
@@ -580,34 +590,10 @@ impl AndroidClient {
                 let (pt, _) = resolve_rotated_point(rx, ry, space, geom)?;
                 resolved_xy = Some(pt);
             }
-            let (cached, cached_ime) = {
-                let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    guard
-                        .as_ref()
-                        .map(|o| o.ax_nodes.clone())
-                        .unwrap_or_default(),
-                    guard.as_ref().and_then(|o| o.ime_bounds),
-                )
-            };
-            if let Ok((ax, _)) = self
-                .backend
-                .dump_ax_tree(
-                    serial_opt,
-                    false,
-                    false,
-                    eff_display,
-                    Some(Duration::from_secs(5)),
-                )
-                .await
-                && !ax.nodes.is_empty()
-            {
-                resolved_ime_bounds = ax.ime_bounds;
-                resolved_ax_nodes = ax.nodes;
-            } else if !cached.is_empty() && eff_display.is_none() {
-                resolved_ax_nodes = cached;
-                resolved_ime_bounds = cached_ime;
-            }
+            let screen = self.read_press_screen(serial_opt, eff_display, false).await;
+            resolved_ax_nodes = screen.nodes;
+            resolved_ime_bounds = screen.ime_bounds;
+            screen_unreadable = screen.unreadable;
             if let Some((tx, ty)) = resolved_xy {
                 let (idx, node_lbl, _node_pkg) = resolve_node_at_point(&resolved_ax_nodes, tx, ty);
                 resolved_target_idx = idx;
@@ -649,6 +635,7 @@ impl AndroidClient {
         {
             let mut best_risk: Option<TapRisk> = None;
             let mut best_prio = 0u8;
+            let mut payment = false;
             let mut all_pkgs: Vec<String> = Vec::new();
             for &(px, py) in &multi_touch_points {
                 let (r, pkgs) = inspect_tap_risk_with_packages(&resolved_ax_nodes, px, py, None);
@@ -658,6 +645,7 @@ impl AndroidClient {
                     }
                 }
                 if let Some(tr) = r {
+                    payment |= tr.payment;
                     let prio = if match_irreversible_destructive_label(&tr.matched).is_some() {
                         3
                     } else if match_financial_action_label(&tr.matched).is_some() {
@@ -670,6 +658,9 @@ impl AndroidClient {
                         best_risk = Some(tr);
                     }
                 }
+            }
+            if let Some(risk) = &mut best_risk {
+                risk.payment = payment;
             }
             (best_risk, all_pkgs)
         } else if matches!(
@@ -685,9 +676,97 @@ impl AndroidClient {
         } else {
             (None, Vec::new())
         };
-        if tap_risk.is_none() {
-            tap_risk = self.indirect_press_risk(&act_name, req, serial_opt).await;
+        let presses_point = matches!(
+            act_name.as_str(),
+            "tap" | "double_tap" | "long_press" | "fill" | "set_slider" | "multi_touch"
+        );
+        let clicks = act_name == "uhid_mouse" && mouse_buttons(req) != 0;
+        let mut sensitive_screen = (presses_point || clicks)
+            && (screen_unreadable.is_some() || is_sensitive_screen(&resolved_ax_nodes));
+        if tap_risk.is_none() && clicks {
+            tap_risk = inspect_untargeted_press_risk(&resolved_ax_nodes, false);
         }
+        if tap_risk.is_none() && (presses_point || clicks) {
+            // Two fingers zoom or scroll a page; only one finger presses something on it.
+            let one_finger = req.touch_plan.as_ref().is_none_or(|p| p.pointer_count() < 2);
+            let on_silent_web_page = (one_finger
+                && resolved_xy
+                    .iter()
+                    .chain(&multi_touch_points)
+                    .any(|&(x, y)| is_on_silent_web_page(&resolved_ax_nodes, x, y)))
+                || (clicks && may_press_silent_web_page(&resolved_ax_nodes, false));
+            tap_risk = screen_unreadable
+                .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
+                .map(TapRisk::screen_unreadable);
+        }
+        if act_name == "multi_touch"
+            && tap_risk.as_ref().is_none_or(|risk| risk.is_control() && !risk.payment)
+        {
+            let slide = req
+                .touch_plan
+                .as_ref()
+                .and_then(|plan| touch_plan_slide_risk(plan, &resolved_ax_nodes));
+            tap_risk = first_risk(tap_risk.into_iter().chain(slide));
+        }
+        if tap_risk.is_none() && act_name == "set_slider" {
+            tap_risk = match resolved_xy {
+                Some(point) => inspect_slider_risk(&resolved_ax_nodes, point),
+                // Without a target the first slider on the screen moves.
+                None => {
+                    let screen = self.read_press_screen(serial_opt, req.display_id, false).await;
+                    let sliders = screen
+                        .nodes
+                        .iter()
+                        .filter(|n| n.role == "slider" || n.range_max.is_some());
+                    sliders
+                        .map(AxNode::center)
+                        .find_map(|point| inspect_slider_risk(&screen.nodes, point))
+                        .or_else(|| screen.unreadable.map(TapRisk::screen_unreadable))
+                }
+            };
+        }
+        // Resolved once, so that the path sent is the path that was checked.
+        let gesture = if matches!(act_name.as_str(), "swipe" | "drag" | "scroll") {
+            Some(self.gesture_path(&act_name, req, serial_opt).await)
+        } else {
+            None
+        };
+        let mut stays_on_control = false;
+        let mut control = None;
+        if tap_risk.is_none() {
+            let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
+            let press = self.indirect_press(&act_name, req, path, serial_opt).await;
+            tap_risk = press.risk;
+            sensitive_screen |= press.sensitive_screen;
+            stays_on_control = press.stays_on_control;
+            control = press.control;
+        }
+        // An approved slide of such a control presses it, however far it goes.
+        stays_on_control |= tap_risk.as_ref().is_some_and(|risk| risk.label().is_some());
+        sensitive_screen |= tap_risk.is_some()
+            || effective_fg_pkgs
+                .iter()
+                .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
+        let press_target = match &tap_risk {
+            None => PressTarget::Plain,
+            // Filling a field again presses nothing.
+            Some(risk) if risk.is_control() && act_name == "fill" && !req.submit => {
+                PressTarget::Plain
+            }
+            Some(risk) if risk.payment && group.is_some() => {
+                let point = multi_touch_points.first().copied().or(resolved_xy);
+                let display = req.display_id.unwrap_or(0);
+                match (control, point) {
+                    (None, Some(point)) => {
+                        let screen = self.press_screen_size(serial_opt, req.display_id).await;
+                        PressTarget::payment_at(&resolved_ax_nodes, point, screen, display)
+                    }
+                    (Some(control), _) => PressTarget::Payment(display, control),
+                    (None, None) => PressTarget::Risky,
+                }
+            }
+            Some(_) => PressTarget::Risky,
+        };
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -716,7 +795,7 @@ impl AndroidClient {
         // Assess monotonic `(floor, ceiling)` risk for both enforcement and redacted audit logging
         let risk_assessment = self.policy.assess_action_risk_with_uri(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &effective_fg_pkgs,
             resolved_label.as_deref(),
             req.uri.as_deref(),
@@ -725,7 +804,7 @@ impl AndroidClient {
         // Enforce ALL fail-closed ControlPolicy gates STRICTLY BEFORE any banner_guard or IME dismissal
         let mut policy_res = self.policy.check_action(
             &act_name,
-            req.package.as_deref(),
+            target_package,
             &effective_fg_pkgs,
             resolved_label.as_deref(),
             req.uri.as_deref(),
@@ -751,6 +830,13 @@ impl AndroidClient {
             }
         }
         let tap_risk_triggered = tap_risk.is_some();
+        // A flag approves the whole gesture. A receipt approves only a risk that was already seen.
+        let gesture_approved = tap_risk_triggered
+            || (req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag);
+        let unread_reason = tap_risk
+            .as_ref()
+            .filter(|risk| risk.label().is_none())
+            .map(|risk| risk.matched.clone());
         // Additionally enforce AX container/child scope & Settings toggles when `!effective_confirm`
         if policy_res.is_ok()
             && matches!(self.policy.approval_mode, ApprovalPolicyMode::ConfirmFlag)
@@ -758,18 +844,7 @@ impl AndroidClient {
             && tap_risk_triggered
         {
             if let Some(risk) = tap_risk {
-                policy_res = Err(CoreError::policy_with_details(
-                    "APPROVAL_REQUIRED",
-                    format!(
-                        "Action '{act_name}' targets risky control ({}: {:?}); pass --confirm-risky to proceed.",
-                        risk.kind, risk.matched
-                    ),
-                    json!({
-                        "risk_kind": risk.kind,
-                        "matched": risk.matched,
-                        "package": risk.package,
-                    }),
-                ));
+                policy_res = Err(risk.approval_required(&act_name));
             }
         }
         // Hard ban on launcher/home-screen taps targeting blocked financial/sensitive apps.
@@ -857,9 +932,7 @@ impl AndroidClient {
             let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
             let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
             let sess_id = req.session_key.as_deref().unwrap_or("");
-            let expected_pkg = req
-                .package
-                .as_deref()
+            let expected_pkg = target_package
                 .or_else(|| effective_fg_pkgs.first().map(String::as_str))
                 .unwrap_or("");
             let binding = crate::approval::ApprovalBinding::new(
@@ -889,6 +962,8 @@ impl AndroidClient {
                     };
                     let summary = if let Some(ref matched) = risk_assessment.matched {
                         format!("Approve '{act_name}' ({matched}) on {pkg_display}")
+                    } else if let Some(ref reason) = unread_reason {
+                        format!("Approve '{act_name}' on {pkg_display}, whose screen could not be read ({reason})")
                     } else {
                         format!("Approve risky '{act_name}' on {pkg_display}")
                     };
@@ -1128,7 +1203,7 @@ impl AndroidClient {
                 let _ = self
                     .dismiss_keyboard_if_shown(serial_opt, req.display_id)
                     .await;
-                if let Ok((ax2, _)) = self
+                let reread = self
                     .backend
                     .dump_ax_tree(
                         serial_opt,
@@ -1137,8 +1212,18 @@ impl AndroidClient {
                         req.display_id,
                         Some(Duration::from_secs(6)),
                     )
-                    .await
+                    .await;
+                let unread = match &reread {
+                    Ok((ax, _)) => cut_short(ax),
+                    Err(err) => Some(read_failure(err)),
+                };
+                if let Some(reason) = unread
+                    && !effective_confirm
                 {
+                    // Closing the keyboard moves the page, so the target may be elsewhere now.
+                    return Err(TapRisk::screen_unreadable(reason).approval_required(&act_name));
+                }
+                if let Ok((ax2, _)) = reread {
                     resolved_ime_bounds = ax2.ime_bounds;
                     let re_idx = if let Some(ref sel_val) = req.selector {
                         SelectorQuery::parse_value(sel_val).ok().and_then(|q| {
@@ -1184,7 +1269,16 @@ impl AndroidClient {
             None => self.effective_quarantine_serial(None),
         };
         let mut guard_screen = super::verified_screen_context(&effective_fg_pkgs);
-        let guard_action = action_kind_from_android_action(&act_name, req, resolved_xy);
+        let guard_action = match &gesture {
+            // A slide along one button on such a screen presses it.
+            Some(Ok(path)) if sensitive_screen && stays_on_control => {
+                android_execution_kernel::replay::ActionKind::Tap {
+                    x: path.from.0.max(0),
+                    y: path.from.1.max(0),
+                }
+            }
+            _ => action_kind_from_android_action(&act_name, req, resolved_xy),
+        };
         let is_escape = matches!(
             guard_action,
             android_execution_kernel::replay::ActionKind::Home
@@ -1193,7 +1287,21 @@ impl AndroidClient {
         if (!self.policy.strict_block || is_escape) && !guard_screen.package.trim().is_empty() {
             guard_screen.package = "com.android.policy_exempt".to_string();
         }
-        self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
+        let detail = action_detail(&act_name, req, resolved_xy);
+        let asked_again = match group {
+            Some(group) if !dangerous_key_triggered => {
+                group.admit(&guard_action, detail, press_target)?
+            }
+            _ => false,
+        };
+        self.fence_device_action_auto(
+            &guard_serial,
+            guard_action,
+            detail,
+            sensitive_screen,
+            asked_again,
+            &guard_screen,
+        )?;
 
         let exec_res: CoreResult<Value> = match act_name.as_str() {
             "tap" | "double_tap" | "long_press" => {
@@ -1258,32 +1366,8 @@ impl AndroidClient {
                 }
             }
             "swipe" | "drag" => {
-                let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
-                    .await?;
-                let (x1, y1, x2, y2) =
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (req.x, req.y, req.x2, req.y2) {
-                        let space =
-                            CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-                        let ((px1, py1), _) = resolve_rotated_point(a, b, space, geom)?;
-                        let ((px2, py2), _) = resolve_rotated_point(c, d, space, geom)?;
-                        (px1, py1, px2, py2)
-                    } else if let Some(ref dir) = req.direction {
-                        if let Some(bounds) = self
-                            .resolve_scroll_container_bounds(req, serial_opt, geom)
-                            .await?
-                        {
-                            scoped_container_swipe_coords(dir, bounds, false)?
-                        } else {
-                            directional_swipe_coords(dir, geom)?
-                        }
-                    } else {
-                        return Err(CoreError::coded(
-                            "INVALID_PARAMS",
-                            "swipe/drag requires direction or (x, y, x2, y2).",
-                        ));
-                    };
+                let path = resolved_gesture(gesture)?;
+                let ((x1, y1), (x2, y2)) = (path.from, path.to);
                 let ime_dismissed = if req.dismiss_ime.unwrap_or(true) {
                     self.dismiss_keyboard_if_shown(serial_opt, req.display_id)
                         .await
@@ -1294,7 +1378,7 @@ impl AndroidClient {
                     if act_name == "drag" {
                         0.55
                     } else {
-                        adaptive_swipe_duration(x1, y1, x2, y2, geom)
+                        adaptive_swipe_duration(x1, y1, x2, y2, path.geom)
                     }
                 });
                 let mut res = if act_name == "drag" {
@@ -1585,19 +1669,9 @@ impl AndroidClient {
                     .await
             }
             "scroll" => {
-                let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
-                    .await?;
                 let dir = req.direction.as_deref().unwrap_or("down");
-                let (x1, y1, x2, y2) = if let Some(bounds) = self
-                    .resolve_scroll_container_bounds(req, serial_opt, geom)
-                    .await?
-                {
-                    scoped_container_swipe_coords(dir, bounds, true)?
-                } else {
-                    scroll_swipe_coords(dir, geom)?
-                };
+                let path = resolved_gesture(gesture)?;
+                let ((x1, y1), (x2, y2)) = (path.from, path.to);
                 let mut ime_dismissed = false;
                 if let Some(ref until_sel) = req.until {
                     let q = SelectorQuery::parse_value(until_sel)?;
@@ -1605,7 +1679,7 @@ impl AndroidClient {
                     let mut prev_fingerprint: Option<String> = None;
                     let mut stagnant_steps = 0usize;
                     for step in 0..=max_steps {
-                        if let Ok((ax, _)) = self
+                        let dump = self
                             .backend
                             .dump_ax_tree(
                                 serial_opt,
@@ -1614,8 +1688,14 @@ impl AndroidClient {
                                 req.display_id,
                                 Some(Duration::from_secs(8)),
                             )
-                            .await
-                        {
+                            .await;
+                        // Each step starts at the same point, but on whatever has moved there.
+                        let step_risk = match &dump {
+                            _ if step == 0 || gesture_approved => None,
+                            Ok((ax, _)) => path.risk(&ax.nodes, None),
+                            Err(err) => path.risk(&[], Some(read_failure(err))),
+                        };
+                        if let Ok((ax, _)) = dump {
                             let found = q.find_matches(&ax.nodes);
                             if !found.is_empty() {
                                 let mut matched_node = found[0].clone();
@@ -1663,6 +1743,9 @@ impl AndroidClient {
                             prev_fingerprint = Some(fp);
                         }
                         if step < max_steps {
+                            if let Some(risk) = step_risk {
+                                return Err(risk.approval_required(&act_name));
+                            }
                             if step == 0 && req.dismiss_ime.unwrap_or(true) {
                                 ime_dismissed = self
                                     .dismiss_keyboard_if_shown(serial_opt, req.display_id)
@@ -2020,61 +2103,141 @@ impl AndroidClient {
         }
     }
 
-    /// Risk of actions that press a control without naming it: a swipe that never leaves one button,
-    /// a mouse button at the current pointer position, and ENTER / SPACE / D-pad center on the
-    /// focused control.
-    async fn indirect_press_risk(
+    /// What a press would land on, read now. When that fails the nodes of the last observation stand
+    /// in: they can still name a risk, but `unreadable` says that they cannot rule one out.
+    pub(super) async fn read_press_screen(
         &self,
-        act_name: &str,
-        req: &AndroidAction,
         serial: Option<&str>,
-    ) -> Option<TapRisk> {
-        let swipe = if matches!(act_name, "swipe" | "drag") {
-            let geom = self
-                .backend
-                .get_geometry(serial, req.display_id)
-                .await
-                .ok()?;
-            Some(level_swipe_endpoints(req, geom)?)
-        } else {
-            None
-        };
-        let by_mouse = act_name == "uhid_mouse" && mouse_buttons(req) != 0;
-        if swipe.is_none() && !by_mouse && !presses_focused_control(act_name, req) {
-            return None;
-        }
-        let nodes = match self
+        display_id: Option<u32>,
+        include_empty: bool,
+    ) -> PressScreen {
+        let dump = self
             .backend
             .dump_ax_tree(
                 serial,
                 false,
-                false,
-                req.display_id,
+                include_empty,
+                display_id,
                 Some(Duration::from_secs(5)),
             )
-            .await
+            .await;
+        let unreadable = match dump {
+            Ok((ax, _)) => {
+                let blank = match screen_content(&ax.nodes) {
+                    ScreenContent::App => false,
+                    ScreenContent::Blank => true,
+                    ScreenContent::SystemUi { top, bottom } => {
+                        // The status and navigation bars say nothing about the app between them.
+                        let height = self
+                            .backend
+                            .get_geometry(serial, display_id)
+                            .await
+                            .map_or(2400, |g| g.height) as i32;
+                        bottom <= height / 10 || top >= height - height / 10
+                    }
+                };
+                let reason = cut_short(&ax)
+                    .or_else(|| blank.then(|| "the app exposes no text or controls".to_string()));
+                if !ax.nodes.is_empty() {
+                    return PressScreen {
+                        nodes: ax.nodes,
+                        ime_bounds: ax.ime_bounds,
+                        unreadable: reason,
+                    };
+                }
+                reason
+            }
+            Err(err) => Some(read_failure(&err)),
+        };
+        let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = guard.as_ref().filter(|_| display_id.is_none());
+        PressScreen {
+            nodes: cached.map(|o| o.ax_nodes.clone()).unwrap_or_default(),
+            ime_bounds: cached.and_then(|o| o.ime_bounds),
+            unreadable,
+        }
+    }
+
+    /// Where a swipe, drag or scroll goes.
+    async fn gesture_path(
+        &self,
+        act_name: &str,
+        req: &AndroidAction,
+        serial: Option<&str>,
+    ) -> CoreResult<GesturePath> {
+        let geom = self.backend.get_geometry(serial, req.display_id).await?;
+        let scrolls = act_name == "scroll";
+        let (x1, y1, x2, y2) = if let (false, Some(a), Some(b), Some(c), Some(d)) =
+            (scrolls, req.x, req.y, req.x2, req.y2)
         {
-            Ok((ax, _)) if !ax.nodes.is_empty() => ax.nodes,
-            _ => self
-                .last_obs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .filter(|_| req.display_id.is_none())
-                .map(|o| o.ax_nodes.clone())?,
-        };
-        let Some((from, to)) = swipe else {
-            if let Some(risk) = inspect_untargeted_press_risk(&nodes, !by_mouse) {
-                return Some(risk);
+            let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+            let ((x1, y1), _) = resolve_rotated_point(a, b, space, geom)?;
+            let ((x2, y2), _) = resolve_rotated_point(c, d, space, geom)?;
+            (x1, y1, x2, y2)
+        } else {
+            let direction = match req.direction.as_deref() {
+                Some(direction) => direction,
+                None if scrolls => "down",
+                None => {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "swipe/drag requires direction or (x, y, x2, y2).",
+                    ));
+                }
+            };
+            match self.resolve_scroll_container_bounds(req, serial, geom).await? {
+                Some(bounds) => scoped_container_swipe_coords(direction, bounds, scrolls)?,
+                None if scrolls => scroll_swipe_coords(direction, geom)?,
+                None => directional_swipe_coords(direction, geom)?,
             }
-            // `fill` / `type_text` with submit presses the IME action even when focus is a field.
-            if matches!(act_name, "fill" | "type_text") && req.submit {
-                return sensitive_screen_risk(&nodes);
-            }
-            return None;
         };
-        inspect_tap_risk_with_packages(&nodes, to.0, to.1, None).0?;
-        inspect_tap_risk_with_packages(&nodes, from.0, from.1, None).0
+        Ok(GesturePath::new((x1, y1), (x2, y2), geom))
+    }
+
+    /// Risk of actions that press a control without naming it: a swipe or scroll that stays on one
+    /// button or slides a control, and ENTER / SPACE / D-pad center on the focused control.
+    async fn indirect_press(
+        &self,
+        act_name: &str,
+        req: &AndroidAction,
+        path: Option<&GesturePath>,
+        serial: Option<&str>,
+    ) -> IndirectPress {
+        let presses = path.is_some() || presses_focused_control(act_name, req);
+        if !presses {
+            return IndirectPress::default();
+        }
+        // The knob and the track of a slider are often nodes without any text.
+        let PressScreen { nodes, unreadable, .. } = self
+            .read_press_screen(serial, req.display_id, path.is_some())
+            .await;
+        let sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
+        let risk = match path {
+            None => inspect_untargeted_press_risk(&nodes, true)
+                .or_else(|| {
+                    unreadable
+                        .or_else(|| {
+                            may_press_silent_web_page(&nodes, true)
+                                .then(|| SILENT_WEB_PAGE.to_string())
+                        })
+                        .map(TapRisk::screen_unreadable)
+                })
+                // `fill` / `type_text` with submit presses the IME action even when focus is a field.
+                .or_else(|| {
+                    (matches!(act_name, "fill" | "type_text") && req.submit)
+                        .then(|| sensitive_screen_risk(&nodes))
+                        .flatten()
+                }),
+            Some(path) => path.risk(&nodes, unreadable),
+        };
+        let control = match path {
+            Some(path) => pressed_control(&nodes, path.from, path.geom),
+            None => focused_control(&nodes),
+        };
+        let stays_on_control = path.is_some_and(|path| {
+            control.is_some_and(|control| point_in_ax_bounds(path.to.0, path.to.1, control))
+        });
+        IndirectPress { risk, sensitive_screen, stays_on_control, control }
     }
 
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
@@ -2309,7 +2472,7 @@ impl AndroidClient {
             no_clipboard_no_argv: true,
             ..Default::default()
         };
-        let outcome = self.act_inner(&fill).await;
+        let outcome = self.act_inner(&fill, None).await;
         if let Some(raw) = fill.text.take() {
             // Zeroize the transient plaintext copy handed to the typing path.
             drop(ZeroizingSecret::new(raw));
@@ -2337,7 +2500,8 @@ impl AndroidClient {
     }
 
     /// Execute a batch of actions/sleeps/observes, expanding `{{arg}}` templates and
-    /// **immediately halting on `Outcome::Unknown`** even if `stop_on_error == false`.
+    /// **immediately halting on `Outcome::Unknown`** or a step that a safety check refuses, even
+    /// if `stop_on_error == false`.
     #[allow(clippy::too_many_arguments)]
     pub async fn batch(
         &self,
@@ -2410,6 +2574,7 @@ impl AndroidClient {
             }
         }
         let mut results = Vec::with_capacity(steps.len());
+        let mut presses = PressGroup::default();
         let mut halted_reason: Option<String> = None;
         let mut final_outcome = Outcome::Done;
 
@@ -2445,7 +2610,7 @@ impl AndroidClient {
                     Ok((obs, _)) => results.push(json!({ "step": idx, "action": "observe", "ok": true, "outcome": "done", "observation": obs })),
                     Err(err) => {
                         results.push(json!({ "step": idx, "action": "observe", "ok": false, "error": err.code(), "message": err.to_string() }));
-                        if stop_on_error {
+                        if stop_on_error || err.is_policy() {
                             halted_reason = Some(err.code().to_string());
                             break;
                         }
@@ -2469,7 +2634,7 @@ impl AndroidClient {
             if restrict_output_to_runtime {
                 act.restrict_output_to_runtime = true;
             }
-            match self.act(&act).await {
+            match self.act_in_group(&act, Some(&mut presses)).await {
                 Ok(mut res) => {
                     if let Some(m) = res.as_object_mut() {
                         m.insert("step".into(), Value::Number(idx.into()));
@@ -2488,7 +2653,9 @@ impl AndroidClient {
                         halted_reason = Some(err.code().to_string());
                         break;
                     }
-                    if stop_on_error {
+                    // The steps after a refused one were planned on its having gone through:
+                    // without this digit the amount is wrong, and the next step submits it.
+                    if stop_on_error || err.is_policy() {
                         halted_reason = Some(err.code().to_string());
                         break;
                     }
@@ -2675,22 +2842,94 @@ impl AndroidClient {
     }
 }
 
-/// Endpoints of a swipe level enough to stay on one button. Steeper swipes scroll.
-fn level_swipe_endpoints(
-    req: &AndroidAction,
+/// See [`AndroidClient::indirect_press`].
+#[derive(Default)]
+struct IndirectPress {
+    risk: Option<TapRisk>,
+    sensitive_screen: bool,
+    /// The gesture begins and ends on one button.
+    stays_on_control: bool,
+    /// The button the gesture begins on, or the one that holds the focus.
+    control: Option<AxBounds>,
+}
+
+/// See [`AndroidClient::read_press_screen`].
+pub(super) struct PressScreen {
+    pub(super) nodes: Vec<AxNode>,
+    pub(super) ime_bounds: Option<AxBounds>,
+    /// Why the nodes may not show what a press would land on.
+    pub(super) unreadable: Option<String>,
+}
+
+pub(super) const SILENT_WEB_PAGE: &str = "the web page there exposes no content";
+
+fn read_failure(err: &CoreError) -> String {
+    format!("{}: {err}", err.code())
+}
+
+fn cut_short(dump: &AxDumpResult) -> Option<String> {
+    dump.truncated.then(|| "the list of controls was cut short".to_string())
+}
+
+/// Resolved end points of a swipe, drag or scroll.
+pub(super) struct GesturePath {
+    from: (i32, i32),
+    to: (i32, i32),
     geom: ScreenGeometry,
-) -> Option<((i32, i32), (i32, i32))> {
-    let (x1, y1, x2, y2) =
-        if let (Some(a), Some(b), Some(c), Some(d)) = (req.x, req.y, req.x2, req.y2) {
-            let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel")).ok()?;
-            let ((x1, y1), _) = resolve_rotated_point(a, b, space, geom).ok()?;
-            let ((x2, y2), _) = resolve_rotated_point(c, d, space, geom).ok()?;
-            (x1, y1, x2, y2)
-        } else {
-            directional_swipe_coords(req.direction.as_deref()?, geom).ok()?
-        };
-    let is_level = i64::from(y1).abs_diff(i64::from(y2)) <= u64::from(geom.height) / 10;
-    is_level.then_some(((x1, y1), (x2, y2)))
+}
+
+impl GesturePath {
+    pub(super) fn new(from: (i32, i32), to: (i32, i32), geom: ScreenGeometry) -> Self {
+        Self { from, to, geom }
+    }
+
+    /// Flat enough to stay on one button, or more across than up or down. The rest scrolls a page.
+    fn is_sideways(&self) -> bool {
+        let dx = i64::from(self.from.0).abs_diff(i64::from(self.to.0));
+        let dy = i64::from(self.from.1).abs_diff(i64::from(self.to.1));
+        dy <= u64::from(self.geom.height) / 10 || dx >= dy
+    }
+
+    pub(super) fn risk(&self, nodes: &[AxNode], unreadable: Option<String>) -> Option<TapRisk> {
+        let sideways = self.is_sideways();
+        inspect_slide_risk(nodes, self.from, self.to, sideways).or_else(|| {
+            unreadable
+                .or_else(|| {
+                    is_on_silent_web_page(nodes, self.from.0, self.from.1)
+                        .then(|| SILENT_WEB_PAGE.to_string())
+                })
+                .filter(|_| sideways)
+                .map(TapRisk::screen_unreadable)
+        })
+    }
+}
+
+fn resolved_gesture(gesture: Option<CoreResult<GesturePath>>) -> CoreResult<GesturePath> {
+    gesture.unwrap_or_else(|| {
+        Err(CoreError::coded("INVALID_PARAMS", "The gesture has no path."))
+    })
+}
+
+/// Risk of the slides in a touch plan, finger by finger.
+fn touch_plan_slide_risk(
+    plan: &agent_android_protocol::TouchPlan,
+    nodes: &[AxNode],
+) -> Option<TapRisk> {
+    let mut started: Vec<(u8, (i32, i32))> = Vec::new();
+    plan.steps.iter().find_map(|step| {
+        let point = (step.x, step.y);
+        match started.iter().find(|(finger, _)| *finger == step.pointer_id) {
+            Some(&(_, from)) if from != point => {
+                let sideways = from.0.abs_diff(point.0) >= from.1.abs_diff(point.1);
+                inspect_slide_risk(nodes, from, point, sideways)
+            }
+            Some(_) => None,
+            None => {
+                started.push((step.pointer_id, point));
+                None
+            }
+        }
+    })
 }
 
 fn mouse_buttons(req: &AndroidAction) -> u8 {
@@ -2761,6 +3000,37 @@ fn estimate_pct_along_geometry(geom: SliderGeometry, pt: (i32, i32)) -> f64 {
         + f64::from(pt.1 - geom.track_start.1) * dy)
         / len2;
     (proj * 100.0).clamp(0.0, 100.0)
+}
+
+/// Package that `launch_app` would start: the one of `component` when that is given, because it is
+/// what `am start -n` runs. `None` for a bare link.
+fn launch_target(req: &AndroidAction) -> CoreResult<Option<String>> {
+    let package = req.package.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    // The backend starts friendly names ("설정") under the same package.
+    let package = package.map(|p| {
+        if p.contains('.') { p } else { resolve_app_alias(p).unwrap_or(p) }
+    });
+    let Some(component) = req.component.as_deref() else {
+        return Ok(package.map(str::to_string));
+    };
+    let Some((started, _)) = component
+        .split_once('/')
+        .filter(|_| component.trim() == component && is_valid_android_component(component))
+    else {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("launch_app needs `component` as 'package/.Activity', got '{component}'."),
+        ));
+    };
+    if let Some(package) = package.filter(|p| *p != started) {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!(
+                "launch_app was not sent: `component` would start '{started}', but `package` names '{package}'."
+            ),
+        ));
+    }
+    Ok(Some(started.to_string()))
 }
 
 /// Scrub `req.text` (zeroizing its buffer) and secret fields BEFORE `serde_json::to_value` so
@@ -2944,16 +3214,13 @@ fn action_kind_from_android_action(
             ActionKind::Scroll { dx, dy }
         }
         "fill" | "type_text" => {
+            // Empty text is a real action: it clears the field.
             let raw = req.text.as_deref().unwrap_or("");
-            let text_meta = if raw.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "meta:{:016x}:len={}",
-                    super::fnv64_meta(raw.as_bytes()),
-                    raw.chars().count()
-                )
-            };
+            let text_meta = format!(
+                "meta:{:016x}:len={}",
+                super::fnv64_meta(raw.as_bytes()),
+                raw.chars().count()
+            );
             ActionKind::TextInput {
                 field: req.element_ref.clone(),
                 text: text_meta,
@@ -2967,49 +3234,121 @@ fn action_kind_from_android_action(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            match btn.as_str() {
-                "home" => ActionKind::Home,
-                "back" => ActionKind::Back,
-                _ => ActionKind::KeyPress { key: btn },
+            match resolve_button_keycode(&btn) {
+                Ok(keycode) => key_action(keycode, format!("key:{keycode}")),
+                Err(_) => ActionKind::KeyPress { key: btn },
             }
         }
         "press_key" | "uhid_key" => {
-            let raw = req
-                .key
-                .as_deref()
-                .or(req.button.as_deref())
-                .unwrap_or("")
-                .trim();
-            match resolve_key_spec(raw) {
-                Ok(stroke) => ActionKind::KeyPress {
+            let key = req.key.as_deref().or(req.button.as_deref()).unwrap_or("").trim();
+            match resolve_key_spec(key) {
+                Ok(stroke) => key_action(
+                    stroke.keycode,
                     // Key aliases and casing press the same key; fingerprint only the effect.
-                    key: format!("key:{}:meta:{}", stroke.keycode, stroke.metastate),
-                },
-                Err(_) => ActionKind::KeyPress { key: raw.to_string() },
+                    format!("key:{}:meta:{}", stroke.keycode, stroke.metastate),
+                ),
+                Err(_) => ActionKind::KeyPress { key: key.to_string() },
             }
         }
         "uhid_mouse" => {
             let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
-            if mouse_buttons(req) != 0 {
+            let (wheel, pan) = (req.wheel.unwrap_or(0), req.pan.unwrap_or(0));
+            let buttons = mouse_buttons(req);
+            if buttons != 0 {
                 ActionKind::KeyPress {
-                    key: format!("mouse_button:{}:{dx}:{dy}", mouse_buttons(req)),
+                    key: format!("mouse_button:{buttons}:{dx}:{dy}"),
                 }
+            } else if (wheel, pan) != (0, 0) {
+                ActionKind::Scroll { dx: pan, dy: wheel }
             } else {
                 ActionKind::Scroll { dx, dy }
             }
         }
         "multi_touch" => ActionKind::Tap { x: 0, y: 0 },
-        "launch_app" => ActionKind::OpenApp {
-            package: req.package.clone().unwrap_or_default(),
-        },
+        "launch_app" => {
+            match launch_target(req).ok().flatten() {
+                Some(package) => ActionKind::OpenApp { package },
+                // A link names no app; the URI policy has already judged it.
+                None => ActionKind::Command { name: act_name.to_string() },
+            }
+        }
         "back" => ActionKind::Back,
         "home" => ActionKind::Home,
         "rotate" | "vdisplay" | "display_power" | "terminate_app" | "push_file" | "dnd"
-        | "open_notifications" => ActionKind::KeyPress {
-            key: format!("sys:{act_name}"),
+        | "open_notifications" => ActionKind::Command {
+            name: act_name.to_string(),
         },
         _ => ActionKind::KeyPress { key: String::new() },
     }
+}
+
+/// Hash of what makes this press, text, key or gesture differ in effect from another one.
+/// Session bookkeeping, ignored arguments (hold/count on a tap) and how the target was addressed
+/// are left out; `ActionKind` already carries the pressed control or key.
+fn action_detail(act_name: &str, req: &AndroidAction, resolved_xy: Option<(i32, i32)>) -> u64 {
+    let mut parts: Vec<String> = vec![act_name.to_string()];
+    match act_name {
+        "press_key" | "uhid_key" => {
+            let count = req.count.unwrap_or(1);
+            if count > 1 {
+                parts.push(format!("x{count}"));
+            }
+        }
+        "type_text" | "fill" => {
+            if req.clear {
+                parts.push("clear".into());
+            }
+            if req.submit {
+                parts.push("submit".into());
+            }
+            if act_name == "fill" {
+                parts.push(format!("{resolved_xy:?}"));
+            }
+        }
+        "uhid_mouse" => {
+            let buttons = mouse_buttons(req);
+            if buttons != 0 {
+                parts.push(format!("buttons:{buttons}"));
+            }
+        }
+        "multi_touch" => {
+            parts.push(serde_json::to_string(&req.touch_plan).unwrap_or_default());
+        }
+        "set_slider" => {
+            if let Some(percent) = req.percent {
+                parts.push(format!("percent:{percent}"));
+            }
+            if let Some(value) = req.value {
+                parts.push(format!("value:{value}"));
+            }
+            parts.push(format!("{resolved_xy:?}"));
+        }
+        "swipe" | "drag" => {
+            if let Some(duration) = req.duration {
+                parts.push(format!("duration:{duration}"));
+            }
+            if let Some(steps) = req.steps {
+                parts.push(format!("steps:{steps}"));
+            }
+        }
+        "launch_app" => {
+            parts.push(req.component.clone().unwrap_or_default());
+            parts.push(req.uri.clone().unwrap_or_default());
+            parts.push(req.kill_existing.to_string());
+            parts.push(req.clear_task.to_string());
+        }
+        "terminate_app" | "push_file" => {
+            parts.push(req.package.clone().unwrap_or_default());
+            parts.push(req.local_path.clone().unwrap_or_default());
+            parts.push(req.remote_path.clone().unwrap_or_default());
+        }
+        "rotate" | "vdisplay" | "display_power" | "dnd" => {
+            parts.push(req.direction.clone().unwrap_or_default());
+            parts.push(req.display_id.map(|d| d.to_string()).unwrap_or_default());
+        }
+        _ => {}
+    }
+    super::fnv64_meta(parts.join("|").as_bytes())
 }
 
 #[cfg(test)]

@@ -147,14 +147,14 @@ async fn production_act_batch_and_hid_otg_routes_enforce_action_guard_without_do
         tokio::time::sleep(std::time::Duration::from_millis(70)).await;
         assert!(
             client
-                .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None)
+                .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None, false)
                 .await
                 .is_ok()
         );
     }
     tokio::time::sleep(std::time::Duration::from_millis(70)).await;
     let fast_err = client
-        .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None)
+        .send_input_fast(&fast_ev, Some("SYNTH-HID-1"), None, None, false)
         .await
         .unwrap_err();
     assert_eq!(fast_err.code(), "ACTION_GUARD_BLOCKED");
@@ -175,11 +175,11 @@ async fn production_act_batch_and_hid_otg_routes_enforce_action_guard_without_do
         .unwrap_err();
     assert_eq!(otg_err.code(), "ACTION_GUARD_BLOCKED");
 
-    // 5. Unknown foreground package fails closed via ActionGuard before transport
+    // 5. An unknown foreground app does not stop a tap on a screen that can be read
     tokio::time::sleep(std::time::Duration::from_millis(70)).await;
     backend.state.lock().unwrap().foreground_package = String::new();
     let logs_before_unknown = backend.state.lock().unwrap().action_log.len();
-    let unknown_err = client
+    client
         .act(&AndroidAction {
             action: "tap".to_string(),
             serial: Some("SYNTH-PROD-3".to_string()),
@@ -188,11 +188,10 @@ async fn production_act_batch_and_hid_otg_routes_enforce_action_guard_without_do
             ..Default::default()
         })
         .await
-        .unwrap_err();
-    assert_eq!(unknown_err.code(), "ACTION_GUARD_BLOCKED");
+        .unwrap();
     assert_eq!(
         backend.state.lock().unwrap().action_log.len(),
-        logs_before_unknown
+        logs_before_unknown + 1
     );
 }
 

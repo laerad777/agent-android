@@ -298,6 +298,14 @@ impl ActionLoopBreaker {
         self.alternating_len = 0;
     }
 
+    /// Forget the current run of actions: whatever comes next is not a repeat.
+    pub fn interrupt(&mut self) {
+        self.last_fingerprint = None;
+        self.prev_fingerprint = None;
+        self.repeat_count = 0;
+        self.alternating_len = 0;
+    }
+
     /// Observe an action attempt at monotonic `timestamp_ms`.
     ///
     /// Backward timestamps are rejected without mutating loop or step state.

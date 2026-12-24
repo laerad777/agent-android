@@ -933,6 +933,7 @@ impl RpcDispatcher for AndroidClient {
                     params.get("serial").and_then(Value::as_str),
                     sk,
                     params.get("control_epoch").and_then(Value::as_u64),
+                    confirm_flag(&params),
                 )
                 .await
             }
@@ -957,10 +958,7 @@ impl RpcDispatcher for AndroidClient {
                     .get("execute")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let confirm_risky = params
-                    .get("confirm_risky")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let confirm_risky = confirm_flag(&params);
                 let control_epoch = params.get("control_epoch").and_then(Value::as_u64);
                 let approval_receipt = parse_optional_approval_receipt(&params)?;
                 self.run_vision_dag_with_control(
@@ -1019,6 +1017,7 @@ impl RpcDispatcher for AndroidClient {
                     params.get("serial").and_then(Value::as_str),
                     sk,
                     params.get("control_epoch").and_then(Value::as_u64),
+                    confirm_flag(&params),
                 )
                 .await
             }
@@ -1028,6 +1027,13 @@ impl RpcDispatcher for AndroidClient {
             )),
         }
     }
+}
+
+fn confirm_flag(params: &Value) -> bool {
+    params
+        .get("confirm_risky")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

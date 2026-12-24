@@ -34,7 +34,9 @@ use crate::ilux_cutover::{
     PrimaryLeaseAcquireParams, acquire_primary_adb_lease, config_error_to_core,
     primary_lease_status, release_primary_adb_lease,
 };
-use crate::runtime_paths::{read_private_bytes, validate_mcp_output_path, write_private_bytes};
+use crate::runtime_paths::{
+    lock_private_file, read_private_bytes, validate_mcp_output_path, write_private_bytes,
+};
 
 /// Outcome of a `mux lease` operation routed through the single effective lease authority.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,23 +208,10 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
     let effective_dir =
         resolve_mux_lease_dir(req.lease_dir, req.runtime_dir, req.mock, req.restrict_paths)?;
     let meta_path = mux_lease_session_meta_path(&effective_dir, serial);
-    let meta_path_for_probe = meta_path.clone();
+    // A session is not a process: its lease lives until it is released or the lock file expires.
     let mgr = AdbLeaseManager::new(&effective_dir, Duration::from_millis(req.ttl_ms))
-        .with_pid_probe(move |pid| {
-            if (pid & 0x8000_0000) != 0 {
-                if let Ok(Some(bytes)) = read_private_bytes(&meta_path_for_probe)
-                    && let Ok(meta) = serde_json::from_slice::<MuxLeaseSessionMeta>(&bytes)
-                {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    return meta.owner_id == pid && meta.expires_at_ms > now_ms;
-                }
-                false
-            } else {
-                agent_android_adb_mux::default_pid_alive(pid)
-            }
+        .with_pid_probe(|pid| {
+            (pid & 0x8000_0000) != 0 || agent_android_adb_mux::default_pid_alive(pid)
         });
 
     if op == "status" {
@@ -277,6 +266,8 @@ pub fn mux_lease_op(req: MuxLeaseRequest<'_>) -> CoreResult<MuxLeaseReport> {
         })?;
     let owner_hash = hash_mux_session_key(raw_session_key);
     let session_oid = session_owner_id(&owner_hash);
+    // The lock file and the session record change together, one process at a time.
+    let _op_lock = lock_private_file(&meta_path.with_extension("gate"))?;
 
     match op.as_str() {
         "acquire" => {
@@ -753,11 +744,11 @@ fn parse_ax_node_value(val: &Value) -> CoreResult<AxTreeNode> {
     Ok(AxTreeNode { data, children })
 }
 
-/// Run `ScreenTreeDiff` + optional `SensitiveScreenGuard`, always redacting output.
+/// Run `ScreenTreeDiff` + optional `SensitiveScreenGuard` on `guard`, always redacting output.
 pub fn run_screen_diff(
     before: &AxTreeNode,
     after: &AxTreeNode,
-    guard: bool,
+    guard: Option<&AxTreeNode>,
     include_unchanged: bool,
 ) -> Value {
     let redactor = Redactor::new();
@@ -769,8 +760,8 @@ pub fn run_screen_diff(
         0
     };
     let mut categories: Vec<String> = Vec::new();
-    let guard_status = if guard {
-        let verdict = SensitiveScreenGuard::evaluate_tree(after);
+    let guard_status = if let Some(screen) = guard {
+        let verdict = SensitiveScreenGuard::evaluate_tree(screen);
         if verdict.is_halted() {
             categories = verdict
                 .categories()
@@ -1116,24 +1107,41 @@ pub fn run_purchase_preflight(
     restrict_paths: bool,
 ) -> CoreResult<Value> {
     let redactor = Redactor::new();
-    if let Some(t) = table
-        && let Some(model) = model_name
-    {
-        let expected_won = t.target_amount(Some(model));
-        if expected_won != req.amount.target_amount_won {
-            return Ok(json!({
+    let model = model_name.map(str::trim).filter(|m| !m.is_empty());
+    let mut settlement = Value::Null;
+    if let Some(t) = table {
+        let blocked = |code: &str, detail: String| {
+            Ok(json!({
                 "ok": false,
                 "allowed": false,
-                "code": "BLOCK_SETTLEMENT_MISMATCH",
+                "code": code,
                 "gate": "settlement_table",
-                "detail": redactor.redact(&format!(
-                    "target_amount_won {} does not match settlement table {} for model {}",
-                    req.amount.target_amount_won, expected_won, model
-                )),
+                "detail": redactor.redact(&detail),
                 "dry_run": dry_run,
                 "redacted": true,
-            }));
+            }))
+        };
+        if model.is_none() && !t.corrections.is_empty() {
+            return blocked(
+                "BLOCK_SETTLEMENT_MODEL_REQUIRED",
+                "the settlement table lists amounts per model; name the model".to_string(),
+            );
         }
+        let listed = model.and_then(|m| t.correction(m));
+        let expected_won = listed.unwrap_or(t.base_amount_won);
+        let basis = if listed.is_some() { "model" } else { "base" };
+        if expected_won != req.amount.target_amount_won {
+            return blocked(
+                "BLOCK_SETTLEMENT_MISMATCH",
+                format!(
+                    "target_amount_won {} does not match settlement table {} ({basis} amount, model {})",
+                    req.amount.target_amount_won,
+                    expected_won,
+                    model.unwrap_or("not given"),
+                ),
+            );
+        }
+        settlement = json!({ "amount_won": expected_won.to_string(), "basis": basis });
     }
 
     let effective_ledger_path = if let Some(path) = ledger_path {
@@ -1149,6 +1157,16 @@ pub fn run_purchase_preflight(
         None
     };
 
+    let reserves = allow_ledger_write && !dry_run && effective_ledger_path.is_some();
+    // Held from the read to the write, so that two processes cannot both find the line free.
+    let _ledger_lock = match &effective_ledger_path {
+        Some(path) if reserves => {
+            let mut lock_path = path.clone().into_os_string();
+            lock_path.push(".lock");
+            Some(lock_private_file(Path::new(&lock_path))?)
+        }
+        _ => None,
+    };
     let ledger = if let Some(ref path) = effective_ledger_path {
         match read_private_bytes(path)? {
             Some(bytes) => {
@@ -1169,29 +1187,67 @@ pub fn run_purchase_preflight(
     let decision: PreflightDecision = guard.preflight(req);
 
     if decision.allowed
-        && allow_ledger_write
-        && !dry_run
+        && reserves
         && let Some(ref path) = effective_ledger_path
     {
         let serialized = guard.ledger.to_text();
         write_private_bytes(path, serialized.as_bytes())?;
     }
+    let detail = if decision.allowed && !reserves {
+        "preflight passed; no ledger was written, so the line is not reserved"
+    } else {
+        decision.detail
+    };
 
     Ok(json!({
         "ok": decision.allowed,
         "allowed": decision.allowed,
         "code": decision.code,
         "gate": format!("{:?}", decision.gate),
-        "detail": redactor.redact(decision.detail),
+        "detail": redactor.redact(detail),
+        "line_reserved": decision.allowed && reserves,
+        "settlement": settlement,
         "dry_run": dry_run,
         "redacted": true,
     }))
 }
 
+/// Spell out `&#44208;` and `&#xACB0;`. References to markup characters stay encoded, so the
+/// document structure does not change. `None` when there is nothing to spell out.
+fn decode_numeric_references(xml: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in xml.match_indices("&#") {
+        let body = &xml[at + 2..];
+        let Some(end) = body.bytes().take(10).position(|b| b == b';') else {
+            continue;
+        };
+        let digits = &body[..end];
+        let code = match digits.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => digits.parse(),
+        };
+        let Some(ch) = code.ok().and_then(char::from_u32) else {
+            continue;
+        };
+        if matches!(ch, '<' | '>' | '&' | '"' | '\'') {
+            continue;
+        }
+        out.push_str(&xml[copied..at]);
+        out.push(ch);
+        copied = at + 2 + end + 1;
+    }
+    (copied > 0).then(|| out + &xml[copied..])
+}
+
 /// Classify synthetic UI text/XML with `UiScreenClassifier` and redact all output fields.
 pub fn run_purchase_classify_ui(raw: &str, format: UiFormat) -> Value {
     let redactor = Redactor::new();
-    let cls = UiScreenClassifier::classify_with(raw, format);
+    let decoded = match format {
+        UiFormat::Plain => None,
+        _ => decode_numeric_references(raw),
+    };
+    let cls = UiScreenClassifier::classify_with(decoded.as_deref().unwrap_or(raw), format);
     let halted = matches!(
         cls.action,
         android_execution_kernel::purchase::TriageAction::HaltHumanRequired

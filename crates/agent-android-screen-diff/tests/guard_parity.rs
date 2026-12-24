@@ -220,3 +220,91 @@ fn tree_bounds_and_deep_traversal_work_without_stack_overflow() {
         DiffError::MaxDepthExceeded { .. } | DiffError::MaxNodesExceeded { .. }
     ));
 }
+
+type Bounds = (i32, i32, i32, i32);
+
+fn text(text: &str, bounds: Bounds) -> AxTreeNode {
+    AxTreeNode::new(NodeData::new(text).with_bounds(bounds))
+}
+
+fn view(clickable: bool, children: Vec<AxTreeNode>) -> AxTreeNode {
+    AxTreeNode::new(NodeData { clickable, ..NodeData::default() }).with_children(children)
+}
+
+/// Texts of 48 px letters on one line, `gap` px apart.
+fn line(texts: &[&str], y: i32, gap: i32) -> Vec<AxTreeNode> {
+    let mut x = 40;
+    texts
+        .iter()
+        .map(|t| {
+            let width = 48 * t.chars().count() as i32;
+            let node = text(t, (x, y, width, 60));
+            x += width + gap;
+            node
+        })
+        .collect()
+}
+
+#[test]
+fn a_keyword_drawn_in_pieces_halts() {
+    for pieces in [
+        &["결", "제"][..],
+        &["결", "제하기"],
+        &["카드로 결", "제"],
+        &["송", "금"],
+        &["이", "체"],
+        &["입", "금"],
+        &["비밀", "번호"],
+        &["충", "전", "하기"],
+        &["보안", "코드"],
+        &["지", "문"],
+        &["Touch", "ID"],
+        &["Face", "ID"],
+        &["Check", "out"],
+        &["Send", "money"],
+        &["One-time", "code"],
+        &["P", "I", "N"],
+    ] {
+        let unplaced = pieces.iter().map(|t| AxTreeNode::new(NodeData::new(*t))).collect();
+        for (how, tree) in [
+            ("touching", view(false, line(pieces, 900, 4))),
+            ("in one button", view(true, line(pieces, 900, 200))),
+            ("in one button, nested", view(true, vec![view(false, line(pieces, 900, 200))])),
+            ("without positions", view(false, unplaced)),
+        ] {
+            let tree = view(false, vec![text("안녕하세요", (40, 100, 400, 60)), tree]);
+            assert!(SensitiveScreenGuard::evaluate_tree(&tree).is_halted(), "{pieces:?} {how}");
+        }
+    }
+}
+
+#[test]
+fn unrelated_neighbours_do_not_make_a_keyword() {
+    let rows = |rows: &[&[&str]]| -> Vec<AxTreeNode> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, texts)| view(true, line(texts, 200 + 120 * i as i32, 300)))
+            .collect()
+    };
+    let screens = [
+        ("body data", line(&["나이", "체중", "체온", "키"], 300, 60)),
+        ("body data, touching", line(&["나이", "체중"], 300, 0)),
+        ("week", line(&["월", "화", "수", "목", "금", "토", "일"], 300, 90)),
+        ("schedule", line(&["생방송", "금", "8:00"], 300, 60)),
+        ("shipping fee", line(&["배송", "금액", "무료"], 300, 0)),
+        ("this week", line(&["이번 주", "문서", "이번 주", "문의"], 300, 0)),
+        ("series", line(&["완결", "제품", "제목"], 300, 0)),
+        ("settings", rows(&[&["보안"], &["문자"], &["비밀"], &["번호"], &["화면", "밝기"]])),
+        ("list", rows(&[&["친구", "매일 연락"], &["와이파이", "체크"], &["Check", "In"]])),
+        ("columns", [line(&["대결", "결과"], 300, 0), line(&["제품", "금액"], 400, 0)].concat()),
+        ("tabs", ["P", "I", "N"].map(|t| view(true, vec![text(t, (0, 0, 40, 40))])).into()),
+    ];
+    for (name, children) in screens {
+        let verdict = SensitiveScreenGuard::evaluate_tree(&view(false, children));
+        assert!(!verdict.is_halted(), "{name}: {verdict:?}");
+    }
+    // A flat list without positions is a whole screen, not one line.
+    let labels = ["보안", "문자", "이", "체중", "Face", "ID", "송", "금", "홈"];
+    let flat = labels.map(|t| AxTreeNode::new(NodeData::new(t))).into();
+    assert!(!SensitiveScreenGuard::evaluate_tree(&view(false, flat)).is_halted());
+}

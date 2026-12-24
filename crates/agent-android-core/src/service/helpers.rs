@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use agent_android_protocol::{
-    AxBounds, AxNode, ScreenGeometry, resolve_button_keycode, resolve_key_spec,
+    AxBounds, AxNode, KEYCODE_BACK, KEYCODE_HOME, ScreenGeometry, resolve_button_keycode,
+    resolve_key_spec,
 };
 use agent_android_vision::{
     BBox, CoordinateSpace, ScreenDimensions, UiElement, logical_to_physical_point,
@@ -73,9 +74,59 @@ pub(super) fn is_messenger_package(pkg: &str) -> bool {
         .any(|p| lower == *p || lower.starts_with(&format!("{p}.")))
 }
 
-/// ENTER, SPACE, D-pad center and numpad ENTER press whatever holds the focus.
+/// ENTER, SPACE, D-pad center and numpad ENTER press whatever holds the focus. So do the keys that
+/// Android turns into D-pad center or SPACE when the app does not handle them (AOSP `Virtual.kcm`
+/// and `Generic.kcm`): numpad 5 and the gamepad buttons A, C, X, Y, Z, THUMBL, THUMBR, START, 1-16.
 pub(super) fn is_press_keycode(keycode: i32) -> bool {
-    matches!(keycode, 66 | 62 | 23 | 160)
+    matches!(
+        keycode,
+        66 | 62 | 23 | 160 | 149 | 96 | 98..=101 | 106..=108 | 188..=203
+    )
+}
+
+/// Digits, letters, punctuation and their numpad twins.
+fn is_character_keycode(keycode: i32) -> bool {
+    matches!(
+        keycode,
+        7..=18 | 29..=56 | 68..=77 | 81 | 144..=148 | 150..=159 | 161..=163
+    )
+}
+
+/// Keys that move the focus, the cursor or the page, delete, or change volume and brightness.
+/// Unlisted keys are treated as presses.
+fn is_harmless_keycode(keycode: i32) -> bool {
+    matches!(
+        keycode,
+        19..=22 // arrows
+            | 24 | 25 | 164 // volume
+            | 57..=61 // ALT, SHIFT, TAB
+            | 67 | 112 // delete
+            | 82 | 109 // menu
+            | 92 | 93 | 122 | 123 // page and line ends
+            | 97 | 110 // gamepad B and MODE, which fall back to BACK and HOME
+            | 111 // ESCAPE
+            | 113..=119 // CTRL, locks, META, FN
+            | 187 // recents
+            | 220 | 221 // brightness
+            | 268..=271 // diagonals
+    )
+}
+
+/// How the repeat guard sees a key. Typing is never a repeat: an amount or a passcode with a digit
+/// left out is worse than one digit too many.
+pub(super) fn key_action(
+    keycode: i32,
+    name: String,
+) -> android_execution_kernel::replay::ActionKind {
+    use android_execution_kernel::replay::ActionKind;
+    match keycode {
+        KEYCODE_HOME => ActionKind::Home,
+        KEYCODE_BACK => ActionKind::Back,
+        _ if is_harmless_keycode(keycode) || is_character_keycode(keycode) => {
+            ActionKind::Command { name }
+        }
+        _ => ActionKind::KeyPress { key: name },
+    }
 }
 
 /// Whether a key name, or text sent as keystrokes, presses the focused control.
@@ -126,8 +177,8 @@ pub(super) fn check_dangerous_key_or_messenger_submit(
                             }),
                         ));
                     }
-                    // ENTER(66) / NUMPAD_ENTER(160) / DPAD_CENTER(23) inside a messenger app
-                    if matches!(stroke.keycode, 66 | 160 | 23) {
+                    // Every press key but SPACE(62) may send the message in a messenger app.
+                    if stroke.keycode != 62 && is_press_keycode(stroke.keycode) {
                         if let Some(pkg) = in_messenger {
                             return Some(CoreError::policy_with_details(
                                 "APPROVAL_REQUIRED",

@@ -1,19 +1,17 @@
 //! Human-in-the-loop [`SteeringQueue`] (`steering.jsonl`) and [`TakeoverObservationGuard`]
 //! (`takeover.seq`) for safe operator intervention and post-takeover observation invalidation.
 
-use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
-use crate::runtime_paths::{ensure_private_dir, read_private_bytes, write_private_bytes};
+use crate::runtime_paths::{lock_private_file, read_private_bytes, write_private_bytes};
 
 const STEERING_FILENAME: &str = "steering.jsonl";
 const STEERING_LOCK_FILENAME: &str = "steering.lock";
@@ -25,36 +23,6 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn acquire_private_lock(
-    runtime_dir: &std::path::Path,
-    lock_path: &std::path::Path,
-) -> CoreResult<std::fs::File> {
-    ensure_private_dir(runtime_dir)?;
-    if let Ok(meta) = std::fs::symlink_metadata(lock_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(CoreError::coded(
-            "UNSAFE_OUTPUT_PATH",
-            format!("Refusing symlink lock file: {}", lock_path.display()),
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.lock_exclusive()?;
-    Ok(file)
 }
 
 /// A human-in-the-loop steering instruction queued for the active automation loop.
@@ -70,7 +38,6 @@ pub struct SteeringMessage {
 /// non-destructive peek, and atomic drain-truncate across processes.
 #[derive(Debug)]
 pub struct SteeringQueue {
-    runtime_dir: PathBuf,
     path: PathBuf,
     lock_path: PathBuf,
     guard: Mutex<()>,
@@ -82,7 +49,6 @@ impl SteeringQueue {
         let path = runtime_dir.join(STEERING_FILENAME);
         let lock_path = runtime_dir.join(STEERING_LOCK_FILENAME);
         Self {
-            runtime_dir,
             path,
             lock_path,
             guard: Mutex::new(()),
@@ -96,7 +62,7 @@ impl SteeringQueue {
 
     fn with_locked<T>(&self, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
         let _mem_guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        let lock_file = acquire_private_lock(&self.runtime_dir, &self.lock_path)?;
+        let lock_file = lock_private_file(&self.lock_path)?;
         let res = f();
         let _ = lock_file.unlock();
         res
@@ -181,7 +147,6 @@ impl SteeringQueue {
 /// pre-takeover `observation_id` is rejected with `STALE_OBSERVATION`.
 #[derive(Debug)]
 pub struct TakeoverObservationGuard {
-    runtime_dir: PathBuf,
     path: PathBuf,
     lock_path: PathBuf,
     pub takeover_generation: AtomicU64,
@@ -195,7 +160,6 @@ impl TakeoverObservationGuard {
         let lock_path = runtime_dir.join(TAKEOVER_LOCK_FILENAME);
         let initial = Self::read_seq_nonfatal(&path);
         Self {
-            runtime_dir,
             path,
             lock_path,
             takeover_generation: AtomicU64::new(initial),
@@ -261,7 +225,7 @@ impl TakeoverObservationGuard {
     /// to `takeover.seq` (`0600`).
     pub fn increment(&self) -> CoreResult<u64> {
         let _mem_guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        let lock_file = acquire_private_lock(&self.runtime_dir, &self.lock_path)?;
+        let lock_file = lock_private_file(&self.lock_path)?;
         let res = (|| {
             let disk = self.read_seq_strict()?;
             let mem = self.takeover_generation.load(Ordering::SeqCst);

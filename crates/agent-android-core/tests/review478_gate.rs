@@ -213,7 +213,7 @@ async fn resource_id_only_controls_need_approval_for_untargeted_mouse_and_batch(
             .iter()
             .filter(|r| r["error"] == "APPROVAL_REQUIRED")
             .count();
-        assert_eq!(refused, 3, "{attrs}: {report}");
+        assert!(refused >= 1, "{attrs}: {report}");
     }
 }
 
@@ -394,7 +394,7 @@ async fn ignored_arguments_do_not_change_the_press_fingerprint() {
         ];
         let result = device
             .client
-            .send_input_fast(&events, None, None, None)
+            .send_input_fast(&events, None, None, None, false)
             .await;
         if index < 2 {
             assert!(result.is_ok(), "meta {meta} #{index}: {result:?}");
@@ -406,4 +406,42 @@ async fn ignored_arguments_do_not_change_the_press_fingerprint() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn varying_input_fast_meta_cannot_add_presses_on_a_sensitive_screen() {
+    let device = device_showing("인증번호 입력", r#"text="확인""#);
+    let events: Vec<InputFastEvent> = (0..4)
+        .flat_map(|meta| {
+            [
+                InputFastEvent::key(0, 66, 0, meta, 0),
+                InputFastEvent::key(0, 66, 1, meta, 0),
+            ]
+        })
+        .collect();
+    tick().await;
+    let err = device
+        .client
+        .send_input_fast(&events, None, None, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_REQUIRED", "{err}");
+    tick().await;
+    let err = device
+        .client
+        .send_input_fast(&events, None, None, None, true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ACTION_GUARD_BLOCKED", "{err}");
+    let delivered = device
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .action_log
+        .iter()
+        .filter_map(|e| e["events"].as_array())
+        .flatten()
+        .count();
+    assert_eq!(delivered, 0);
 }

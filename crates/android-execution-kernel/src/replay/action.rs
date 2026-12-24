@@ -37,6 +37,8 @@ pub enum ActionKind {
     Recents,
     /// Explicit idle wait.
     Wait { ms: u64 },
+    /// Command or key that presses nothing (rotate, push a file, TAB, volume).
+    Command { name: String },
 }
 
 /// Structural validation failure for an action.
@@ -147,9 +149,11 @@ pub fn validate_action(action: &ActionKind) -> Result<(), ActionViolation> {
                 })
             }
         }
-        ActionKind::Back | ActionKind::Home | ActionKind::Recents | ActionKind::Wait { .. } => {
-            Ok(())
-        }
+        ActionKind::Back
+        | ActionKind::Home
+        | ActionKind::Recents
+        | ActionKind::Wait { .. }
+        | ActionKind::Command { .. } => Ok(()),
     }
 }
 
@@ -159,6 +163,15 @@ pub struct ActionEvent {
     pub sequence: u64,
     pub timestamp_ms: u64,
     pub action: ActionKind,
+    /// Hash of the arguments [`ActionKind`] does not carry (hold time, mouse
+    /// button, touch plan). Events with different details are not repeats.
+    pub detail: u64,
+    /// The screen asks for a payment, a transfer or authentication, or nobody
+    /// knows what it asks for.
+    pub sensitive_screen: bool,
+    /// The batch this press belongs to spells out the same press more than
+    /// once. It is counted, but not refused as a repeat.
+    pub asked_again: bool,
 }
 
 impl ActionEvent {
@@ -167,7 +180,25 @@ impl ActionEvent {
             sequence,
             timestamp_ms,
             action,
+            detail: 0,
+            sensitive_screen: false,
+            asked_again: false,
         }
+    }
+
+    pub fn with_detail(mut self, detail: u64) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    pub fn on_sensitive_screen(mut self, sensitive: bool) -> Self {
+        self.sensitive_screen = sensitive;
+        self
+    }
+
+    pub fn asked_again(mut self, again: bool) -> Self {
+        self.asked_again = again;
+        self
     }
 }
 

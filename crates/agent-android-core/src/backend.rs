@@ -1,7 +1,7 @@
 //! Android device backend trait, live `AdbBackend` (ADB + embedded MIT Helper DEX + scrcpy),
 //! and deterministic stateful `MockAndroidBackend`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -550,10 +550,16 @@ pub fn is_helper_trippable_error(err: &ProtocolError) -> bool {
                 | "HELPER_TIMEOUT"
                 | "AX_TIMEOUT"
                 | "AX_IDLE_TIMEOUT"
-                | "HELPER_DISCONNECTED"
-                | "HELPER_IO_ERROR"
+                | "HELPER_EOF"
+                | "IO_ERROR"
                 | "ADB_TIMEOUT"
         )
+}
+
+/// The helper socket closed or broke during a request. The helper client has already discarded
+/// that session, and another request may have opened the next one.
+fn is_dropped_session(err: &ProtocolError) -> bool {
+    matches!(err.code(), "HELPER_EOF" | "IO_ERROR")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1671,14 +1677,95 @@ impl AdbBackend {
                 return None;
             }
         }
-        let mut map = self.helpers.lock().await;
-        Some(
-            map.entry(serial.to_string())
-                .or_insert_with(|| {
-                    HelperDexClient::new(self.adb.clone(), serial, self.runtime_dir.clone())
-                })
-                .clone(),
+        Some(self.helper_client(serial).await)
+    }
+
+    async fn send_input_fast_batch(
+        &self,
+        target: &str,
+        events: &[InputFastEvent],
+    ) -> CoreResult<()> {
+        // Always drop `input_fast_clients` lock BEFORE any `.await` to prevent AB-BA deadlocks
+        // with `teardown_helper_session` / `helper_for`, and never auto-replay after `send_batch`
+        // wrote events onto the wire.
+        let cached = { self.input_fast_clients.lock().await.remove(target) };
+        if let Some(mut client) = cached {
+            match client.send_batch(events, Duration::from_secs(4)).await {
+                Ok(()) => {
+                    let displaced = {
+                        self.input_fast_clients.lock().await.insert(target.to_string(), client)
+                    };
+                    if let Some(old) = displaced {
+                        old.close().await;
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    client.close().await;
+                    return Err(classify_transport_error("InputFast", err));
+                }
+            }
+        }
+        let helper = self.helper_for(target).await.ok_or_else(|| {
+            CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                "InputFast binary channel requires embedded helper DEX.",
+            )
+        })?;
+        let start_resp = helper.input_fast_start(Duration::from_secs(5)).await?;
+        let sock_name = start_resp
+            .get("socket")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| helper.active_socket_name().map(|s| format!("{s}_input")))
+            .ok_or_else(|| {
+                CoreError::coded(
+                    "INPUT_FAST_FAILED",
+                    "Helper input_fast_start did not return a socket name.",
+                )
+            })?;
+        let Some(secret) = helper.active_secret_bytes() else {
+            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+            return Err(CoreError::coded(
+                "INPUT_FAST_HANDSHAKE_FAILED",
+                "Helper InputFast channel requires active binary handshake secret.",
+            ));
+        };
+        let mut client = match InputFastClient::connect_localabstract(
+            &self.adb,
+            target,
+            &sock_name,
+            &secret,
+            Duration::from_secs(5),
         )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+                return Err(CoreError::Protocol(err));
+            }
+        };
+        if let Err(err) = client.send_batch(events, Duration::from_secs(4)).await {
+            client.close().await;
+            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+            return Err(classify_transport_error("InputFast", err));
+        }
+        let displaced =
+            { self.input_fast_clients.lock().await.insert(target.to_string(), client) };
+        if let Some(old) = displaced {
+            old.close().await;
+        }
+        Ok(())
+    }
+
+    async fn helper_client(&self, serial: &str) -> HelperDexClient {
+        let mut map = self.helpers.lock().await;
+        map.entry(serial.to_string())
+            .or_insert_with(|| {
+                HelperDexClient::new(self.adb.clone(), serial, self.runtime_dir.clone())
+            })
+            .clone()
     }
 
     fn record_helper_success(&self, serial: &str, helper: &HelperDexClient) {
@@ -1754,7 +1841,9 @@ impl AdbBackend {
                 let cb = breakers.entry(serial.to_string()).or_default();
                 cb.record_failure(err.code(), watchdog, &err.to_string());
             }
-            self.teardown_helper_session(serial).await;
+            if !is_dropped_session(err) {
+                self.teardown_helper_session(serial).await;
+            }
         }
     }
 
@@ -4025,7 +4114,16 @@ impl AndroidBackend for AdbBackend {
         //    spawning two `adb shell dumpsys` processes (~150-215 ms).
         let cdp_enabled = webview_cdp_enabled_by_env();
         let dump_interactive_only = if cdp_enabled { false } else { interactive_only };
-        if let Some(helper) = self.helper_for(&target).await {
+        let helper = self.helper_for(&target).await;
+        if let (None, Some(id @ 1..)) = (&helper, display_id) {
+            // `uiautomator dump` below only sees the default display.
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                format!("Reading display {id} requires the embedded helper DEX, which is not available."),
+            ));
+        }
+        if let Some(helper) = helper {
+            let dropped_before = helper.dropped_sessions();
             match helper
                 .dump_ax_full(false, display_id, dump_interactive_only, include_empty, dur)
                 .await
@@ -4100,8 +4198,12 @@ impl AndroidBackend for AdbBackend {
                     self.record_helper_failure(&target, &err).await;
                     // Disconnect helper's UiAutomation AND invalidate dependent cached channels
                     // BEFORE falling back to uiautomator so they never collide or desync!
-                    self.teardown_helper_session(&target).await;
-                    helper.close().await;
+                    // A dropped session holds neither, and closing the client then would end
+                    // whatever session another request has opened since.
+                    if helper.dropped_sessions() == dropped_before {
+                        self.teardown_helper_session(&target).await;
+                        helper.close().await;
+                    }
                 }
                 Ok(_) => {
                     self.record_helper_success(&target, &helper);
@@ -5055,75 +5157,13 @@ impl AndroidBackend for AdbBackend {
             return Ok(());
         }
         let target = self.resolve_serial(serial).await?;
-        // Always drop `input_fast_clients` lock BEFORE any `.await` to prevent AB-BA deadlocks
-        // with `teardown_helper_session` / `helper_for`, and never auto-replay after `send_batch`
-        // wrote events onto the wire.
-        let cached = { self.input_fast_clients.lock().await.remove(&target) };
-        if let Some(mut client) = cached {
-            match client.send_batch(events, Duration::from_secs(4)).await {
-                Ok(()) => {
-                    let displaced = { self.input_fast_clients.lock().await.insert(target, client) };
-                    if let Some(old) = displaced {
-                        old.close().await;
-                    }
-                    return Ok(());
-                }
-                Err(err) => {
-                    client.close().await;
-                    return Err(classify_transport_error("InputFast", err));
-                }
-            }
+        let sent = self.send_input_fast_batch(&target, events).await;
+        if sent.is_err() && events.iter().all(InputFastEvent::is_release) {
+            // A finger must not stay down because its channel is gone. This releases everything
+            // over the command channel, past an open circuit breaker.
+            return self.release_all_inputs(Some(&target)).await;
         }
-        let helper = self.helper_for(&target).await.ok_or_else(|| {
-            CoreError::coded(
-                "HELPER_UNAVAILABLE",
-                "InputFast binary channel requires embedded helper DEX.",
-            )
-        })?;
-        let start_resp = helper.input_fast_start(Duration::from_secs(5)).await?;
-        let sock_name = start_resp
-            .get("socket")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| helper.active_socket_name().map(|s| format!("{s}_input")))
-            .ok_or_else(|| {
-                CoreError::coded(
-                    "INPUT_FAST_FAILED",
-                    "Helper input_fast_start did not return a socket name.",
-                )
-            })?;
-        let Some(secret) = helper.active_secret_bytes() else {
-            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-            return Err(CoreError::coded(
-                "INPUT_FAST_HANDSHAKE_FAILED",
-                "Helper InputFast channel requires active binary handshake secret.",
-            ));
-        };
-        let mut client = match InputFastClient::connect_localabstract(
-            &self.adb,
-            &target,
-            &sock_name,
-            &secret,
-            Duration::from_secs(5),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-                return Err(CoreError::Protocol(err));
-            }
-        };
-        if let Err(err) = client.send_batch(events, Duration::from_secs(4)).await {
-            client.close().await;
-            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-            return Err(classify_transport_error("InputFast", err));
-        }
-        let displaced = { self.input_fast_clients.lock().await.insert(target, client) };
-        if let Some(old) = displaced {
-            old.close().await;
-        }
-        Ok(())
+        sent
     }
 
     async fn audio_listen(
@@ -6441,22 +6481,32 @@ impl AndroidBackend for AdbBackend {
             }
             ids
         };
-        if let Some(helper) = self.helper_for(&target).await {
-            for uhid_id in cached_uhid {
-                let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
+        if !self.enable_helper_dex {
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                "Nothing was released: the helper DEX that holds injected input is disabled.",
+            ));
+        }
+        // An emergency stop must be sent, so an open circuit breaker does not count here.
+        let helper = self.helper_client(&target).await;
+        let mut released = helper.release_all().await;
+        if released.as_ref().is_err_and(is_dropped_session) {
+            // The session may have died unnoticed since its last use. Releasing twice is harmless.
+            released = helper.release_all().await;
+        }
+        for uhid_id in cached_uhid {
+            let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
+        }
+        match released {
+            Ok(_) => {
+                self.record_helper_success(&target, &helper);
+                Ok(())
             }
-            match helper.release_all().await {
-                Ok(_) => {
-                    self.record_helper_success(&target, &helper);
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.record_helper_failure(&target, &err).await;
-                    return Err(classify_transport_error("release_all_inputs", err));
-                }
+            Err(err) => {
+                self.record_helper_failure(&target, &err).await;
+                Err(classify_transport_error("release_all_inputs", err))
             }
         }
-        Ok(())
     }
 
     async fn close(&self) {
@@ -6672,7 +6722,14 @@ pub struct MockState {
     pub mock_api_level: u32,
     pub mock_audio_pcm: Option<Vec<u8>>,
     pub mock_webview_cdp_eval_json: Option<String>,
+    /// Screens for the coming AX dumps, one each. The last one stays.
+    pub next_ax_xml: VecDeque<String>,
     pub mock_ax_fail: bool,
+    /// Error code of a failing AX dump; `None` means `UIAUTOMATION_CONFLICT`.
+    pub mock_ax_fail_code: Option<&'static str>,
+    /// Fail AX dumps of this display only.
+    pub mock_ax_fail_display: Option<u32>,
+    pub mock_ax_truncated: bool,
 }
 
 impl Default for MockState {
@@ -6717,7 +6774,11 @@ impl Default for MockState {
             mock_api_level: 35,
             mock_audio_pcm: None,
             mock_webview_cdp_eval_json: None,
+            next_ax_xml: VecDeque::new(),
             mock_ax_fail: false,
+            mock_ax_fail_code: None,
+            mock_ax_fail_display: None,
+            mock_ax_truncated: false,
         }
     }
 }
@@ -7010,13 +7071,19 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
         interactive_only: bool,
         include_empty: bool,
-        _display_id: Option<u32>,
+        display_id: Option<u32>,
         _timeout: Option<Duration>,
     ) -> CoreResult<(AxDumpResult, Vec<String>)> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if st.mock_ax_fail {
+        let st = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(next) = st.next_ax_xml.pop_front() {
+                st.custom_ax_xml = Some(next);
+            }
+            st.clone()
+        };
+        if st.mock_ax_fail || (display_id.is_some() && display_id == st.mock_ax_fail_display) {
             return Err(CoreError::coded(
-                "UIAUTOMATION_CONFLICT",
+                st.mock_ax_fail_code.unwrap_or("UIAUTOMATION_CONFLICT"),
                 "Mock AX dump failed",
             ));
         }
@@ -7072,7 +7139,7 @@ impl AndroidBackend for MockAndroidBackend {
                 foreground_package: Some(st.foreground_package),
                 flag_secure: st.flag_secure,
                 ime_bounds: st.ime_bounds.or(parsed.ime_bounds),
-                truncated: parsed.truncated,
+                truncated: st.mock_ax_truncated,
             },
             st.toasts,
         ))
@@ -7316,6 +7383,7 @@ impl AndroidBackend for MockAndroidBackend {
             "action": "send_input_fast",
             "transport": "mock_input_fast",
             "event_count": events.len(),
+            "events": events.iter().map(|e| json!([e.kind, e.action])).collect::<Vec<_>>(),
         }));
         Ok(())
     }
@@ -8087,6 +8155,14 @@ mod tests {
         assert!(is_helper_trippable_error(&ProtocolError::coded(
             "AX_TIMEOUT",
             "timeout"
+        )));
+        // A dropped helper socket surfaces as EOF on read or an I/O error on write.
+        assert!(is_helper_trippable_error(&ProtocolError::coded(
+            "HELPER_EOF",
+            "Helper socket EOF."
+        )));
+        assert!(is_helper_trippable_error(&ProtocolError::Io(
+            std::io::ErrorKind::BrokenPipe.into()
         )));
 
         let mut cb =

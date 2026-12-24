@@ -104,3 +104,30 @@ async fn tools_press_ordinary_controls_and_approved_payment_controls() {
         .await;
     assert_eq!(reply["isError"], false, "{reply}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_say_when_the_screen_could_not_be_read_and_go_on_once_approved() {
+    for (tool, args) in presses() {
+        // A selector has nothing to match, and a script passes the flag itself.
+        if args.get("selector").is_some() || tool == "android_script" {
+            continue;
+        }
+        let server = server("장바구니");
+        server.backend.state.lock().unwrap().mock_ax_fail = true;
+        let reply = server.mcp.call_tool(tool, args.clone()).await;
+        let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("APPROVAL_REQUIRED"), "{tool} {args}: {text}");
+        assert!(text.contains("could not be read"), "{tool} {args}: {text}");
+        assert!(server.backend.state.lock().unwrap().action_log.is_empty(), "{tool} {args}");
+
+        let mut approved = args.clone();
+        if tool == "android_batch" {
+            approved["steps"][0]["confirm_risky"] = json!(true);
+        } else {
+            approved["confirm_risky"] = json!(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let reply = server.mcp.call_tool(tool, approved).await;
+        assert_eq!(reply["isError"], false, "{tool} {args}: {reply}");
+    }
+}

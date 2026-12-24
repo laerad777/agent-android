@@ -510,8 +510,56 @@ redact_exact!(
 redact_exact!(otp_otp_label, "OTP: 123456", "OTP: [REDACTED]");
 redact_exact!(otp_korean_auth, "인증번호 482913", "인증번호 [REDACTED]");
 redact_exact!(otp_pin_label, "PIN 1234", "PIN [REDACTED]");
+redact_exact!(otp_glued_to_its_label, "PIN1234", "PIN[REDACTED]");
 redact_unchanged!(otp_not_triggered_by_shipping, "shipping 1234");
 redact_unchanged!(otp_waybill_not_eaten_on_otp_line, "OTP 60249-9434-7809");
+
+#[test]
+fn labelled_order_numbers_and_amounts_survive_on_a_one_time_code_line() {
+    for line in [
+        "주문번호 20261221 인증번호 발송",
+        "주문번호: 20261221 / 인증번호 발송 완료",
+        "주문번호는 20261221, 인증번호를 보냈습니다",
+        "주문 번호 20261221 인증번호 발송",
+        "결제금액 15000원 인증번호 발송",
+        "수량 1000개 인증번호 발송",
+        "인증번호 요청, 총 15000원을 결제",
+        "₩15000 verification sent",
+        "Order no. 20261221, verification code sent",
+        "order #20261221 verification sent",
+        r#"{"order_id":"20261221","totalAmount":15000,"qty":1000,"otp":true}"#,
+    ] {
+        assert_eq!(Redactor::new().redact(line), line);
+    }
+    for (line, code) in [
+        ("주문번호 20261221 인증번호 482913", "482913"),
+        ("인증번호 482913 주문번호 20261221", "482913"),
+        ("주문번호 20261221, 482913 인증번호를 입력하세요", "482913"),
+        ("인증번호(주문용) 482913", "482913"),
+        ("주문 인증번호 482913", "482913"),
+        ("인증번호는 [482913]입니다", "482913"),
+        ("482913 is your verification code", "482913"),
+        ("인증번호 482913개인정보 보호", "482913"),
+        (r#"{"pin":"482913","amount":15000,"qty":1000}"#, "482913"),
+        (r#"{"type":"verification","code":"482913","amount":15000}"#, "482913"),
+    ] {
+        let redacted = Redactor::new().redact(line);
+        assert!(!redacted.contains(code), "{line} -> {redacted}");
+        for kept in ["20261221", "15000", "1000"] {
+            assert_eq!(line.contains(kept), redacted.contains(kept), "{line} -> {redacted}");
+        }
+    }
+}
+
+#[test]
+fn a_long_line_full_of_numbers_is_redacted_in_linear_time() {
+    // Folding the whole line again for each number took over a minute here.
+    let line = format!("인증번호 {}", "1234 ab ".repeat(11_000));
+    let started = std::time::Instant::now();
+    let redacted = Redactor::new().redact(&line);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert!(!redacted.contains("1234"));
+}
 
 #[test]
 fn redactor_fixed_point_and_no_legacy_markers() {

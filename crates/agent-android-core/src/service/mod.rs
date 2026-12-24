@@ -27,8 +27,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agent_android_protocol::{
-    AdbClient, AoaControlTransport, AoaHidSessionPool, AxBounds, AxNode, LogcatCapture,
-    MockAoaTransport, NusbAoaTransport, ProtocolResult, ScreenRecorder, VideoCodec,
+    AdbClient, AoaControlTransport, AoaHidSessionPool, AxBounds, AxNode, INPUT_FAST_ACTION_DOWN,
+    INPUT_FAST_ACTION_MOVE, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH, InputFastEvent,
+    LogcatCapture, MockAoaTransport, NusbAoaTransport, ProtocolResult, ScreenRecorder, VideoCodec,
     direct_adb_env_enabled,
 };
 use agent_android_vision::{FrameOcrCache, MatchOrder, RegionCrop, UiElement};
@@ -1234,6 +1235,89 @@ pub(super) struct DeviceActionGuardState {
     pub(super) guard: android_execution_kernel::replay::ActionGuard,
     pub(super) next_seq: u64,
     pub(super) last_ts_ms: u64,
+    fingers: Vec<Finger>,
+}
+
+/// Presses that one `batch` or one `send_input_fast` call has made so far.
+///
+/// Such a call spells out everything it presses, so pressing one spot several times in it is meant
+/// (`1000` on a keypad) and is no stuck loop. The exception is a control that needs approval: one
+/// call presses a payment or transfer button once, and any other as often as separate calls may.
+#[derive(Debug, Default)]
+pub(super) struct PressGroup {
+    seen: Vec<(android_execution_kernel::replay::ActionKind, u64)>,
+    payments: Vec<(u32, AxBounds)>,
+}
+
+/// What a press lands on, for [`PressGroup`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PressTarget {
+    /// Needs no approval.
+    Plain,
+    /// A payment or transfer button on a display. What it shows does not matter: a price may look
+    /// like a key of a keypad.
+    Payment(u32, AxBounds),
+    /// Needs approval for something else, or nobody can tell what is pressed: the screen cannot be
+    /// read, or the pointer may be anywhere.
+    Risky,
+}
+
+impl PressTarget {
+    /// Target of a press at a point that pays or transfers.
+    fn payment_at(
+        nodes: &[AxNode],
+        point: (i32, i32),
+        screen: agent_android_protocol::ScreenGeometry,
+        display: u32,
+    ) -> Self {
+        let control = crate::policy::pressed_control(nodes, point, screen);
+        Self::Payment(display, control.unwrap_or(AxBounds::new(point.0, point.1, 1, 1)))
+    }
+}
+
+impl PressGroup {
+    /// Whether the call has made this press before. Refuses to press a payment button again.
+    fn admit(
+        &mut self,
+        action: &android_execution_kernel::replay::ActionKind,
+        detail: u64,
+        target: PressTarget,
+    ) -> CoreResult<bool> {
+        match target {
+            PressTarget::Plain => {
+                let press = (action.clone(), detail);
+                let again = self.seen.contains(&press);
+                if !again {
+                    self.seen.push(press);
+                }
+                Ok(again)
+            }
+            PressTarget::Payment(display, bounds) => {
+                if self.payments.contains(&(display, bounds)) {
+                    return Err(CoreError::policy(
+                        "ACTION_GUARD_BLOCKED",
+                        "One call cannot press the same payment or transfer button twice. Look at the screen, then press it again in a call of its own.",
+                    ));
+                }
+                self.payments.push((display, bounds));
+                Ok(false)
+            }
+            PressTarget::Risky => Ok(false),
+        }
+    }
+}
+
+/// A finger that `input_fast` put down, followed to tell a press from a scroll.
+#[derive(Debug, Clone)]
+struct Finger {
+    display_id: i32,
+    pointer_id: i32,
+    from: (i32, i32),
+    at: (i32, i32),
+    /// Android's touch slop: a finger that moves less still taps.
+    slop: i32,
+    /// Button under the finger on a payment, transfer or authentication screen.
+    control: Option<AxBounds>,
 }
 
 impl DeviceActionGuardState {
@@ -1242,6 +1326,53 @@ impl DeviceActionGuardState {
             guard: android_execution_kernel::replay::ActionGuard::new(config),
             next_seq: 1,
             last_ts_ms: 0,
+            fingers: Vec::new(),
+        }
+    }
+
+    fn put_finger(
+        &mut self,
+        ev: &InputFastEvent,
+        slop: i32,
+        control: Option<AxBounds>,
+    ) {
+        let at = (ev.x.round() as i32, ev.y.round() as i32);
+        self.fingers.push(Finger {
+            display_id: ev.display_id,
+            pointer_id: ev.pointer_id,
+            from: at,
+            at,
+            slop,
+            control,
+        });
+    }
+
+    /// Follow a finger through the events after its DOWN. The guard has counted that DOWN as a
+    /// press; a finger that ends elsewhere has scrolled instead. A new DOWN ends the one before.
+    fn follow_finger(&mut self, ev: &InputFastEvent) {
+        let mut ended = Vec::new();
+        if ev.kind == INPUT_FAST_KIND_RELEASE_ALL {
+            ended = std::mem::take(&mut self.fingers);
+        } else if ev.kind == INPUT_FAST_KIND_TOUCH
+            && let Some(i) = self
+                .fingers
+                .iter()
+                .position(|f| (f.display_id, f.pointer_id) == (ev.display_id, ev.pointer_id))
+        {
+            if ev.action != INPUT_FAST_ACTION_DOWN {
+                self.fingers[i].at = (ev.x.round() as i32, ev.y.round() as i32);
+            }
+            if ev.action != INPUT_FAST_ACTION_MOVE {
+                ended.push(self.fingers.swap_remove(i));
+            }
+        }
+        let scrolled = |f: &Finger| {
+            let far = |a: i32, b: i32| a.abs_diff(b) > f.slop as u32;
+            (far(f.from.0, f.at.0) || far(f.from.1, f.at.1))
+                && !f.control.is_some_and(|c| point_in_ax_bounds(f.at.0, f.at.1, c))
+        };
+        if ended.iter().any(scrolled) {
+            self.guard.interrupt_repeat();
         }
     }
 }

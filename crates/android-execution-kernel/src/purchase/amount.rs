@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use android_core_platform::normalize::fold_confusables;
+
 /// Denominator for basis-point discounts (1 bp = 0.01%).
 pub const BP_DENOMINATOR: i128 = 10_000;
 
@@ -167,6 +169,12 @@ fn split_label_amount(line: &str) -> Option<(&str, &str)> {
     ))
 }
 
+fn model_key(model: &str) -> String {
+    let mut key = fold_confusables(model);
+    key.retain(|c| !c.is_whitespace());
+    key
+}
+
 fn is_base_label(label: &str) -> bool {
     matches!(
         label.to_ascii_lowercase().as_str(),
@@ -216,7 +224,8 @@ impl SettlementTable {
                 if label.is_empty() {
                     return Err(AmountError::MalformedSettlement("empty model name"));
                 }
-                if corrections.iter().any(|entry| entry.model == label) {
+                let key = model_key(label);
+                if corrections.iter().any(|entry| model_key(&entry.model) == key) {
                     return Err(AmountError::DuplicateModel(label.to_string()));
                 }
                 corrections.push(ModelAmount {
@@ -235,13 +244,18 @@ impl SettlementTable {
     /// Resolve the exact target amount for a model, applying a correction
     /// when one exists. Unknown/absent models fall back to the base amount.
     pub fn target_amount(&self, model: Option<&str>) -> i128 {
-        if let Some(model) = model {
-            let model = model.trim();
-            if let Some(entry) = self.corrections.iter().find(|entry| entry.model == model) {
-                return entry.amount_won;
-            }
-        }
-        self.base_amount_won
+        model
+            .and_then(|model| self.correction(model))
+            .unwrap_or(self.base_amount_won)
+    }
+
+    /// The amount listed for `model`, ignoring case and spacing.
+    pub fn correction(&self, model: &str) -> Option<i128> {
+        let key = model_key(model);
+        self.corrections
+            .iter()
+            .find(|entry| model_key(&entry.model) == key)
+            .map(|entry| entry.amount_won)
     }
 }
 

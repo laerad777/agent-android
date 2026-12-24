@@ -4,6 +4,7 @@ use std::io::Read;
 
 use agent_android_core::safety_wiring::{parse_ax_tree_json, run_screen_diff, run_screen_guard};
 use agent_android_core::{CoreError, CoreResult};
+use agent_android_protocol::{AxParseOptions, parse_uiautomator_dump_with_options};
 use agent_android_screen_diff::{AxTreeNode, NodeData};
 use android_core_platform::Redactor;
 use clap::Subcommand;
@@ -76,7 +77,15 @@ fn read_input_source(spec: &str, flag: &str) -> CoreResult<String> {
     })
 }
 
-fn parse_ax_input(raw: &str, format: &str) -> CoreResult<AxTreeNode> {
+/// An AX dump in the two shapes its users need.
+struct AxInput {
+    /// Every node under one root without positions, so that `diff` reports content only.
+    flat: AxTreeNode,
+    /// The screen as laid out, which tells `guard` which texts belong together.
+    laid_out: AxTreeNode,
+}
+
+fn parse_ax_input(raw: &str, format: &str) -> CoreResult<AxInput> {
     let trimmed = raw.trim();
     let is_xml = match format {
         "xml" => true,
@@ -87,42 +96,63 @@ fn parse_ax_input(raw: &str, format: &str) -> CoreResult<AxTreeNode> {
         let val: Value = serde_json::from_str(trimmed).map_err(|e| {
             CoreError::coded("INVALID_PARAMS", format!("Invalid AX JSON: {e}"))
         })?;
-        return parse_ax_tree_json(&val);
+        let flat = parse_ax_tree_json(&val)?;
+        return Ok(AxInput { laid_out: flat.clone(), flat });
     }
-    // Lightweight synthetic XML attribute extractor for `<node ... />` dumps.
-    let mut children = Vec::new();
-    for part in trimmed.split("<node") {
-        let chunk = part.trim();
-        if chunk.is_empty() || chunk.starts_with("<?") || chunk.starts_with("<hierarchy") {
-            continue;
-        }
-        let mut data = NodeData::default();
-        if let Some(t) = extract_xml_attr(chunk, "text") {
-            data.text = t;
-        }
-        if let Some(d) = extract_xml_attr(chunk, "content-desc") {
-            data.content_desc = d;
-        }
-        if let Some(r) = extract_xml_attr(chunk, "resource-id") {
-            data.resource_id = r;
-        }
-        if let Some(c) = extract_xml_attr(chunk, "class") {
-            data.class_name = c;
-        }
-        if let Some(p) = extract_xml_attr(chunk, "package") {
-            data.package = p;
-        }
-        children.push(AxTreeNode::new(data));
+    // Every node counts here, drawn or not: a guard must not skip what it cannot place.
+    let opts = AxParseOptions {
+        interactive_only: false,
+        include_empty: true,
+        include_ime: true,
+    };
+    let dump = if trimmed.contains("<hierarchy") {
+        parse_uiautomator_dump_with_options(trimmed, opts)
+    } else {
+        parse_uiautomator_dump_with_options(&format!("<hierarchy>{trimmed}</hierarchy>"), opts)
     }
-    Ok(AxTreeNode::new(NodeData::default()).with_children(children))
+    .map_err(|e| CoreError::coded("INVALID_PARAMS", format!("Invalid AX XML: {e}")))?;
+
+    let mut flat = AxTreeNode::new(NodeData::default());
+    // Open branch of `laid_out`, root first, with the depth of each node in the dump.
+    let mut branch: Vec<(Option<usize>, AxTreeNode)> =
+        vec![(None, AxTreeNode::new(NodeData::default()))];
+    for node in dump.nodes {
+        let depth = Some(node.depth);
+        close_branch(&mut branch, depth);
+        // The label repeats the text or description unless it comes from a hint.
+        let repeats = node.label == node.text || node.label == node.content_desc;
+        let data = NodeData {
+            label: if repeats { String::new() } else { node.label },
+            text: node.text,
+            content_desc: node.content_desc,
+            resource_id: node.resource_id,
+            class_name: node.class_name,
+            package: node.package,
+            password: node.password,
+            clickable: node.clickable,
+            enabled: node.enabled,
+            checked: node.checked,
+            selected: node.selected,
+            ..NodeData::default()
+        };
+        flat.push(AxTreeNode::new(data.clone()));
+        let b = node.bounds;
+        branch.push((depth, AxTreeNode::new(data.with_bounds((b.x, b.y, b.width, b.height)))));
+    }
+    close_branch(&mut branch, None);
+    let laid_out = branch.remove(0).1;
+    Ok(AxInput { flat, laid_out })
 }
 
-fn extract_xml_attr(chunk: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = chunk.find(&needle)? + needle.len();
-    let rest = &chunk[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+/// Hang the nodes at `depth` or deeper on their parents. `None` leaves the root alone.
+fn close_branch(branch: &mut Vec<(Option<usize>, AxTreeNode)>, depth: Option<usize>) {
+    while branch.len() > 1 && branch[branch.len() - 1].0 >= depth {
+        if let Some((_, node)) = branch.pop()
+            && let Some((_, parent)) = branch.last_mut()
+        {
+            parent.push(node);
+        }
+    }
 }
 
 pub fn run_screen(cmd: &ScreenCommand) -> CoreResult<Value> {
@@ -144,7 +174,12 @@ pub fn run_screen(cmd: &ScreenCommand) -> CoreResult<Value> {
             let after_raw = read_input_source(after, "--after")?;
             let before_tree = parse_ax_input(&before_raw, format)?;
             let after_tree = parse_ax_input(&after_raw, format)?;
-            Ok(run_screen_diff(&before_tree, &after_tree, true, *include_unchanged))
+            Ok(run_screen_diff(
+                &before_tree.flat,
+                &after_tree.flat,
+                Some(&after_tree.laid_out),
+                *include_unchanged,
+            ))
         }
         ScreenCommand::Guard {
             tree,
@@ -156,7 +191,7 @@ pub fn run_screen(cmd: &ScreenCommand) -> CoreResult<Value> {
         } => {
             let parsed_tree = if let Some(spec) = tree {
                 let raw = read_input_source(spec, "--tree")?;
-                Some(parse_ax_input(&raw, format)?)
+                Some(parse_ax_input(&raw, format)?.laid_out)
             } else {
                 None
             };

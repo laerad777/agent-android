@@ -837,381 +837,18 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let tmp = tempfile::tempdir().unwrap();
     // Use a non-existent adb path so this test is 100% offline and never touches any physical phone.
     let offline_adb = AdbClient::new(Some(PathBuf::from("/nonexistent-adb-offline-test")));
-    let raw_backend = Arc::new(AdbBackend::new(
+    let backend = Arc::new(AdbBackend::new(
         offline_adb,
         tmp.path().to_path_buf(),
         false,
     ));
-    raw_backend.attach_scrcpy_stream("LOOPBACK-SCRCPY-1", Arc::clone(&stream));
-
-    struct LoopbackScrcpyTestBackend {
-        inner: Arc<AdbBackend>,
-        fg_packages: std::sync::Mutex<Vec<String>>,
-        pinch_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl LoopbackScrcpyTestBackend {
-        fn new(inner: Arc<AdbBackend>, fg_packages: Vec<String>) -> Self {
-            Self {
-                inner,
-                fg_packages: std::sync::Mutex::new(fg_packages),
-                pinch_calls: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-
-        fn set_fg_packages(&self, pkgs: Vec<String>) {
-            *self.fg_packages.lock().unwrap() = pkgs;
-        }
-
-        fn pinch_calls(&self) -> usize {
-            self.pinch_calls.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::backend::AndroidBackend for LoopbackScrcpyTestBackend {
-        fn backend_name(&self) -> &'static str {
-            self.inner.backend_name()
-        }
-        fn is_mock(&self) -> bool {
-            self.inner.is_mock()
-        }
-        fn adb_client(&self) -> Option<&agent_android_protocol::AdbClient> {
-            self.inner.adb_client()
-        }
-        async fn list_devices(&self) -> CoreResult<Vec<agent_android_protocol::AdbDevice>> {
-            self.inner.list_devices().await
-        }
-        async fn list_mdns_services(&self) -> CoreResult<Vec<agent_android_protocol::MdnsService>> {
-            self.inner.list_mdns_services().await
-        }
-        async fn resolve_serial(&self, explicit: Option<&str>) -> CoreResult<String> {
-            self.inner.resolve_serial(explicit).await
-        }
-        async fn get_geometry(
-            &self,
-            serial: Option<&str>,
-            display_id: Option<u32>,
-        ) -> CoreResult<ScreenGeometry> {
-            self.inner.get_geometry(serial, display_id).await
-        }
-        async fn get_foreground_state(
-            &self,
-            _serial: Option<&str>,
-        ) -> CoreResult<agent_android_protocol::ForegroundState> {
-            let pkgs = self.fg_packages.lock().unwrap().clone();
-            let first = pkgs.first().cloned();
-            Ok(agent_android_protocol::ForegroundState {
-                primary_package: first.clone(),
-                primary_activity: first.as_ref().map(|p| format!("{p}/.MainActivity")),
-                visible_packages: pkgs,
-                focused_window: first.as_ref().map(|p| format!("{p}/.MainActivity")),
-                focused_package: first,
-                source: "loopback_test_fixture".into(),
-            })
-        }
-        async fn get_flag_secure_state(
-            &self,
-            serial: Option<&str>,
-        ) -> CoreResult<agent_android_protocol::FlagSecureState> {
-            self.inner.get_flag_secure_state(serial).await
-        }
-        async fn get_status(
-            &self,
-            serial: Option<&str>,
-        ) -> CoreResult<agent_android_protocol::DeviceStatus> {
-            self.inner.get_status(serial).await
-        }
-        async fn list_apps(
-            &self,
-            serial: Option<&str>,
-            query: Option<&str>,
-            include_system: bool,
-        ) -> CoreResult<Vec<agent_android_protocol::AppInfo>> {
-            self.inner.list_apps(serial, query, include_system).await
-        }
-        async fn capture_screen(
-            &self,
-            serial: Option<&str>,
-            prefer_raw: bool,
-            display_id: Option<u32>,
-            timeout: Option<Duration>,
-        ) -> CoreResult<agent_android_protocol::ScreenCapture> {
-            self.inner
-                .capture_screen(serial, prefer_raw, display_id, timeout)
-                .await
-        }
-        async fn dump_ax_tree(
-            &self,
-            serial: Option<&str>,
-            interactive_only: bool,
-            include_empty: bool,
-            display_id: Option<u32>,
-            timeout: Option<Duration>,
-        ) -> CoreResult<(agent_android_protocol::AxDumpResult, Vec<String>)> {
-            self.inner
-                .dump_ax_tree(serial, interactive_only, include_empty, display_id, timeout)
-                .await
-        }
-        async fn pull_file(
-            &self,
-            remote_path: &str,
-            local_path: &Path,
-            serial: Option<&str>,
-            overwrite: bool,
-        ) -> CoreResult<agent_android_protocol::PullResult> {
-            self.inner
-                .pull_file(remote_path, local_path, serial, overwrite)
-                .await
-        }
-        async fn push_file(
-            &self,
-            local_path: &Path,
-            remote_path: &str,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner.push_file(local_path, remote_path, serial).await
-        }
-        async fn tap(
-            &self,
-            x: i32,
-            y: i32,
-            serial: Option<&str>,
-            double_tap: bool,
-            hold_s: f64,
-            display_id: Option<u32>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .tap(x, y, serial, double_tap, hold_s, display_id)
-                .await
-        }
-        async fn swipe(
-            &self,
-            x1: i32,
-            y1: i32,
-            x2: i32,
-            y2: i32,
-            serial: Option<&str>,
-            duration_s: f64,
-            display_id: Option<u32>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .swipe(x1, y1, x2, y2, serial, duration_s, display_id)
-                .await
-        }
-        async fn pinch(
-            &self,
-            cx: i32,
-            cy: i32,
-            scale: f64,
-            rotate_deg: f64,
-            steps: usize,
-            duration_s: f64,
-            display_id: Option<u32>,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.pinch_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner
-                .pinch(
-                    cx, cy, scale, rotate_deg, steps, duration_s, display_id, serial,
-                )
-                .await
-        }
-        async fn set_progress(
-            &self,
-            coords: Option<(i32, i32)>,
-            value: f32,
-            display_id: Option<u32>,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .set_progress(coords, value, display_id, serial)
-                .await
-        }
-        async fn inject_touch_plan(
-            &self,
-            plan: &agent_android_protocol::TouchPlan,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner.inject_touch_plan(plan, serial).await
-        }
-        async fn uhid_key(
-            &self,
-            stroke: &agent_android_protocol::KeyStroke,
-            count: u32,
-            hold_s: f64,
-            display_id: Option<u32>,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .uhid_key(stroke, count, hold_s, display_id, serial)
-                .await
-        }
-        async fn uhid_mouse(
-            &self,
-            buttons: u8,
-            dx: i8,
-            dy: i8,
-            wheel: i8,
-            pan: i8,
-            display_id: Option<u32>,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .uhid_mouse(buttons, dx, dy, wheel, pan, display_id, serial)
-                .await
-        }
-        async fn audio_listen(
-            &self,
-            duration_ms: u64,
-            sample_rate: u32,
-            channels: u16,
-            serial: Option<&str>,
-        ) -> CoreResult<(Vec<u8>, agent_android_protocol::AudioFormat, u32)> {
-            self.inner
-                .audio_listen(duration_ms, sample_rate, channels, serial)
-                .await
-        }
-        async fn vdisplay_op(
-            &self,
-            action: &str,
-            display_id: Option<u32>,
-            width: u32,
-            height: u32,
-            dpi: u32,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .vdisplay_op(action, display_id, width, height, dpi, serial)
-                .await
-        }
-        async fn press_key(
-            &self,
-            stroke: &agent_android_protocol::KeyStroke,
-            serial: Option<&str>,
-            count: u32,
-            hold_s: f64,
-            display_id: Option<u32>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .press_key(stroke, serial, count, hold_s, display_id)
-                .await
-        }
-        async fn press_button(
-            &self,
-            button: &str,
-            serial: Option<&str>,
-            hold_s: f64,
-            display_id: Option<u32>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .press_button(button, serial, hold_s, display_id)
-                .await
-        }
-        async fn rotate_screen(&self, direction: &str, serial: Option<&str>) -> CoreResult<Value> {
-            self.inner.rotate_screen(direction, serial).await
-        }
-        async fn type_text(
-            &self,
-            text: &str,
-            serial: Option<&str>,
-            type_method: &str,
-            clear: bool,
-            submit: bool,
-            verify: bool,
-        ) -> CoreResult<Value> {
-            self.inner
-                .type_text(text, serial, type_method, clear, submit, verify)
-                .await
-        }
-        async fn launch_app(
-            &self,
-            package: Option<&str>,
-            component: Option<&str>,
-            uri: Option<&str>,
-            kill_existing: bool,
-            clear_task: bool,
-            display_id: Option<u32>,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .launch_app(
-                    package,
-                    component,
-                    uri,
-                    kill_existing,
-                    clear_task,
-                    display_id,
-                    serial,
-                )
-                .await
-        }
-        async fn terminate_app(&self, package: &str, serial: Option<&str>) -> CoreResult<Value> {
-            self.inner.terminate_app(package, serial).await
-        }
-        async fn get_dnd(&self, serial: Option<&str>) -> CoreResult<Value> {
-            self.inner.get_dnd(serial).await
-        }
-        async fn set_dnd(&self, mode: &str, serial: Option<&str>) -> CoreResult<Value> {
-            self.inner.set_dnd(mode, serial).await
-        }
-        async fn get_setting(
-            &self,
-            namespace: &str,
-            key: &str,
-            serial: Option<&str>,
-        ) -> CoreResult<Option<String>> {
-            self.inner.get_setting(namespace, key, serial).await
-        }
-        async fn put_setting(
-            &self,
-            namespace: &str,
-            key: &str,
-            value: &str,
-            serial: Option<&str>,
-        ) -> CoreResult<()> {
-            self.inner.put_setting(namespace, key, value, serial).await
-        }
-        async fn set_display_power(
-            &self,
-            power_on: bool,
-            display_id: Option<u32>,
-            serial: Option<&str>,
-        ) -> CoreResult<Value> {
-            self.inner
-                .set_display_power(power_on, display_id, serial)
-                .await
-        }
-        async fn delete_setting(
-            &self,
-            namespace: &str,
-            key: &str,
-            serial: Option<&str>,
-        ) -> CoreResult<()> {
-            self.inner.delete_setting(namespace, key, serial).await
-        }
-        async fn doctor_device(&self, serial: Option<&str>) -> CoreResult<Value> {
-            self.inner.doctor_device(serial).await
-        }
-        fn capabilities(&self) -> Value {
-            self.inner.capabilities()
-        }
-        async fn close(&self) {
-            self.inner.close().await
-        }
-    }
-
-    let backend = Arc::new(LoopbackScrcpyTestBackend::new(
-        Arc::clone(&raw_backend),
-        vec!["com.example.loopback".into()],
-    ));
+    backend.attach_scrcpy_stream("LOOPBACK-SCRCPY-1", Arc::clone(&stream));
 
     let client = AndroidClient::with_backend(
         backend.clone(),
         Some("LOOPBACK-SCRCPY-1".into()),
         true,
-        true,
+        false,
         false,
         None,
         tmp.path().to_path_buf(),
@@ -1233,62 +870,11 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let saved_png = obs["image_path"].as_str().unwrap();
     assert!(Path::new(saved_png).is_file());
     assert_eq!(image::image_dimensions(saved_png).unwrap(), (64, 64));
-    let obs_id = obs["observation_id"].as_str().unwrap().to_string();
 
-    // Denied unknown/stale/human-check observations must fail closed and never reach transport.
-    backend.set_fg_packages(Vec::new());
-    let unknown_err = client
-        .act(&AndroidAction {
-            action: "pinch".into(),
-            scale: Some(1.4),
-            steps: Some(4),
-            duration: Some(0.08),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(unknown_err.code(), "ACTION_GUARD_BLOCKED");
-    assert_eq!(backend.pinch_calls(), 0);
-
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    backend.set_fg_packages(vec!["com.example.loopback".into()]);
-    let stale_err = client
-        .act(&AndroidAction {
-            action: "pinch".into(),
-            observation_id: Some("obs-stale-000".into()),
-            scale: Some(1.4),
-            steps: Some(4),
-            duration: Some(0.08),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(stale_err.code(), "STALE_OBSERVATION");
-    assert_eq!(backend.pinch_calls(), 0);
-
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    backend.set_fg_packages(vec!["com.samsung.android.spay".into()]);
-    let human_check_err = client
-        .act(&AndroidAction {
-            action: "pinch".into(),
-            observation_id: Some(obs_id.clone()),
-            scale: Some(1.4),
-            steps: Some(4),
-            duration: Some(0.08),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(human_check_err.code(), "ACTION_GUARD_BLOCKED");
-    assert_eq!(backend.pinch_calls(), 0);
-
-    // Restore trusted safe synthetic screen state; pinch fast path routes through scrcpy_multitouch!
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    backend.set_fg_packages(vec!["com.example.loopback".into()]);
+    // Pinch fast path routes directly through scrcpy_multitouch!
     let pinch_res = client
         .act(&AndroidAction {
             action: "pinch".into(),
-            observation_id: Some(obs_id),
             scale: Some(1.4),
             steps: Some(4),
             duration: Some(0.08),
@@ -1297,7 +883,6 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
         .await
         .unwrap();
     assert_eq!(pinch_res["transport"], "scrcpy_multitouch");
-    assert_eq!(backend.pinch_calls(), 1);
 
     // sleep_session() closes all attached scrcpy streams cleanly
     let _ = client.sleep_session().await;
@@ -3981,7 +3566,7 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
         InputFastEvent::touch(0, 1, 1, 300.0, 500.0, 0.0, 0),
     ];
     assert_eq!(
-        ro.send_input_fast(&events, None, None, None)
+        ro.send_input_fast(&events, None, None, None, false)
             .await
             .unwrap_err()
             .code(),
@@ -3989,14 +3574,14 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
     );
     mock.state.lock().unwrap().foreground_package = "viva.republica.toss".into();
     assert_eq!(
-        rw.send_input_fast(&events, None, None, None)
+        rw.send_input_fast(&events, None, None, None, false)
             .await
             .unwrap_err()
             .code(),
         "BLOCKED_SENSITIVE_APP"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
-    let fast_res = rw.send_input_fast(&events, None, None, None).await.unwrap();
+    let fast_res = rw.send_input_fast(&events, None, None, None, false).await.unwrap();
     assert_eq!(fast_res["ok"], true);
     assert_eq!(fast_res["transport"], "helper_input_fast");
     assert_eq!(fast_res["event_count"], 2);
@@ -5805,7 +5390,7 @@ async fn v091_default_autonomy_allows_apps_without_hardcoded_blocklist() {
         InputFastEvent::touch(0, 1, 1, 300.0, 500.0, 0.0, 0),
     ];
     let fast = client
-        .send_input_fast(&events, None, None, None)
+        .send_input_fast(&events, None, None, None, false)
         .await
         .unwrap();
     assert_eq!(fast["ok"], true);

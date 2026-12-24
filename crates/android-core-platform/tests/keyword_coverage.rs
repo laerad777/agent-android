@@ -313,6 +313,11 @@ fn restores_finance_and_authenticator_packages() {
         "com.epost.psf.sdsi",
         "com.epost.psf.ss",
         "com.epost.insu",
+        "com.samsung.android.samsungpass",
+        "com.sktelecom.tauth.pass",
+        "com.example.mypasswallet",
+        "com.example.flashcardpay",
+        "com.passenger.bank",
     ] {
         assert!(
             evaluate_screen_safety(package, "", &[]).is_halted(),
@@ -326,10 +331,52 @@ fn restores_finance_and_authenticator_packages() {
         "kr.go.epost.app.findZip",
         "kr.go.epost.postok",
         "kr.go.epost.mobile.app",
+        "com.example.flashcards",
+        "com.passenger.app",
+        "com.example.compass",
+        "com.example.passportphoto",
+        "com.example.scorecard",
+        "com.example.cardiotrainer",
     ] {
         assert!(
             evaluate_screen_safety(package, "", &[]).is_allowed(),
             "{package}"
         );
     }
+}
+
+#[test]
+fn registering_money_and_proving_identity_halt_but_looking_them_up_does_not() {
+    assert_kind(
+        &["Add card", "Add new card", "Add credit card", "btn_add_card", "포인트 충전", "포인트 충전하기", "상품권 등록", "상품권 등록하기"],
+        SensitiveKind::Payment,
+    );
+    assert_kind(&["Verify your identity", "Verify identity", "Confirm your identity"], SensitiveKind::Otp);
+    for label in [
+        "포인트 충전 내역",
+        "포인트 충전 안내",
+        "포인트 내역",
+        "상품권 등록 내역",
+        "상품권 등록 방법",
+        "상품권",
+        "충전 중",
+        "무선 충전",
+        "Add a card",
+        "Add to list",
+        "Card view",
+        // Shown on order pages too. The button that uses it says 결제, 주문 or 입금.
+        "가상계좌",
+        "가상계좌 번호",
+    ] {
+        assert!(verdict(label).is_allowed(), "{label}: {:?}", verdict(label));
+    }
+}
+
+#[test]
+fn using_encryption_is_not_a_password() {
+    assert!(verdict("암호화 사용").is_allowed());
+    assert_kind(
+        &["암호화 사용 안 함", "암호화 사용 중지", "암호 화면", "암호 사용", "암호", "암호화 사용 암호 입력"],
+        SensitiveKind::Credential,
+    );
 }

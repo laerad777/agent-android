@@ -136,7 +136,10 @@ impl AxBounds {
     }
 
     pub fn center(&self) -> (i32, i32) {
-        (self.x + self.width / 2, self.y + self.height / 2)
+        (
+            self.x.saturating_add(self.width / 2),
+            self.y.saturating_add(self.height / 2),
+        )
     }
 
     pub fn area(&self) -> i64 {
@@ -144,10 +147,10 @@ impl AxBounds {
     }
 
     pub fn contains(&self, other: &Self, tolerance: i32) -> bool {
-        other.x >= self.x - tolerance
-            && other.y >= self.y - tolerance
-            && other.x2() <= self.x2() + tolerance
-            && other.y2() <= self.y2() + tolerance
+        other.x >= self.x.saturating_sub(tolerance)
+            && other.y >= self.y.saturating_sub(tolerance)
+            && other.x2() <= self.x2().saturating_add(tolerance)
+            && other.y2() <= self.y2().saturating_add(tolerance)
     }
 
     /// Half-open point containment test (`x <= px < x2`, `y <= py < y2`).
@@ -172,7 +175,7 @@ impl AxBounds {
         if ix2 <= ix1 || iy2 <= iy1 {
             return 0.0;
         }
-        let inter = i64::from(ix2 - ix1) * i64::from(iy2 - iy1);
+        let inter = (i64::from(ix2) - i64::from(ix1)) * (i64::from(iy2) - i64::from(iy1));
         let union = self.area() + other.area() - inter;
         if union > 0 {
             inter as f64 / union as f64
