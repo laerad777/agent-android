@@ -1135,7 +1135,8 @@ async fn wave2_ime_occlusion_vdisplay_geometry_privacy_scroll_stagnation_and_hel
     assert_eq!(vd_tap["x"], 360);
     assert_eq!(vd_tap["y"], 640);
 
-    // 3. P0-CO-14: VirtualDisplay swipe skips Display 0 IME dismissal; raw tap inside ime_bounds -> IME_OCCLUDED_TARGET
+    // 3. A swipe on another display closes the keyboard on that display, then goes. A raw tap
+    // inside the keyboard is still refused.
     mock.state.lock().unwrap().keyboard_shown = true;
     mock.state.lock().unwrap().ime_bounds = Some(AxBounds::new(0, 1500, 1080, 900));
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1148,9 +1149,13 @@ async fn wave2_ime_occlusion_vdisplay_geometry_privacy_scroll_stagnation_and_hel
         })
         .await
         .unwrap();
-    assert_eq!(vd_sw["ime_dismissed"], false);
-    assert!(mock.state.lock().unwrap().keyboard_shown);
+    assert_eq!(vd_sw["ime_dismissed"], true);
+    assert_eq!(vd_sw["display_id"], 2);
+    assert!(!mock.state.lock().unwrap().keyboard_shown);
 
+    // The swipe closed the keyboard. Put it back, so a tap inside it is still refused.
+    mock.state.lock().unwrap().keyboard_shown = true;
+    mock.state.lock().unwrap().ime_bounds = Some(AxBounds::new(0, 1500, 1080, 900));
     let _ = client.observe(&ObserveOptions::default()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     let occ_err = client
@@ -5595,26 +5600,15 @@ async fn v081_end_to_end_wiring_approval_mode_visual_ground_reactive_dag_otg_liv
     let bare_err = broker_client.act(&risky_act).await.unwrap_err();
     assert_eq!(bare_err.code(), "APPROVAL_RECEIPT_REQUIRED");
 
-    // Issue a real cryptographic single-use ApprovalReceipt via human card decision
-    let mut base_for_digest = risky_act.clone();
-    base_for_digest.confirm_risky = false;
-    base_for_digest.approval_token = None;
-    base_for_digest.approval_receipt = None;
-    let args_val = serde_json::to_value(&base_for_digest).unwrap();
-    let card = broker_client.approval_broker().request_approval(
-        "",
-        crate::MOCK_DEVICE_SERIAL,
-        "",
-        "tap",
-        &args_val,
-        "Approve Confirm purchase",
-        Some(60),
-        false,
-    );
+    // The card the ask above opened already carries the screen it judged.
+    let card_id = bare_err.to_json_envelope()["details"]["card_id"]
+        .as_str()
+        .expect("card_id")
+        .to_string();
     broker_client
         .approval_broker()
         .decide(
-            &card.card_id,
+            &card_id,
             crate::ApprovalDecisionKind::AllowOnce,
             "operator_cli",
             None,
@@ -5622,10 +5616,9 @@ async fn v081_end_to_end_wiring_approval_mode_visual_ground_reactive_dag_otg_liv
         .unwrap();
     let receipt = broker_client
         .approval_broker()
-        .issue_receipt_for_card(&card.card_id, "com.android.settings", 0)
+        .issue_receipt_for_card(&card_id, "com.android.settings", 0)
         .unwrap();
     let mut act_with_receipt = risky_act.clone();
-    act_with_receipt.confirm_risky = false;
     act_with_receipt.approval_receipt = Some(receipt);
     let ok_receipt = broker_client.act(&act_with_receipt).await.unwrap();
     assert_eq!(ok_receipt["ok"], true);

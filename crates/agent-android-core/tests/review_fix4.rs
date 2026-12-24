@@ -1891,6 +1891,32 @@ async fn keys_mouse_and_touch_plans_are_judged_alike_on_both_reads() {
     }
 }
 
+/// A sideways swipe on another display closes the keyboard there first, so what is behind it is
+/// judged and nothing is sent over it.
+#[tokio::test]
+async fn a_swipe_on_another_display_is_judged_behind_its_keyboard() {
+    let device = Device::new();
+    device.show(&text("Welcome", 500));
+    cover(
+        &device,
+        ReadAgain::Keyboard,
+        &text("Welcome", 500),
+        &button("Factory reset", WIDE),
+    );
+    let value = json!({"action": "swipe", "x": 100, "y": 950, "x2": 1000, "y2": 950, "display_id": 3});
+    let got = device.act(value).await;
+    assert_eq!(got.err().as_deref(), Some("IRREVERSIBLE_ACTION_BLOCKED"));
+    let log = device.backend.state.lock().unwrap().action_log.clone();
+    assert!(
+        log.iter().all(|sent| sent.get("x1").is_none()),
+        "the swipe was sent: {log:?}"
+    );
+    assert!(
+        log.iter().any(|sent| sent["display_id"] == 3),
+        "the keyboard was not closed on that display: {log:?}"
+    );
+}
+
 /// A swipe over a keyboard is judged by what is there once the keyboard is closed.
 #[tokio::test]
 async fn a_swipe_is_judged_by_the_screen_behind_the_keyboard() {

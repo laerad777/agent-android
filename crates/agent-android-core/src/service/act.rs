@@ -3431,18 +3431,14 @@ impl AndroidClient {
         Ok(None)
     }
 
-    /// Dismiss the soft keyboard ONLY on display 0 (skipping when `display_id.is_some()` so
-    /// VirtualDisplay gestures never leak `BACK` onto Display 0). Tries `KEYCODE_ESCAPE` (111)
-    /// first with a 100ms check before falling back to `KEYCODE_BACK`.
+    /// Dismiss the soft keyboard on the display the gesture is on, so the screen behind it is what
+    /// gets judged. A gesture that names no display is on the main one. Tries `KEYCODE_ESCAPE`
+    /// (111) first with a 100ms check before falling back to `KEYCODE_BACK`, both on that display.
     pub(super) async fn dismiss_keyboard_if_shown(
         &self,
         serial: Option<&str>,
         display_id: Option<u32>,
     ) -> bool {
-        // Never leak display-0 IME dismissal during VirtualDisplay actions!
-        if display_id.is_some() {
-            return false;
-        }
         let shown = self
             .backend
             .is_keyboard_shown(serial)
@@ -3459,7 +3455,7 @@ impl AndroidClient {
         };
         if self
             .backend
-            .press_key(&esc, serial, 1, 0.03, None)
+            .press_key(&esc, serial, 1, 0.03, display_id)
             .await
             .is_ok()
         {
@@ -3477,7 +3473,7 @@ impl AndroidClient {
         }
         if self
             .backend
-            .press_button("back", serial, 0.04, None)
+            .press_button("back", serial, 0.04, display_id)
             .await
             .is_err()
         {
