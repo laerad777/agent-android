@@ -607,13 +607,22 @@ async fn digits_on_a_code_screen_need_approval_and_amounts_do_not() {
         ] {
             refused(&screen, value, heading).await;
         }
-        // One approval types the whole code.
-        act(
-            &screen,
-            json!({"action": "type_text", "text": "123456", "confirm_risky": true}),
-        )
-        .await
-        .unwrap();
+        // Approved digits are typing, not presses: a whole code arrives, one key at a time too.
+        let steps: Vec<Value> = (8..14)
+            .flat_map(|key| {
+                [
+                    json!({"action": "sleep", "duration": 0.06}),
+                    json!({"action": "press_key", "key": key.to_string(), "confirm_risky": true}),
+                ]
+            })
+            .collect();
+        tick().await;
+        screen
+            .client
+            .batch(&steps, None, false, false, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(injected(&screen), 6, "{heading}");
     }
     allowed(
         &entry("이체 금액"),

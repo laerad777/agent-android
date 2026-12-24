@@ -20,7 +20,9 @@
 //!
 //! An activation needs approval when the control's own label or id is risky, or when the screen is
 //! a payment, transfer, sign-in or destructive one, or cannot be read at all. On such a screen one
-//! request presses once, and the same control is pressed at most twice in a row.
+//! request presses once, and the same control is pressed at most twice in a row. Digits on a code
+//! screen need approval too but are typing, not presses: they are not counted, so that an approved
+//! amount or code arrives whole.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -87,8 +89,8 @@ pub(crate) enum PressAt {
     Focus,
     /// SPACE typed among other text: it presses only outside a text field.
     Space,
-    /// Digits, which a code entry screen may act on by itself. Carries what was typed, hashed.
-    Digits(u64),
+    /// Digits, which a code entry screen may act on by itself.
+    Digits,
     /// A mouse button, wherever the pointer is.
     Pointer,
     /// A verb this gate does not know.
@@ -328,11 +330,8 @@ fn rests(from: (i32, i32), to: (i32, i32), hold_ms: f64, duration: f64) -> bool 
 
 /// Text holding digits and no letters: an amount, a passcode, a one-time code.
 fn digits(text: &str) -> Option<PressAt> {
-    (text.chars().any(char::is_numeric) && !text.chars().any(char::is_alphabetic)).then(|| {
-        let mut state = DefaultHasher::new();
-        text.hash(&mut state);
-        PressAt::Digits(state.finish())
-    })
+    (text.chars().any(char::is_numeric) && !text.chars().any(char::is_alphabetic))
+        .then_some(PressAt::Digits)
 }
 
 /// Keys typed by `text`, followed by the IME action `submit` when there is one.
@@ -375,7 +374,7 @@ pub(crate) fn keycode_presses(presses: &mut Vec<PressAt>, keycode: i32) {
     if crate::service::is_press_keycode(keycode) {
         presses.push(PressAt::Focus);
     } else if let 7..=16 | 144..=153 = keycode {
-        presses.extend(digits(&(keycode % 137 - 7).to_string()));
+        presses.push(PressAt::Digits);
     }
 }
 
@@ -389,17 +388,9 @@ pub(crate) fn input_fast_presses(events: &[InputFastEvent]) -> Vec<PressAt> {
     };
     let at = |e: &InputFastEvent| (e.x.round() as i32, e.y.round() as i32);
     let mut presses = Vec::new();
-    let mut typed = String::new();
     for (i, down) in events.iter().enumerate().filter(|(_, e)| is_down(e)) {
         match down.kind {
-            INPUT_FAST_KIND_KEY => {
-                let mut key = Vec::new();
-                keycode_presses(&mut key, down.pointer_id);
-                match key.first() {
-                    Some(PressAt::Digits(_)) => typed.push_str(&(down.pointer_id % 137 - 7).to_string()),
-                    _ => presses.append(&mut key),
-                }
-            }
+            INPUT_FAST_KIND_KEY => keycode_presses(&mut presses, down.pointer_id),
             INPUT_FAST_KIND_TOUCH => {
                 let same_finger = |e: &&InputFastEvent| {
                     (e.kind, e.display_id, e.pointer_id)
@@ -422,7 +413,6 @@ pub(crate) fn input_fast_presses(events: &[InputFastEvent]) -> Vec<PressAt> {
             _ => presses.push(PressAt::Unknown),
         }
     }
-    presses.extend(digits(&typed));
     presses
 }
 
@@ -912,7 +902,7 @@ fn takes_drag(node: &AxNode) -> bool {
 /// The control a press lands on: `None` outside when the press does nothing to the screen (a
 /// scroll, a search, a tap that only focuses a field), `Some(None)` when nobody can tell which
 /// it is.
-fn effect(nodes: &[AxNode], press: PressAt, height: i32, code: bool) -> Option<Option<u64>> {
+fn effect(nodes: &[AxNode], press: PressAt, height: i32) -> Option<Option<u64>> {
     let focused = || nodes.iter().find(|n| n.focused);
     match press {
         PressAt::Touch { from, to, held } | PressAt::SecondFinger { from, to, held } => {
@@ -945,12 +935,8 @@ fn effect(nodes: &[AxNode], press: PressAt, height: i32, code: bool) -> Option<O
         PressAt::Space => focused()
             .filter(|n| !is_text_input_node(n))
             .map(|n| Some(control_id(n))),
-        // Typing one digit after another is no repeat of one press.
-        PressAt::Digits(typed) => {
-            let focus = focused();
-            (code && !focus.is_some_and(is_search_field))
-                .then(|| Some(focus.map_or(0, control_id) ^ typed))
-        }
+        // Typing, not a press: see [`typing_risk`].
+        PressAt::Digits => None,
         PressAt::Pointer | PressAt::Unknown => Some(None),
     }
 }
@@ -965,7 +951,7 @@ fn target_risk(nodes: &[AxNode], press: PressAt) -> Option<TapRisk> {
             inspect_untargeted_press_risk(nodes, true)
         }
         PressAt::Pointer | PressAt::Unknown => inspect_untargeted_press_risk(nodes, false),
-        PressAt::Digits(_) => None,
+        PressAt::Digits => None,
     }
 }
 
@@ -986,6 +972,8 @@ pub(crate) enum ScreenPress {
     /// Pressed on a screen that needs nothing extra, with the risk of the control itself.
     Ordinary(Option<TapRisk>),
     Sensitive(SensitivePress),
+    /// Digits and nothing else, on a screen that may act on them: needs approval, counts nowhere.
+    Typing(TapRisk),
 }
 
 impl ScreenPress {
@@ -993,6 +981,7 @@ impl ScreenPress {
         match self {
             Self::Sensitive(press) => Some(&press.risk),
             Self::Ordinary(risk) => risk.as_ref(),
+            Self::Typing(risk) => Some(risk),
             Self::Nothing => None,
         }
     }
@@ -1007,33 +996,49 @@ impl ScreenPress {
     }
 }
 
-/// Presses on a screen nothing could be read from. All of them count but a long scroll. A pinch
-/// counts once: nobody can tell what its fingers are on, and an approval has to be able to send it.
+fn unreadable_risk() -> TapRisk {
+    TapRisk {
+        kind: "screen_unreadable",
+        matched: "nothing on the screen could be read".to_string(),
+        package: None,
+    }
+}
+
+/// Presses on a screen nothing could be read from. All of them count but a long scroll. Without
+/// nodes a tap that only focuses a field cannot be told from a key, so whichever is more counts. A
+/// pinch counts once: nobody can tell what its fingers are on, and an approval has to be able to
+/// send it.
 fn inspect_unread(presses: &[PressAt]) -> ScreenPress {
-    let count = presses
-        .iter()
-        .filter(|press| match **press {
+    let mut touches = 0;
+    let mut keys = 0;
+    for press in presses {
+        match *press {
             PressAt::Touch { from, to, held } => {
                 let dy = from.1.abs_diff(to.1);
-                held || dy <= (UNREAD_HEIGHT / 10).unsigned_abs() || from.0.abs_diff(to.0) >= dy
+                if held
+                    || dy <= (UNREAD_HEIGHT / 10).unsigned_abs()
+                    || from.0.abs_diff(to.0) >= dy
+                {
+                    touches += 1;
+                }
             }
-            PressAt::SecondFinger { .. } => false,
-            _ => true,
-        })
-        .count();
-    if count == 0 {
-        return ScreenPress::Nothing;
+            PressAt::SecondFinger { .. } | PressAt::Digits => {}
+            _ => keys += 1,
+        }
     }
-    ScreenPress::Sensitive(SensitivePress {
-        risk: TapRisk {
-            kind: "screen_unreadable",
-            matched: "nothing on the screen could be read".to_string(),
-            package: None,
-        },
-        screen: 0,
-        target: None,
-        count,
-    })
+    let count = touches.max(keys);
+    if count > 0 {
+        ScreenPress::Sensitive(SensitivePress {
+            risk: unreadable_risk(),
+            screen: 0,
+            target: None,
+            count,
+        })
+    } else if presses.contains(&PressAt::Digits) {
+        ScreenPress::Typing(unreadable_risk())
+    } else {
+        ScreenPress::Nothing
+    }
 }
 
 pub(crate) fn inspect(nodes: &[AxNode], presses: &[PressAt]) -> ScreenPress {
@@ -1045,14 +1050,11 @@ pub(crate) fn inspect(nodes: &[AxNode], presses: &[PressAt]) -> ScreenPress {
     }
     let height = nodes.iter().map(|n| n.bounds.y2()).max().unwrap_or(0);
     let screen = classify_screen(nodes);
-    let code = screen.is_some()
-        && presses.iter().any(|p| matches!(p, PressAt::Digits(_)))
-        && asks_for_code(nodes);
     let mut count = 0;
     let mut target = None;
     let mut risk = None;
     for &press in presses {
-        if let Some(control) = effect(nodes, press, height, code) {
+        if let Some(control) = effect(nodes, press, height) {
             target = if count == 0 || target == control {
                 control
             } else {
@@ -1062,18 +1064,30 @@ pub(crate) fn inspect(nodes: &[AxNode], presses: &[PressAt]) -> ScreenPress {
             risk = risk.or_else(|| target_risk(nodes, press));
         }
     }
-    if count == 0 {
-        return ScreenPress::Nothing;
-    }
     let Some((class, node)) = screen else {
-        return ScreenPress::Ordinary(risk);
+        return if count == 0 {
+            ScreenPress::Nothing
+        } else {
+            ScreenPress::Ordinary(risk)
+        };
     };
+    let screen_risk = || TapRisk {
+        kind: SENSITIVE_SCREEN,
+        matched: class.as_str().to_string(),
+        package: (!node.package.is_empty()).then(|| node.package.clone()),
+    };
+    if count == 0 {
+        let code = presses.contains(&PressAt::Digits)
+            && asks_for_code(nodes)
+            && !nodes.iter().any(|n| n.focused && is_search_field(n));
+        return if code {
+            ScreenPress::Typing(screen_risk())
+        } else {
+            ScreenPress::Nothing
+        };
+    }
     ScreenPress::Sensitive(SensitivePress {
-        risk: risk.unwrap_or_else(|| TapRisk {
-            kind: SENSITIVE_SCREEN,
-            matched: class.as_str().to_string(),
-            package: (!node.package.is_empty()).then(|| node.package.clone()),
-        }),
+        risk: risk.unwrap_or_else(screen_risk),
         screen: screen_id(nodes),
         target,
         count,
@@ -1091,7 +1105,7 @@ impl ScreenPresses {
     /// Count a press that is about to be injected, or refuse it.
     pub(crate) fn admit(&mut self, press: &ScreenPress) -> CoreResult<()> {
         let press = match press {
-            ScreenPress::Nothing => return Ok(()),
+            ScreenPress::Nothing | ScreenPress::Typing(_) => return Ok(()),
             ScreenPress::Ordinary(_) => {
                 self.pressed.clear();
                 return Ok(());
