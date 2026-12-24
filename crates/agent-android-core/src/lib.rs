@@ -53,7 +53,7 @@ pub use approval::{
     ApprovalDecisionKind, ApprovalOutcome, ApprovalReceipt, DEFAULT_APPROVAL_TTL_SECS,
     DEFAULT_PASSKEY_CHALLENGE_TTL_SECS, Es256SignatureVerifier, FailClosedEs256Verifier,
     P256Es256Verifier, PasskeyAssertion, PasskeyChallenge, PasskeyCredential,
-    PasskeyVerificationReceipt, canonical_json_bytes, sha256_canonical_args,
+    PasskeyVerificationReceipt, canonical_json_bytes,
     verify_webauthn_es256_assertion,
 };
 pub use backend::{

@@ -3,7 +3,7 @@
 //!
 //! Design properties:
 //! - Every [`ApprovalCard`] is cryptographically bound to
-//!   `(session_id, device_id, lease_id, tool, sha256_canonical_args)`.
+//!   `(session_id, device_id, lease_id, tool, args_sha256)`.
 //! - Default TTL is 60 seconds; expired pending cards fail closed to [`ApprovalDecisionKind::Deny`].
 //! - [`ApprovalBroker::decide_as_operator`] enforces [`crate::anti_self_approval`] before
 //!   recording a human decision; [`ApprovalBroker::decide`] is an isolated operator/gateway
@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -28,6 +28,7 @@ use crate::anti_self_approval::{
     verify_current_process_not_agent_descendant, verify_current_process_not_agent_descendant_in_dir,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::runtime_paths::write_private_bytes;
 
 /// Default TTL for human approval cards (60 seconds, auto fail-closed `Deny`).
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60;
@@ -37,6 +38,9 @@ pub const DEFAULT_PASSKEY_CHALLENGE_TTL_SECS: u64 = 60;
 
 /// Filename inside `<runtime_dir>` persisting cross-process approval cards (`0600`).
 pub const APPROVALS_FILENAME: &str = "approvals.json";
+
+/// Filename beside it of the key under which typed text is digested (`0600`).
+pub const DIGEST_KEY_FILENAME: &str = "approval_digest.key";
 
 /// WebAuthn authenticatorData User Present (UP) flag bit.
 const WEBAUTHN_FLAG_UP: u8 = 0x01;
@@ -84,13 +88,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Compute lowercase hex SHA-256 digest of canonicalized JSON tool arguments.
-pub fn sha256_canonical_args(args: &Value) -> String {
-    let bytes = canonical_json_bytes(args);
-    let digest = Sha256::digest(&bytes);
-    hex_encode(&digest)
-}
-
 /// Operator decision on a pending [`ApprovalCard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,26 +112,13 @@ pub struct ApprovalBinding {
     pub device_id: String,
     pub lease_id: String,
     pub tool: String,
+    /// HMAC-SHA256 of the canonical arguments under [`ApprovalBroker::keyed_digest`]. The
+    /// arguments hold typed text, which a plain hash would give away to anyone who can guess it.
+    /// The name is that of the persisted field.
     pub args_sha256: String,
 }
 
 impl ApprovalBinding {
-    pub fn new(
-        session_id: impl Into<String>,
-        device_id: impl Into<String>,
-        lease_id: impl Into<String>,
-        tool: impl Into<String>,
-        args: &Value,
-    ) -> Self {
-        Self {
-            session_id: session_id.into(),
-            device_id: device_id.into(),
-            lease_id: lease_id.into(),
-            tool: tool.into(),
-            args_sha256: sha256_canonical_args(args),
-        }
-    }
-
     /// Compute the SHA-256 hex digest over the full binding tuple.
     pub fn compute_digest(&self) -> String {
         let mut hasher = Sha256::new();
@@ -1481,6 +1465,7 @@ pub struct ApprovalBroker {
     verifier: Arc<dyn Es256SignatureVerifier>,
     disk_path: Option<PathBuf>,
     state: StdMutex<BrokerState>,
+    digest_key: OnceLock<[u8; 32]>,
 }
 
 impl Default for ApprovalBroker {
@@ -1498,6 +1483,7 @@ impl ApprovalBroker {
             allowed_origins: Vec::new(),
             verifier: Arc::new(P256Es256Verifier::default()),
             disk_path: None,
+            digest_key: OnceLock::new(),
             state: StdMutex::new(BrokerState::default()),
         }
     }
@@ -1512,6 +1498,52 @@ impl ApprovalBroker {
         }
         self.disk_path = Some(path);
         self
+    }
+
+    /// HMAC-SHA256, under a key only this broker holds, of bytes that may carry typed text.
+    /// Brokers on one runtime directory share the key, so that a card made by one process is
+    /// recognised by the next.
+    pub fn keyed_digest(&self, bytes: &[u8]) -> String {
+        let key = self
+            .digest_key
+            .get_or_init(|| self.shared_digest_key().unwrap_or_else(fresh_random_32));
+        hex_encode(&hmac_sha256(key, &[bytes]))
+    }
+
+    /// The key kept beside the approvals file, made on first use. `None` without a file, or when
+    /// it cannot be kept: then this process has a key of its own.
+    fn shared_digest_key(&self) -> Option<[u8; 32]> {
+        let path = self
+            .disk_path
+            .as_deref()?
+            .with_file_name(DIGEST_KEY_FILENAME);
+        let _gate = self.acquire_disk_gate().ok()?;
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(key) = <[u8; 32]>::try_from(bytes)
+        {
+            return Some(key);
+        }
+        let key = fresh_random_32();
+        write_private_bytes(&path, &key).ok()?;
+        Some(key)
+    }
+
+    /// The binding of one call.
+    pub fn bind(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+    ) -> ApprovalBinding {
+        ApprovalBinding {
+            session_id: session_id.into(),
+            device_id: device_id.into(),
+            lease_id: lease_id.into(),
+            tool: tool.into(),
+            args_sha256: self.keyed_digest(&canonical_json_bytes(args)),
+        }
     }
 
     fn acquire_disk_gate(&self) -> CoreResult<Option<std::fs::File>> {
@@ -1902,7 +1934,7 @@ impl ApprovalBroker {
         let device_s = device_id.into();
         let lease_s = lease_id.into();
         let tool_s = tool.into();
-        let binding = ApprovalBinding::new(
+        let binding = self.bind(
             session_s.clone(),
             device_s.clone(),
             lease_s.clone(),
@@ -1978,7 +2010,7 @@ impl ApprovalBroker {
         requires_passkey: bool,
         now_ms: u64,
     ) -> ApprovalCard {
-        let binding = ApprovalBinding::new(session_id, device_id, lease_id, tool, args);
+        let binding = self.bind(session_id, device_id, lease_id, tool, args);
         let binding_digest = binding.compute_digest();
         let card_id = uuid::Uuid::new_v4().to_string();
         let ttl = ttl_secs.unwrap_or(self.default_ttl_secs).max(1);
@@ -2189,7 +2221,7 @@ impl ApprovalBroker {
     }
 
     /// Single-use consumption verifying the full cryptographic binding
-    /// `(session_id, device_id, lease_id, tool, sha256_canonical_args)`.
+    /// `(session_id, device_id, lease_id, tool, args_sha256)`.
     ///
     /// Expired pending cards automatically transition to `Expired` with `Deny`.
     #[allow(clippy::too_many_arguments)]
@@ -2224,7 +2256,7 @@ impl ApprovalBroker {
         args: &Value,
         now_ms: u64,
     ) -> CoreResult<ApprovalOutcome> {
-        let expected_binding = ApprovalBinding::new(session_id, device_id, lease_id, tool, args);
+        let expected_binding = self.bind(session_id, device_id, lease_id, tool, args);
         let expected_digest = expected_binding.compute_digest();
 
         let _gate = self.acquire_disk_gate()?;
@@ -2319,7 +2351,7 @@ impl ApprovalBroker {
     }
 
     /// Consume a single-use `approval_token` issued by [`Self::decide`], verifying the full
-    /// cryptographic binding `(session_id, device_id, lease_id, tool, sha256_canonical_args)`.
+    /// cryptographic binding `(session_id, device_id, lease_id, tool, args_sha256)`.
     #[allow(clippy::too_many_arguments)]
     pub fn consume_token(
         &self,
@@ -2990,9 +3022,9 @@ mod tests {
     fn canonical_args_digest_is_key_order_invariant() {
         let a = json!({"b": 2, "a": {"y": true, "x": [1, 2]}});
         let b = json!({"a": {"x": [1, 2], "y": true}, "b": 2});
-        assert_eq!(sha256_canonical_args(&a), sha256_canonical_args(&b));
+        assert_eq!(canonical_json_bytes(&a), canonical_json_bytes(&b));
         let c = json!({"a": {"x": [2, 1], "y": true}, "b": 2});
-        assert_ne!(sha256_canonical_args(&a), sha256_canonical_args(&c));
+        assert_ne!(canonical_json_bytes(&a), canonical_json_bytes(&c));
     }
 
     #[test]
@@ -4026,7 +4058,7 @@ mod tests {
             .unwrap();
         let other_args = json!({"x": 999});
         let other_digest = approval_action_digest(
-            &ApprovalBinding::new("sess-r", "dev-r", "lease-r", "tap", &other_args),
+            &broker.bind("sess-r", "dev-r", "lease-r", "tap", &other_args),
             "com.example.chat",
         );
         assert_eq!(

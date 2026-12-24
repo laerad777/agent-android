@@ -194,7 +194,11 @@ impl AndroidClient {
 
         // Atomic `request_id` reservation guard (`InFlight` -> `Done` | `UnknownRecorded`;
         // released ONLY on `Outcome::NotSent`, panic-safe & cancellation-safe via Drop).
-        let args_sha256 = hash_action_args(req);
+        // Typed text is among the arguments and the digest goes to disk: keyed, and made only
+        // for a request that is remembered.
+        let args_sha256 = req.request_id.as_ref().map_or_else(String::new, |_| {
+            self.approval_broker.keyed_digest(&hashed_action_args(req))
+        });
         let reserved_req_id = self
             .policy
             .reserve_request_id(req.request_id.as_deref(), &args_sha256)?;
@@ -996,9 +1000,9 @@ impl AndroidClient {
             let expected_pkg = target_package
                 .or_else(|| effective_fg_pkgs.first().map(String::as_str))
                 .unwrap_or("");
-            let binding = crate::approval::ApprovalBinding::new(
-                sess_id, &dev_id, &lease_id, &act_name, &args_val,
-            );
+            let binding = self
+                .approval_broker
+                .bind(sess_id, &dev_id, &lease_id, &act_name, &args_val);
             let expected_action_digest =
                 crate::approval::approval_action_digest(&binding, expected_pkg);
             let current_epoch = req
@@ -3139,18 +3143,14 @@ fn launch_target(req: &AndroidAction) -> CoreResult<Option<String>> {
 /// raw typed text / secret payloads never enter an unzeroized `serde_json::Value`.
 fn sanitized_audit_params(req: &AndroidAction) -> Value {
     let mut clean = req.clone();
-    let text_len = clean.text.take().map(|raw| {
-        let len = raw.chars().count();
-        drop(ZeroizingSecret::new(raw));
-        len
-    });
+    // Not even the length of typed text is recorded.
+    let typed = clean.text.take().map(|raw| drop(ZeroizingSecret::new(raw)));
     clean.approval_token = None;
     clean.approval_receipt = None;
     clean.session_key = None;
     let mut val = serde_json::to_value(&clean).unwrap_or(Value::Null);
-    if let (Some(len), Some(obj)) = (text_len, val.as_object_mut()) {
+    if let (Some(()), Some(obj)) = (typed, val.as_object_mut()) {
         obj.insert("text".into(), Value::String("<REDACTED>".into()));
-        obj.insert("text_len".into(), Value::Number(len.into()));
     }
     val
 }

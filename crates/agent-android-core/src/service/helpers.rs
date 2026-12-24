@@ -236,15 +236,12 @@ pub(super) fn check_dangerous_key_or_messenger_submit(
     None
 }
 
-pub(super) fn hash_action_args(req: &AndroidAction) -> String {
+pub(super) fn hashed_action_args(req: &AndroidAction) -> Vec<u8> {
     let mut val = serde_json::to_value(req).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
         obj.remove("request_id");
     }
-    let bytes = serde_json::to_vec(&val).unwrap_or_default();
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    format!("{:x}", h.finalize())
+    serde_json::to_vec(&val).unwrap_or_default()
 }
 
 pub(super) fn point_in_ax_bounds(x: i32, y: i32, b: AxBounds) -> bool {
@@ -571,8 +568,8 @@ pub(super) fn summarize_action_args(req: &AndroidAction) -> String {
     if let Some(ref dir) = req.direction {
         parts.push(format!("dir={dir}"));
     }
-    if let Some(ref text) = req.text {
-        parts.push(format!("text_len={}", text.chars().count()));
+    if req.text.is_some() {
+        parts.push("text=1".into());
     }
     if let Some(ref key) = req.key {
         parts.push(format!("key={key}"));

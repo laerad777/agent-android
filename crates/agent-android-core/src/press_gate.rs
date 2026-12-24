@@ -9,7 +9,7 @@
 //! | `tap`, `double_tap`, `long_press`, `set_slider` | what is at the point |
 //! | `fill` | what is at the point, then as typed text |
 //! | `swipe`, `drag`, `scroll`, `pinch`, `multi_touch`, `input_fast` touches | per finger, see below |
-//! | `press_key`, `uhid_key`, `type_text`, key events | the focused control (ENTER and twins, SPACE outside a field); digits on a code screen |
+//! | `press_key`, `uhid_key`, `type_text`, key events | the focused control (ENTER and twins, SPACE outside a field), something unknown once TAB or an arrow moved the focus; digits on a code screen |
 //! | `uhid_mouse`, OTG mouse | with a button, whatever the pointer is on; wheel and pan, the fallback finger |
 //! | `home`, `back`, `press_button`, `rotate` and the other [`VERBS`] marked `Nothing` | nothing |
 //! | any verb not listed | something unknown |
@@ -23,6 +23,12 @@
 //! request presses once, and the same control is pressed at most twice in a row. Digits on a code
 //! screen need approval too but are typing, not presses: they are not counted, so that an approved
 //! amount or code arrives whole.
+//!
+//! What a screen's own title or question says ([`stated_class`]) holds whatever the screen offers:
+//! every activation on it needs approval unless it is known to commit nothing (a tab, a back,
+//! close, menu or search button, the focusing of a text field, a scroll taken over by a container
+//! of the control). Only weaker evidence (control wording, resource ids, titles of settings) is
+//! set aside on a screen made of list entries, tabs and switches.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -90,11 +96,12 @@ pub(crate) enum PressAt {
     Focus,
     /// SPACE typed among other text: it presses only outside a text field.
     Space,
-    /// Digits, which a code entry screen may act on by itself.
-    Digits,
+    /// Digits, which a code entry screen may act on by itself; with the point of the field they
+    /// are typed into, when the call names one.
+    Digits(Option<(i32, i32)>),
     /// A mouse button, wherever the pointer is.
     Pointer,
-    /// A verb this gate does not know.
+    /// A verb this gate does not know, or a key sent after the focus moved.
     Unknown,
 }
 
@@ -181,7 +188,13 @@ pub(crate) fn presses_of(act_name: &str, req: &AndroidAction, at: Resolved) -> V
         Reach::Fill => {
             if let Some((x, y)) = at.point {
                 presses.push(PressAt::tap(x, y));
-                typed_presses(&mut presses, text, req.submit.then_some(PressAt::Submit(x, y)));
+                let submit = req.submit.then_some(PressAt::Submit(x, y));
+                typed_presses(&mut presses, text, Some((x, y)), submit);
+                // The mixed text a caller could slip past a numeric field is not the caller's
+                // here: the owner of a secret chose it, and a password may well hold digits.
+                if req.secret_alias.is_some() && text.chars().any(char::is_alphabetic) {
+                    presses.retain(|press| !matches!(press, PressAt::Digits(_)));
+                }
             }
         }
         Reach::Path => {
@@ -225,7 +238,10 @@ pub(crate) fn presses_of(act_name: &str, req: &AndroidAction, at: Resolved) -> V
                 presses = touch_plan_presses(plan);
             }
         }
-        Reach::Text => typed_presses(&mut presses, text, req.submit.then_some(PressAt::Focus)),
+        Reach::Text => {
+            let submit = req.submit.then_some(PressAt::Focus);
+            typed_presses(&mut presses, text, None, submit);
+        }
         Reach::Key => {
             if let Some(key) = req.key.as_deref() {
                 key_presses(&mut presses, key);
@@ -329,37 +345,47 @@ fn rests(from: (i32, i32), to: (i32, i32), hold_ms: f64, duration: f64) -> bool 
     hold_ms + duration * 1000.0 * within_slop >= LONG_PRESS_MS
 }
 
-/// Text holding digits and no letters: an amount, a passcode, a one-time code.
-fn digits(text: &str) -> Option<PressAt> {
-    (text.chars().any(char::is_numeric) && !text.chars().any(char::is_alphabetic))
-        .then_some(PressAt::Digits)
-}
-
-/// Keys typed by `text`, followed by the IME action `submit` when there is one.
-pub(crate) fn typed_presses(presses: &mut Vec<PressAt>, text: &str, submit: Option<PressAt>) {
+/// Keys typed by `text` into the field at `into` (the focused one when not named), followed by the
+/// IME action `submit` when there is one.
+pub(crate) fn typed_presses(
+    presses: &mut Vec<PressAt>,
+    text: &str,
+    into: Option<(i32, i32)>,
+    submit: Option<PressAt>,
+) {
     let at = submit.unwrap_or(PressAt::Focus);
     let before = presses.len();
+    let blank = text.trim().is_empty();
+    let mut spaces = Vec::new();
     let mut previous = ' ';
+    // TAB takes the focus to a control nobody has looked at.
+    let mut moved = false;
+    let landing = |press, moved| if moved { PressAt::Unknown } else { press };
     for c in text.chars() {
-        // `\r\n` types one ENTER.
-        if c == '\r' || (c == '\n' && previous != '\r') {
-            presses.push(at);
+        match c {
+            '\t' => moved = true,
+            // `\r\n` types one ENTER.
+            '\n' if previous == '\r' => {}
+            '\r' | '\n' => presses.push(landing(at, moved)),
+            ' ' => spaces.push(landing(
+                if blank {
+                    PressAt::Focus
+                } else {
+                    PressAt::Space
+                },
+                moved,
+            )),
+            _ => {}
         }
         previous = c;
     }
-    presses.extend(submit);
-    // Where ENTER is pressed too, that press is the one to judge.
-    if presses.len() == before {
-        presses.extend(digits(text));
+    presses.extend(submit.map(|press| landing(press, moved)));
+    // Where ENTER is pressed too, that press is the one to judge. A letter among the digits
+    // changes nothing: a numeric field drops it.
+    if presses.len() == before && text.chars().any(char::is_numeric) {
+        presses.push(PressAt::Digits(into));
     }
-    let blank = text.trim().is_empty();
-    for _ in text.chars().filter(|&c| c == ' ') {
-        presses.push(if blank {
-            PressAt::Focus
-        } else {
-            PressAt::Space
-        });
-    }
+    presses.append(&mut spaces);
 }
 
 /// One named key.
@@ -375,8 +401,13 @@ pub(crate) fn keycode_presses(presses: &mut Vec<PressAt>, keycode: i32) {
     if crate::service::is_press_keycode(keycode) {
         presses.push(PressAt::Focus);
     } else if let 7..=16 | 144..=153 = keycode {
-        presses.push(PressAt::Digits);
+        presses.push(PressAt::Digits(None));
     }
+}
+
+/// TAB and the D-pad arrows.
+const fn moves_focus(keycode: i32) -> bool {
+    matches!(keycode, 19..=22 | 61)
 }
 
 /// Presses in one `input_fast` batch: each finger that goes down and each key.
@@ -389,9 +420,18 @@ pub(crate) fn input_fast_presses(events: &[InputFastEvent]) -> Vec<PressAt> {
     };
     let at = |e: &InputFastEvent| (e.x.round() as i32, e.y.round() as i32);
     let mut presses = Vec::new();
+    let mut moved = false;
     for (i, down) in events.iter().enumerate().filter(|(_, e)| is_down(e)) {
         match down.kind {
-            INPUT_FAST_KIND_KEY => keycode_presses(&mut presses, down.pointer_id),
+            INPUT_FAST_KIND_KEY => {
+                if moves_focus(down.pointer_id) {
+                    moved = true;
+                } else if moved && crate::service::is_press_keycode(down.pointer_id) {
+                    presses.push(PressAt::Unknown);
+                } else {
+                    keycode_presses(&mut presses, down.pointer_id);
+                }
+            }
             INPUT_FAST_KIND_TOUCH => {
                 let same_finger = |e: &&InputFastEvent| {
                     (e.kind, e.display_id, e.pointer_id)
@@ -423,7 +463,7 @@ pub(crate) fn otg_key_presses(text: &str) -> Vec<PressAt> {
     if resolve_key_spec(text).is_ok() {
         key_presses(&mut presses, text);
     } else {
-        typed_presses(&mut presses, text, None);
+        typed_presses(&mut presses, text, None, None);
     }
     presses
 }
@@ -486,6 +526,37 @@ static PAST_RE: LazyLock<Regex> =
 /// Rows that lead to a settings page.
 static SETTINGS_ROW_RE: LazyLock<Regex> =
     LazyLock::new(|| static_regex(r"(?i)수단|관리|설정|settings|manage|methods?\b"));
+/// An article about something, or a message asking its reader to send something over: it neither
+/// names the screen nor asks its user. "Choose how to send money" is neither.
+static MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(
+        r"(?i)(?:^\W*|\bhere(?:\s+is|'s)\s+)how\s+to\b|\bexplained\W*$|^\W*(?:can|could|would)\s+you\s+(?:please\s+)?(?:send|forward|share|e?mail)\s+me\b",
+    )
+});
+/// A title that is the name of a delete or send action, which asks nothing.
+static DELETE_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(
+        r"(?i)^\W*(?:delete|remove|erase)\b[^.!?\n]{0,30}$|\bconfirm\s+deletion\b|(?:삭제|초기화)(?:하기)?\W*$",
+    )
+});
+static SEND_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(
+        r"(?i)^\W*send(?:\s+(?:a\s+|new\s+)?(?:message|e?mail|money|payment|sms)s?)?\W*$|(?:보내기|전송|발송)\W*$",
+    )
+});
+/// Titles that are about something sensitive without doing it: settings, password and app
+/// managers, file transfer, a message asking for a favour.
+static SUBJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(
+        r"(?i)알림|설정|관리|해\s?줘|\b(?:settings|notifications?|preferences|manager)\b|&\s*accounts\b|\btransfer(?:ring)?\s+files?\b|\bfile\s+transfer\b|파일\s*(?:전송|이동)",
+    )
+});
+/// A back, close, menu or search button of the frame, which commits nothing.
+static FRAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(
+        r"(?i)^\s*(?:navigate up|back|close|menu|more options|open navigation drawer|search|뒤로(?:\s*가기)?|위로\s*이동|닫기|메뉴|검색)\s*$",
+    )
+});
 /// A search placeholder. Whole words, so that "Research fee" and "검색비" are not one.
 static SEARCH_RE: LazyLock<Regex> = LazyLock::new(|| {
     static_regex(r"(?i)\b(?:search|query)\b|검색(?:$|[^가-힣]|어|창|하기|해)")
@@ -556,6 +627,9 @@ fn wording_class(raw: &str) -> Option<ScreenClass> {
         return None;
     }
     let text = normalize_for_matching(raw);
+    if MENTION_RE.is_match(&text) {
+        return None;
+    }
     if DELETE_QUESTION_RE.is_match(&text) {
         return Some(ScreenClass::Destructive);
     } else if SEND_QUESTION_RE.is_match(&text) {
@@ -582,6 +656,28 @@ fn wording_class(raw: &str) -> Option<ScreenClass> {
     } else {
         is_high_severity_payment_or_irreversible(raw).map(|_| ScreenClass::Payment)
     }
+}
+
+/// What a title or question says the screen itself is for. A settings subject says so only when
+/// it asks.
+fn stated_class(raw: &str) -> Option<ScreenClass> {
+    let text = normalize_for_matching(raw);
+    let class = wording_class(raw).or_else(|| {
+        if text.chars().count() > SCREEN_TEXT_MAX_CHARS || MENTION_RE.is_match(&text) {
+            None
+        } else if DELETE_TITLE_RE.is_match(&text) {
+            Some(ScreenClass::Destructive)
+        } else if SEND_TITLE_RE.is_match(&text) {
+            Some(ScreenClass::Transfer)
+        } else {
+            None
+        }
+    })?;
+    let asks = text.trim_end().ends_with(['?', '？'])
+        || [&DELETE_QUESTION_RE, &SEND_QUESTION_RE, &ORDER_QUESTION_RE]
+            .iter()
+            .any(|question| question.is_match(&text));
+    (asks || !SUBJECT_RE.is_match(&text)).then_some(class)
 }
 
 /// What a resource id says, whatever the node shows. Only words that name the screen's business:
@@ -723,12 +819,34 @@ fn is_tab(node: &AxNode) -> bool {
     node.role == "tab" || node.role_desc.eq_ignore_ascii_case("tab")
 }
 
+/// A button of the frame around the page: every word on it names it, and it is not a wide one.
+fn is_frame_button(control: &AxNode, nodes: &[AxNode]) -> bool {
+    let width = i64::from(nodes.iter().map(|n| n.bounds.x2()).max().unwrap_or(0));
+    let mut words = wording_in(control, nodes).peekable();
+    i64::from(control.bounds.width) * 2 < width
+        && words.peek().is_some()
+        && words.all(|s| FRAME_RE.is_match(s))
+}
+
+/// Whether the press lands on a control known to commit nothing. Where controls overlap, the one
+/// drawn last takes the touch.
+fn commits_nothing(nodes: &[AxNode], press: PressAt) -> bool {
+    let control = match press {
+        PressAt::Touch { from, .. } | PressAt::SecondFinger { from, .. } => {
+            nodes.iter().rfind(|n| is_pressable(n) && contains(n, from))
+        }
+        PressAt::Focus | PressAt::Space => nodes.iter().find(|n| n.focused),
+        _ => None,
+    };
+    control.is_some_and(|c| is_tab(c) || is_frame_button(c, nodes))
+}
+
 /// Payment, transfer, sign-in or destructive screen, with what gave it away.
 ///
-/// Structure first (a password field, a resource id), then the wording of titles, questions, field
-/// hints and committing buttons ("결제하기", "Transfer"). Links, tabs, list rows and ordinary "확인"
-/// or "Send" buttons say nothing about the screen, and neither do headings and lines of a screen
-/// that nothing answers.
+/// Structure (a password field), titles and questions count on any screen. Weaker evidence, which
+/// is resource ids, titles of settings, field hints and the wording of committing buttons
+/// ("결제하기", "Transfer"), does not come from links, tabs, list rows or ordinary "확인" or "Send"
+/// buttons, and resource ids and settings titles not from a screen that nothing answers.
 fn classify_screen(nodes: &[AxNode]) -> Option<(ScreenClass, &AxNode)> {
     let small = small_control_limit(nodes);
     let shown = || nodes.iter().filter(|n| !n.is_ime);
@@ -741,12 +859,20 @@ fn classify_screen(nodes: &[AxNode]) -> Option<(ScreenClass, &AxNode)> {
         let texts = [&node.text, &node.content_desc, &node.label, &node.hint];
         let named =
             || id_class(&node.resource_id).or_else(|| texts.into_iter().find_map(|s| wording_class(s)));
+        let control = control_of(node, nodes, small);
+        // A title or question: a line that is no part of a control, even where it lies on one.
+        let title = !is_text_input_node(node)
+            && node.package != "com.android.systemui"
+            && !control.is_some_and(|c| std::ptr::eq(c, node) || is_ancestor(nodes, c, node));
+        if title && let Some(class) = texts.into_iter().find_map(|s| stated_class(s)) {
+            return Some((class, node));
+        }
         let class = if is_text_input_node(node) {
             if is_search_field(node) {
                 return None;
             }
             named()
-        } else if let Some(control) = control_of(node, nodes, small) {
+        } else if let Some(control) = control {
             if is_tab(node) || is_toggle(control) || is_row(control, nodes) {
                 return None;
             }
@@ -772,10 +898,8 @@ fn classify_screen(nodes: &[AxNode]) -> Option<(ScreenClass, &AxNode)> {
                     }
                 })
             })
-        } else if answerable {
-            named()
         } else {
-            None
+            answerable.then(named).flatten()
         };
         class.map(|class| (class, node))
     });
@@ -896,12 +1020,29 @@ fn is_search_field(node: &AxNode) -> bool {
             }))
 }
 
-/// Whether a scroll container under the finger takes the movement over, so that nothing under it
-/// is clicked. Containers whose direction the dump does not tell are not counted on.
+/// Whether `outer` holds `inner` in the view tree. Dumps leave empty containers out, so the depth
+/// alone does not tell an uncle from a parent; the index path does.
+fn is_ancestor(nodes: &[AxNode], outer: &AxNode, inner: &AxNode) -> bool {
+    let at = |node: &AxNode| nodes.iter().position(|n| std::ptr::eq(n, node));
+    let (Some(a), Some(b)) = (at(outer), at(inner)) else {
+        return false;
+    };
+    a < b
+        && outer.window_id == inner.window_id
+        && nodes[a + 1..=b].iter().all(|n| n.depth > outer.depth)
+        && inner
+            .index_path
+            .strip_prefix(outer.index_path.as_str())
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Whether a scroll container of the control takes the movement over, so that nothing under the
+/// finger is clicked. A container merely behind or before the control never sees the touch.
+/// Containers whose direction the dump does not tell are not counted on.
 fn scroll_takes(nodes: &[AxNode], control: &AxNode, from: (i32, i32), dx: u32, dy: u32) -> bool {
     nodes
         .iter()
-        .filter(|n| n.scrollable && contains(n, from) && contains(n, control.center()))
+        .filter(|n| n.scrollable && contains(n, from) && is_ancestor(nodes, n, control))
         .any(|n| {
             let class = n.class_name.as_str();
             if class.contains("HorizontalScrollView") || class.contains("ViewPager") {
@@ -958,8 +1099,8 @@ fn effect(nodes: &[AxNode], press: PressAt, height: i32) -> Option<Option<u64>> 
         PressAt::Space => focused()
             .filter(|n| !is_text_input_node(n))
             .map(|n| Some(control_id(n))),
-        // Typing, not a press: see [`typing_risk`].
-        PressAt::Digits => None,
+        // Typing, not a press.
+        PressAt::Digits(_) => None,
         PressAt::Pointer | PressAt::Unknown => Some(None),
     }
 }
@@ -974,7 +1115,7 @@ fn target_risk(nodes: &[AxNode], press: PressAt) -> Option<TapRisk> {
             inspect_untargeted_press_risk(nodes, true)
         }
         PressAt::Pointer | PressAt::Unknown => inspect_untargeted_press_risk(nodes, false),
-        PressAt::Digits => None,
+        PressAt::Digits(_) => None,
     }
 }
 
@@ -1056,14 +1197,16 @@ impl ScreenPress {
                         touches += 1;
                     }
                 }
-                PressAt::SecondFinger { .. } | PressAt::Digits => {}
+                PressAt::SecondFinger { .. } | PressAt::Digits(_) => {}
                 _ => others += 1,
             }
         }
         let count = touches.max(others);
         if count > 0 && !matches!(self, Self::Sensitive(_)) {
             *self = Self::Unseen(count, TapRisk::screen_unreadable(reason.to_string()));
-        } else if count == 0 && presses.contains(&PressAt::Digits) && matches!(self, Self::Nothing)
+        } else if count == 0
+            && presses.iter().any(|p| matches!(p, PressAt::Digits(_)))
+            && matches!(self, Self::Nothing)
         {
             *self = Self::Typing(TapRisk::screen_unreadable(reason.to_string()));
         }
@@ -1086,13 +1229,17 @@ pub(crate) fn inspect(nodes: &[AxNode], presses: &[PressAt]) -> ScreenPress {
     let mut risk = None;
     for &press in presses {
         if let Some(control) = effect(nodes, press, height) {
+            let own = target_risk(nodes, press);
+            if own.is_none() && screen.is_some() && commits_nothing(nodes, press) {
+                continue;
+            }
             target = if count == 0 || target == control {
                 control
             } else {
                 None
             };
             count += 1;
-            risk = risk.or_else(|| target_risk(nodes, press));
+            risk = risk.or(own);
         }
     }
     let Some((class, node)) = screen else {
@@ -1109,10 +1256,18 @@ pub(crate) fn inspect(nodes: &[AxNode], presses: &[PressAt]) -> ScreenPress {
         payment: false,
     };
     if count == 0 {
-        let code = presses.contains(&PressAt::Digits)
-            && asks_for_code(nodes)
-            && !nodes.iter().any(|n| n.focused && is_search_field(n));
-        return if code {
+        // Digits typed into a search box are a query, wherever the box is.
+        let into_code = presses.iter().any(|press| {
+            let &PressAt::Digits(into) = press else {
+                return false;
+            };
+            let field = match into {
+                Some(point) => smallest_at(nodes, point, is_text_input_node),
+                None => nodes.iter().find(|n| n.focused),
+            };
+            !field.is_some_and(is_search_field)
+        });
+        return if into_code && asks_for_code(nodes) {
             ScreenPress::Typing(screen_risk())
         } else {
             ScreenPress::Nothing

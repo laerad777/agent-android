@@ -2411,11 +2411,17 @@ fn redact_audit_value(val: &Value) -> Value {
                         | "code"
                         | "args"
                 ) {
-                    let len = v
-                        .as_str()
-                        .map(|s| s.chars().count())
-                        .unwrap_or_else(|| v.to_string().chars().count());
-                    out.insert(format!("{k}_len"), Value::Number(len.into()));
+                    // Of typed text not even the length is kept.
+                    if !matches!(
+                        lower.as_str(),
+                        "text" | "password" | "pin" | "otp" | "secret"
+                    ) {
+                        let len = v
+                            .as_str()
+                            .map(|s| s.chars().count())
+                            .unwrap_or_else(|| v.to_string().chars().count());
+                        out.insert(format!("{k}_len"), Value::Number(len.into()));
+                    }
                     out.insert(k.clone(), Value::String("<REDACTED>".into()));
                 } else if lower == "labels" {
                     let count = v.as_array().map(|a| a.len()).unwrap_or(0);

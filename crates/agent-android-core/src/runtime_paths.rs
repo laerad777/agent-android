@@ -163,6 +163,7 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "quarantine.json",
     "approvals.json",
     "approvals.json.lock",
+    "approval_digest.key",
     ".approvals.gate",
     "active_agent_pids.json",
     "control_lock.json",

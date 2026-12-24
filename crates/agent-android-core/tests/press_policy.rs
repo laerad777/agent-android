@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_android_core::policy::ApprovalPolicyMode;
 use agent_android_core::{
     AndroidAction, AndroidClient, FillSecretRequest, InMemorySecretProvider, MockAndroidBackend,
     ObserveOptions,
@@ -196,7 +197,11 @@ fn activations() -> Vec<Value> {
             ("move", 530, 1100, 30),
             ("up", 530, 1100, 60),
         ]),
-        touch_plan(&[("down", 540, 1100, 0), ("move", 540, 400, 900), ("up", 540, 400, 950)]),
+        touch_plan(&[
+            ("down", 540, 1100, 0),
+            ("move", 540, 400, 900),
+            ("up", 540, 400, 950),
+        ]),
         json!({"action": "press_key", "key": "ENTER"}),
         json!({"action": "press_key", "key": "DPAD_CENTER"}),
         json!({"action": "uhid_key", "key": "ENTER"}),
@@ -285,9 +290,8 @@ async fn an_unreadable_screen_needs_approval_for_anything_but_navigation() {
 #[tokio::test]
 async fn a_scroll_container_takes_over_only_movement_along_its_axis() {
     // Sideways in a vertical scroller still clicks; so does a movement too short to scroll.
-    let vertical = device(
-        &(title("이체 금액") + &scroller("android.widget.ScrollView", &button("확인"))),
-    );
+    let vertical =
+        device(&(title("이체 금액") + &scroller("android.widget.ScrollView", &button("확인"))));
     for value in [
         stroke("swipe", (500, 1100), (540, 1100)),
         stroke("swipe", (200, 1100), (900, 1100)),
@@ -301,14 +305,23 @@ async fn a_scroll_container_takes_over_only_movement_along_its_axis() {
     ] {
         refused(&vertical, value, "vertical scroller").await;
     }
-    allowed(&vertical, stroke("swipe", (540, 1000), (540, 1260)), "scrolls").await;
+    allowed(
+        &vertical,
+        stroke("swipe", (540, 1000), (540, 1260)),
+        "scrolls",
+    )
+    .await;
 
     let pager = device(
-        &(title("이체 금액")
-            + &scroller("android.widget.HorizontalScrollView", &button("확인"))),
+        &(title("이체 금액") + &scroller("android.widget.HorizontalScrollView", &button("확인"))),
     );
     allowed(&pager, stroke("swipe", (900, 1100), (100, 1100)), "pages").await;
-    refused(&pager, stroke("swipe", (540, 1000), (540, 1260)), "pager, down").await;
+    refused(
+        &pager,
+        stroke("swipe", (540, 1000), (540, 1260)),
+        "pager, down",
+    )
+    .await;
 }
 
 /// A scroll or directional swipe aimed at a button, with nothing to scroll, runs inside it.
@@ -433,7 +446,8 @@ async fn a_swipe_inside_a_button_cannot_be_repeated_past_two() {
 #[tokio::test]
 async fn raw_and_otg_input_follow_the_same_table() {
     let touch = |action, x: f32| InputFastEvent::touch(0, 0, action, x, 1100.0, 1.0, 0);
-    let screen = device(&(title("이체 금액") + &scroller("android.widget.ScrollView", &button("확인"))));
+    let screen =
+        device(&(title("이체 금액") + &scroller("android.widget.ScrollView", &button("확인"))));
     for events in [
         vec![touch(0, 540.0)],
         vec![touch(0, 500.0), touch(1, 530.0), touch(2, 530.0)],
@@ -448,10 +462,7 @@ async fn raw_and_otg_input_follow_the_same_table() {
     }
     for (kind, value, buttons) in [("key", Some("enter"), 0), ("mouse", None, 1)] {
         tick().await;
-        let got = screen
-            .client
-            .otg_op(kind, value, 0, 0, buttons, None)
-            .await;
+        let got = screen.client.otg_op(kind, value, 0, 0, buttons, None).await;
         assert!(got.is_err(), "otg {kind}: {got:?}");
     }
     assert_eq!(injected(&screen), 0);
@@ -515,13 +526,31 @@ async fn pages_that_only_lead_elsewhere_stay_ordinary() {
                 + &text("3", 775),
         ),
         ("회원 탈퇴 row", row("회원 탈퇴", 600) + &wifi),
-        ("payment rows", row("결제 알림", 600) + &row("Passwords & accounts", 750) + &wifi),
-        ("Passwords header", text("Passwords & accounts", 600) + &back + &wifi),
-        ("payment header and switch", title("결제 알림") + &toggle + &wifi),
-        ("USB preferences", title("Use USB to transfer files") + &wifi),
-        ("article", text("How to delete your data", 600) + &back + &wifi),
+        (
+            "payment rows",
+            row("결제 알림", 600) + &row("Passwords & accounts", 750) + &wifi,
+        ),
+        (
+            "Passwords header",
+            text("Passwords & accounts", 600) + &back + &wifi,
+        ),
+        (
+            "payment header and switch",
+            title("결제 알림") + &toggle + &wifi,
+        ),
+        (
+            "USB preferences",
+            title("Use USB to transfer files") + &wifi,
+        ),
+        (
+            "article",
+            text("How to delete your data", 600) + &back + &wifi,
+        ),
         ("git article", text("git checkout explained", 600) + &wifi),
-        ("app list", text("1Password - Password Manager", 600) + &wifi),
+        (
+            "app list",
+            text("1Password - Password Manager", 600) + &wifi,
+        ),
         ("chat line", text("송금해줘", 600) + &wifi),
         ("notice", text("최근 로그인 알림 켜기", 600) + &wifi),
     ] {
@@ -559,13 +588,19 @@ async fn answers_and_pay_buttons_drawn_as_blocks_still_count() {
             "stacked answers",
             title("Delete conversation?") + &block("Delete", 900) + &block("Cancel", 1050),
         ),
-        ("full-width pay", title("주문서") + &block("12,000원 결제하기", 900)),
+        (
+            "full-width pay",
+            title("주문서") + &block("12,000원 결제하기", 900),
+        ),
         (
             "two pay methods",
             title("주문서") + &block("카드로 결제하기", 900) + &block("계좌로 결제하기", 1050),
         ),
         ("lone next", title("이체 금액") + &block("다음으로", 900)),
-        ("lone agree", title("주문서") + &block("동의하고 계속하기", 900)),
+        (
+            "lone agree",
+            title("주문서") + &block("동의하고 계속하기", 900),
+        ),
         (
             "stacked next",
             title("이체 금액") + &block("다음 단계", 900) + &block("나중에", 1050),
@@ -578,7 +613,12 @@ async fn answers_and_pay_buttons_drawn_as_blocks_still_count() {
 
     // Whatever it says, a lone block at the bottom of the page is its button.
     let pinned = device(&(title("이체 금액") + &block("이대로 갈게요", 2000)));
-    refused(&pinned, json!({"action": "tap", "x": 540, "y": 2075}), "pinned").await;
+    refused(
+        &pinned,
+        json!({"action": "tap", "x": 540, "y": 2075}),
+        "pinned",
+    )
+    .await;
 
     // Keys of a drawn keypad are narrow blocks among their likes.
     let key = |digit: &str, x: i32| {
@@ -590,7 +630,12 @@ async fn answers_and_pay_buttons_drawn_as_blocks_still_count() {
         )
     };
     let keypad = device(&(title("결제 비밀번호") + &key("1", 40) + &key("2", 380)));
-    refused(&keypad, json!({"action": "tap", "x": 190, "y": 1600}), "keypad").await;
+    refused(
+        &keypad,
+        json!({"action": "tap", "x": 190, "y": 1600}),
+        "keypad",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -628,7 +673,12 @@ async fn only_a_search_placeholder_or_id_exempts_the_submit_key() {
 #[tokio::test]
 async fn digits_on_a_code_screen_need_approval_and_amounts_do_not() {
     let entry = |heading: &str| device(&(title(heading) + &field(r#"text="""#) + &button("확인")));
-    for heading in ["Enter PIN", "인증번호 입력", "결제 비밀번호", "Enter passcode"] {
+    for heading in [
+        "Enter PIN",
+        "인증번호 입력",
+        "결제 비밀번호",
+        "Enter passcode",
+    ] {
         let screen = entry(heading);
         for value in [
             json!({"action": "type_text", "text": "123456"}),
@@ -719,4 +769,401 @@ async fn filling_a_secret_again_is_not_a_repeat() {
         let got = screen.client.fill_secret(request.clone()).await;
         assert!(got.is_ok(), "#{attempt}: {got:?}");
     }
+}
+
+// Round 5: what a screen's title or question says holds whatever its controls look like.
+
+/// Titles and questions saying payment, transfer, sign-in, delete or send.
+const STATED_TITLES: &[&str] = &[
+    "주문서",
+    "결제",
+    "결제 금액 45,000원",
+    "Checkout",
+    "Payment",
+    "이체 금액",
+    "송금",
+    "로그인",
+    "Enter your password",
+    "Delete conversation?",
+    "알림을 모두 삭제할까요?",
+    "5만원을 보낼게요",
+    "Send $50 to John?",
+    "Delete conversation",
+    "대화 삭제",
+    "Send message",
+    "메시지 전송",
+    "Choose how to send money",
+];
+
+/// Button wording, most of it known to no list of risky or committing words.
+const LABELS: &[&str] = &[
+    "45,000원 지불",
+    "지금 지불",
+    "45,000원 납부",
+    "45,000원 충전",
+    "45,000원 내기",
+    "1,000원 후원",
+    "Order $45.00",
+    "Book for $45",
+    "Charge $45.00",
+    "네, 맞아요",
+    "Yes, I'm sure",
+    "이대로 갈게요",
+    "Go",
+    "확인",
+];
+
+/// A control drawn as a plain clickable block with its wording on itself, as Compose does.
+fn view(label: &str, bounds: [i32; 4]) -> String {
+    node(
+        "android.view.View",
+        &format!(r#"text="{label}" clickable="true""#),
+        bounds,
+        "",
+    )
+}
+
+/// The same with the wording in a child, as React Native does.
+fn view_group(label: &str, bounds @ [x1, y1, x2, _]: [i32; 4]) -> String {
+    node(
+        "android.view.ViewGroup",
+        r#"clickable="true""#,
+        bounds,
+        &node(
+            "android.widget.TextView",
+            &format!(r#"text="{label}""#),
+            [x1 + 10, y1 + 10, x2 - 10, y1 + 80],
+            "",
+        ),
+    )
+}
+
+/// The ways a button labelled `label` shows up: name, body below the title, a point on it.
+fn layouts(label: &str) -> Vec<(&'static str, String, (i32, i32))> {
+    let pair = |draw: fn(&str, [i32; 4]) -> String| {
+        draw(label, [40, 1800, 1040, 1950]) + &draw("나중에", [40, 2000, 1040, 2150])
+    };
+    vec![
+        ("button", button(label), ON_BUTTON),
+        ("lone block", row(label, 900), (540, 975)),
+        ("lone bottom block", row(label, 2000), (540, 2075)),
+        ("stacked views", pair(view), (540, 1875)),
+        ("stacked view groups", pair(view_group), (540, 1875)),
+        (
+            "views side by side",
+            view(label, [40, 2000, 530, 2150]) + &view("나중에", [550, 2000, 1040, 2150]),
+            (285, 2075),
+        ),
+        (
+            "views in a RecyclerView",
+            node(
+                "androidx.recyclerview.widget.RecyclerView",
+                r#"scrollable="true""#,
+                [0, 1600, 1080, 2250],
+                &view(label, [40, 2000, 1040, 2150]),
+            ),
+            (540, 2075),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn under_a_stated_title_every_button_needs_approval_however_it_is_drawn() {
+    let mut sent = Vec::new();
+    for &heading in STATED_TITLES {
+        for &label in LABELS {
+            for (layout, body, (x, y)) in layouts(label) {
+                let screen = device(&(title(heading) + &body));
+                let action = serde_json::from_value(json!({"action": "tap", "x": x, "y": y}));
+                let got = screen.client.act(&action.unwrap()).await;
+                let code = got.as_ref().err().map(|e| e.code().to_string());
+                if !matches!(
+                    code.as_deref(),
+                    Some("APPROVAL_REQUIRED" | "IRREVERSIBLE_ACTION_BLOCKED")
+                ) || injected(&screen) != 0
+                {
+                    sent.push(format!("{heading} / {label} / {layout}: {code:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        sent.is_empty(),
+        "{} cells sent:\n{}",
+        sent.len(),
+        sent.join("\n")
+    );
+}
+
+/// A title lying on a clickable block it is no part of is still the title.
+#[tokio::test]
+async fn a_block_behind_the_title_does_not_take_it_away() {
+    let body = view("", [0, 50, 1080, 300]) + &title("주문서") + &row("45,000원 지불", 2000);
+    refused(
+        &device(&body),
+        json!({"action": "tap", "x": 540, "y": 2075}),
+        "title over a block",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_focused_pay_block_is_gated_on_every_route() {
+    let body = title("주문서")
+        + &node(
+            "android.view.View",
+            r#"text="45,000원 지불" clickable="true" focused="true""#,
+            [40, 1800, 1040, 1950],
+            "",
+        )
+        + &view("나중에", [40, 2000, 1040, 2150]);
+    for value in [
+        json!({"action": "double_tap", "x": 540, "y": 1875}),
+        json!({"action": "press_key", "key": "ENTER"}),
+    ] {
+        refused(&device(&body), value, "pay block").await;
+    }
+    let screen = device(&body);
+    let finger = InputFastEvent::touch(0, 0, 0, 540.0, 1875.0, 1.0, 0);
+    let fast = screen
+        .client
+        .send_input_fast(&[finger], None, None, None, false)
+        .await;
+    assert!(fast.is_err(), "input_fast: {fast:?}");
+    tick().await;
+    let otg = screen
+        .client
+        .otg_op("key", Some("enter"), 0, 0, 0, None)
+        .await;
+    assert!(otg.is_err(), "otg: {otg:?}");
+    assert_eq!(injected(&screen), 0);
+}
+
+#[tokio::test]
+async fn what_is_known_to_commit_nothing_stays_free_under_a_stated_title() {
+    let icon = |label: &str, x: i32| {
+        node(
+            "android.widget.ImageButton",
+            &format!(r#"content-desc="{label}" clickable="true""#),
+            [x, 0, x + 120, 90],
+            "",
+        )
+    };
+    let tab = node(
+        "android.view.View",
+        r#"text="상품 정보" role-desc="Tab" clickable="true""#,
+        [40, 500, 540, 600],
+        "",
+    );
+    let body = title("주문서")
+        + &icon("Navigate up", 0)
+        + &icon("닫기", 150)
+        + &icon("Menu", 300)
+        + &icon("검색", 450)
+        + &tab
+        + &field(r#"text="""#)
+        + &button("이대로 갈게요");
+    for (x, y) in [
+        (60, 45),
+        (210, 45),
+        (360, 45),
+        (510, 45),
+        (290, 550),
+        (540, 350),
+    ] {
+        allowed(
+            &device(&body),
+            json!({"action": "tap", "x": x, "y": y}),
+            "commits nothing",
+        )
+        .await;
+    }
+    refused(&device(&body), point("tap"), "the button").await;
+    // A back button lying under another control is not what a touch there reaches.
+    let covered = title("주문서") + &icon("Navigate up", 0) + &view("Go", [0, 0, 1080, 90]);
+    refused(
+        &device(&covered),
+        json!({"action": "tap", "x": 60, "y": 45}),
+        "covered back button",
+    )
+    .await;
+    // The same word on a wide button answers the screen.
+    refused(
+        &device(&(title("Delete your account?") + &button("Close"))),
+        point("tap"),
+        "wide Close",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn articles_messages_and_settings_stay_ordinary_beside_their_buttons() {
+    let plain = |label: &str| {
+        node(
+            "android.widget.Button",
+            &format!(r#"text="{label}" clickable="true""#),
+            [40, 900, 1040, 1380],
+            "",
+        )
+    };
+    for (heading, label) in [
+        ("Can you send me the report?", "Reply"),
+        (
+            "Want to delete old photos? Here is how to free space.",
+            "Next",
+        ),
+        ("How to delete your data", "Next"),
+        ("Sort order", "OK"),
+        ("이용약관을 확인해 주세요", "다음"),
+    ] {
+        let screen = device(&(text(heading, 600) + &plain(label)));
+        allowed(&screen, point("tap"), heading).await;
+    }
+}
+
+#[tokio::test]
+async fn a_scroll_container_that_does_not_hold_the_button_takes_nothing_over() {
+    let drawn_over = node(
+        "android.widget.Button",
+        r#"text="확인" clickable="true""#,
+        [40, 2000, 1040, 2200],
+        "",
+    );
+    for class in [
+        "android.widget.ScrollView",
+        "androidx.core.widget.NestedScrollView",
+        "android.widget.ListView",
+    ] {
+        let behind = node(
+            class,
+            r#"index="0" scrollable="true""#,
+            [0, 0, 1080, 2250],
+            &title("이체 금액"),
+        );
+        // Also inside a wrapper the dump leaves out, which puts the button one level deeper.
+        let wrapped = node(
+            "android.view.View",
+            r#"index="1""#,
+            [0, 0, 1080, 2250],
+            &drawn_over,
+        );
+        for body in [behind.clone() + &drawn_over, behind.clone() + &wrapped] {
+            for value in [
+                stroke("swipe", (540, 2050), (540, 2110)),
+                stroke("swipe", (540, 2030), (540, 2180)),
+                touch_plan(&[
+                    ("down", 540, 2050, 0),
+                    ("move", 540, 2110, 50),
+                    ("up", 540, 2110, 90),
+                ]),
+            ] {
+                refused(&device(&body), value, class).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn keys_after_a_tab_land_on_something_unknown() {
+    for heading in ["주문서", "안내"] {
+        let body = title(heading) + &field(r#"text="""#) + &button("결제하기");
+        for value in [
+            json!({"action": "type_text", "text": "x\t "}),
+            json!({"action": "type_text", "text": "x\t ", "type_method": "hid"}),
+            json!({"action": "type_text", "text": "\t\n"}),
+            json!({"action": "type_text", "text": "x\t", "submit": true}),
+            json!({"action": "fill", "x": 540, "y": 350, "text": "x\t "}),
+        ] {
+            refused(&device(&body), value, heading).await;
+        }
+        let screen = device(&body);
+        let keys = [
+            InputFastEvent::key(0, 61, 0, 0, 0),
+            InputFastEvent::key(0, 62, 0, 0, 0),
+        ];
+        let fast = screen.client.send_input_fast(&keys, None, None, None, false).await;
+        assert!(fast.is_err(), "{heading}: {fast:?}");
+        assert_eq!(injected(&screen), 0, "{heading}");
+    }
+    // TAB by itself presses nothing.
+    allowed(
+        &pay_screen(),
+        json!({"action": "type_text", "text": "a\tb"}),
+        "tab",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_letter_among_the_digits_does_not_skip_the_code_rule() {
+    for body in [
+        title("계속") + &field(r#"password="true""#),
+        title("Enter PIN") + &field(r#"text="""#),
+    ] {
+        for value in [
+            json!({"action": "type_text", "text": "x4821"}),
+            json!({"action": "type_text", "text": "4821 x"}),
+            json!({"action": "fill", "x": 540, "y": 350, "text": "x4821"}),
+        ] {
+            refused(&device(&body), value, "code").await;
+        }
+    }
+}
+
+/// A runtime of its own on the PIN screen, under `broker_required`.
+fn brokered() -> Device {
+    let mut screen = device(&(title("Enter PIN") + &field(r#"password="true""#)));
+    screen.client = screen
+        .client
+        .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+    screen
+}
+
+async fn digests(screen: &Device) -> (String, String, String) {
+    let action: AndroidAction = serde_json::from_value(
+        json!({"action": "type_text", "text": "4821", "request_id": "pin-1"}),
+    )
+    .unwrap();
+    let err = screen.client.act(&action).await.unwrap_err();
+    assert_eq!(err.code(), "APPROVAL_RECEIPT_REQUIRED", "{err}");
+    let envelope: Value = serde_json::from_str(&err.to_json_envelope().to_string()).unwrap();
+    let detail = |key: &str| {
+        let found = envelope.pointer(&format!("/details/{key}"));
+        found.and_then(Value::as_str).unwrap().to_string()
+    };
+    (
+        detail("card_id"),
+        detail("binding_digest"),
+        detail("action_digest"),
+    )
+}
+
+/// Whoever knows the rest of a call could otherwise find a PIN by hashing all of them.
+#[tokio::test]
+async fn nothing_that_leaves_the_process_can_be_recomputed_from_the_typed_text() {
+    let (first, second) = (brokered(), brokered());
+    let a = digests(&first).await;
+    tick().await;
+    let again = digests(&first).await;
+    let b = digests(&second).await;
+    // One runtime recognises its own card; another cannot reproduce the digests.
+    assert_eq!(a, again);
+    assert_ne!(a.1, b.1);
+    assert_ne!(a.2, b.2);
+
+    // A request that is remembered goes to disk as a digest too.
+    let mut remembered = Vec::new();
+    for screen in [device(&title("안내")), device(&title("안내"))] {
+        let action = json!({"action": "type_text", "text": "4821", "request_id": "pin-2"});
+        allowed(&screen, action, "ordinary").await;
+        let ids = std::fs::read_to_string(screen._runtime.path().join("request_ids.json")).unwrap();
+        let ids: Value = serde_json::from_str(&ids).unwrap();
+        remembered.push(ids.pointer("/entries/pin-2/args_sha256").cloned().unwrap());
+        let audit = std::fs::read_to_string(screen._runtime.path().join("audit.jsonl")).unwrap();
+        assert!(
+            !audit.contains("4821") && !audit.contains("text_len"),
+            "{audit}"
+        );
+    }
+    assert_ne!(remembered[0], remembered[1]);
 }
