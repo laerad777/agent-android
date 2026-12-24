@@ -22,6 +22,7 @@ pub mod ipc;
 pub mod journal;
 pub mod ner;
 pub mod policy;
+mod press_gate;
 pub mod privacy;
 pub mod qa_harness;
 pub mod quarantine;

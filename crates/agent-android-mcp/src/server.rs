@@ -2538,6 +2538,7 @@ impl McpServer {
                     approval_token: p.approval_token,
                     approval_receipt,
                     no_clipboard_no_argv: false,
+                    secret_alias: None,
                 };
                 Ok((self.client.act(&act).await?, None))
             }
@@ -2922,6 +2923,17 @@ impl McpServer {
                     serial: p.serial,
                     session_key: self.resolve_session_key(p.session_key),
                     control_epoch: p.control_epoch,
+                    confirm_risky: p.confirm_risky.unwrap_or(false),
+                    approval_receipt: p
+                        .approval_receipt
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|err| {
+                            CoreError::coded(
+                                "INVALID_PARAMS",
+                                format!("Invalid approval_receipt: {err}"),
+                            )
+                        })?,
                 };
                 Ok((self.client.fill_secret(req).await?, None))
             }

@@ -242,6 +242,10 @@ pub struct AndroidAction {
     /// Internal flag for `fill_secret`: forbid clipboard/argv transports and skip pseudonym substitution.
     #[serde(default)]
     pub no_clipboard_no_argv: bool,
+    /// Set by `fill_secret` only, never read from a caller: an approval binds to this alias
+    /// instead of the secret text.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub secret_alias: Option<String>,
 }
 
 impl Default for AndroidAction {
@@ -308,6 +312,7 @@ impl Default for AndroidAction {
             approval_token: None,
             approval_receipt: None,
             no_clipboard_no_argv: false,
+            secret_alias: None,
         }
     }
 }
@@ -346,6 +351,12 @@ pub struct FillSecretRequest {
     pub session_key: Option<String>,
     #[serde(default)]
     pub control_epoch: Option<u64>,
+    /// Approves the press that `submit` makes on a payment or sign-in screen.
+    #[serde(default)]
+    pub confirm_risky: bool,
+    /// Receipt for the same under `broker_required`.
+    #[serde(default)]
+    pub approval_receipt: Option<crate::approval::ApprovalReceipt>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1234,6 +1245,7 @@ pub(super) struct DeviceActionGuardState {
     pub(super) guard: android_execution_kernel::replay::ActionGuard,
     pub(super) next_seq: u64,
     pub(super) last_ts_ms: u64,
+    pub(super) presses: crate::press_gate::ScreenPresses,
 }
 
 impl DeviceActionGuardState {
@@ -1242,6 +1254,7 @@ impl DeviceActionGuardState {
             guard: android_execution_kernel::replay::ActionGuard::new(config),
             next_seq: 1,
             last_ts_ms: 0,
+            presses: Default::default(),
         }
     }
 }

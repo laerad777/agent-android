@@ -601,6 +601,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve the press that `--submit` makes on a payment or sign-in screen.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Send a named key or modifier combo (enter, backspace, ctrl+a, ...) (--allow-control).
     Key {
@@ -1767,7 +1770,10 @@ async fn run_cli(mut cli: Cli) -> i32 {
             if daemon_is_alive(&ep).await {
                 let res = match rpc_prep {
                     Ok((method, mut params)) => {
-                        if matches!(method, "act" | "push" | "visual_ground" | "vision_dag") {
+                        if matches!(
+                            method,
+                            "act" | "push" | "visual_ground" | "vision_dag" | "fill_secret"
+                        ) {
                             if let Some(obj) = params.as_object_mut() {
                                 if let Some(ref tok) = cli.approval_token {
                                     obj.entry("approval_token".to_string())
@@ -2776,6 +2782,7 @@ fn cli_to_daemon_rpc(
             submit,
             observation_id,
             control_epoch,
+            confirm_risky,
         } => {
             let req = FillSecretRequest {
                 alias: alias.clone(),
@@ -2792,6 +2799,8 @@ fn cli_to_daemon_rpc(
                 serial: cli.serial.clone(),
                 session_key: sk,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
+                approval_receipt: None,
             };
             Some(
                 serde_json::to_value(req)
@@ -4149,6 +4158,7 @@ async fn dispatch_command(
             submit,
             observation_id,
             control_epoch,
+            confirm_risky,
         } => {
             let req = FillSecretRequest {
                 alias: alias.clone(),
@@ -4165,6 +4175,8 @@ async fn dispatch_command(
                 serial: cli.serial.clone(),
                 session_key: session_key.map(ToString::to_string),
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
+                approval_receipt: parse_cli_approval_receipt(cli.approval_receipt.as_deref())?,
             };
             client.fill_secret(req).await
         }

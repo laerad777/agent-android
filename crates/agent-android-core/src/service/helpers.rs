@@ -73,9 +73,14 @@ pub(super) fn is_messenger_package(pkg: &str) -> bool {
         .any(|p| lower == *p || lower.starts_with(&format!("{p}.")))
 }
 
-/// ENTER, SPACE, D-pad center and numpad ENTER press whatever holds the focus.
+/// ENTER, SPACE, D-pad center and numpad ENTER press whatever holds the focus. So do the keys that
+/// Android turns into D-pad center or SPACE when the app does not handle them (AOSP `Virtual.kcm`
+/// and `Generic.kcm`): numpad 5 and the gamepad buttons A, C, X, Y, Z, THUMBL, THUMBR, START, 1-16.
 pub(super) fn is_press_keycode(keycode: i32) -> bool {
-    matches!(keycode, 66 | 62 | 23 | 160)
+    matches!(
+        keycode,
+        66 | 62 | 23 | 160 | 149 | 96 | 98..=101 | 106..=108 | 188..=203
+    )
 }
 
 /// Whether a key name, or text sent as keystrokes, presses the focused control.

@@ -3798,7 +3798,8 @@ pub async fn execute_flow_with_config(
         depth: 0,
         attempt: 0,
     };
-    let run_res = engine.run_commands(&spec.commands, &scope).await;
+    let run_res =
+        crate::press_gate::one_request(engine.run_commands(&spec.commands, &scope)).await;
     let mut steps = engine.steps;
     if let Err(ref e) = run_res {
         if !steps.iter().any(|s| !s.ok && !s.superseded) {
@@ -4120,6 +4121,23 @@ impl MacroReplayer {
     /// Replay a [`MacroRecording`] step-by-step against `client`, stopping cleanly with a
     /// structured [`MacroDivergence`] if any selector or package drifts.
     pub async fn replay(
+        client: &AndroidClient,
+        recording: &MacroRecording,
+        serial: Option<&str>,
+        session_key: Option<&str>,
+        control_epoch: Option<u64>,
+    ) -> CoreResult<MacroReplayReport> {
+        crate::press_gate::one_request(Self::replay_steps(
+            client,
+            recording,
+            serial,
+            session_key,
+            control_epoch,
+        ))
+        .await
+    }
+
+    async fn replay_steps(
         client: &AndroidClient,
         recording: &MacroRecording,
         serial: Option<&str>,

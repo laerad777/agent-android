@@ -715,6 +715,10 @@ pub struct FillSecretParams {
     pub session_key: Option<String>,
     /// Optional `control_epoch` from `control_lock`; stale epochs fail with EPOCH_MISMATCH.
     pub control_epoch: Option<u64>,
+    /// Approves the press that `submit` makes on a payment or sign-in screen.
+    pub confirm_risky: Option<bool>,
+    /// Receipt for the same under `broker_required`.
+    pub approval_receipt: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
