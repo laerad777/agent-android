@@ -525,11 +525,19 @@ static PAST_RE: LazyLock<Regex> =
 /// Rows that lead to a settings page.
 static SETTINGS_ROW_RE: LazyLock<Regex> =
     LazyLock::new(|| static_regex(r"(?i)수단|관리|설정|settings|manage|methods?\b"));
-/// An article about something, or a message asking its reader to send something over: it neither
-/// names the screen nor asks its user. "Choose how to send money" is neither.
-static MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// An article about something. "Choose how to send money" is not one.
+static ARTICLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(r"(?i)(?:^\W*|\bhere(?:\s+is|'s)\s+)how\s+to\b|\bexplained\W*$")
+});
+/// A message asking its reader to send something over.
+static FAVOUR_RE: LazyLock<Regex> = LazyLock::new(|| {
     static_regex(
-        r"(?i)(?:^\W*|\bhere(?:\s+is|'s)\s+)how\s+to\b|\bexplained\W*$|^\W*(?:can|could|would)\s+you\s+(?:please\s+)?(?:send|forward|share|e?mail)\s+me\b",
+        r"(?i)^\W*(?:can|could|would)\s+you\s+(?:please\s+)?(?:send|forward|share|e?mail)\s+me\b",
+    )
+});
+static MONEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    static_regex(
+        r"(?i)\b(?:pay(?:s|ing|ments?)?|paid|checkout|money|funds|transfer(?:s|ring)?|remit|withdraw(?:al|ing)?|purchase|card\s+number|order\s+(?:summary|total))\b|[$€£₩]\s?\d|\d\s?(?:만\s?)?원|결제|송금|이체|출금|입금|주문서|금액",
     )
 });
 /// A title that is the name of a delete or send action, which asks nothing.
@@ -538,9 +546,10 @@ static DELETE_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)^\W*(?:delete|remove|erase)\b[^.!?\n]{0,30}$|\bconfirm\s+deletion\b|(?:삭제|초기화)(?:하기)?\W*$",
     )
 });
+/// The Korean names are whole ones: "오늘 발송" and "무료 전송" say how something is shipped.
 static SEND_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     static_regex(
-        r"(?i)^\W*send(?:\s+(?:a\s+|new\s+)?(?:message|e?mail|money|payment|sms)s?)?\W*$|(?:보내기|전송|발송)\W*$",
+        r"(?i)^\W*send(?:\s+(?:a\s+|new\s+)?(?:message|e?mail|money|payment|sms)s?)?\W*$|^\W*(?:(?:[^\s.!?]{1,20}(?:에게|한테|께)|새|단체|전체|일괄)\s*)?(?:(?:메시지|메세지|이?메일|문자(?:\s*메시지)?|쪽지|답장|sms|돈|송금|용돈|선물|포인트|사진|\d[\d,.]*\s*[천만억]?\s*원)(?:을|를)?\s*)?(?:보내기|전송|발송)\W*$",
     )
 });
 /// Titles that are about something sensitive without doing it: settings, password and app
@@ -619,6 +628,16 @@ static CHROME_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// Whether the line only talks about something. One about money never does, nor does an article
+/// line that also asks to delete or send.
+fn is_mention(text: &str) -> bool {
+    if MONEY_RE.is_match(text) || DELETE_QUESTION_RE.is_match(text) {
+        return false;
+    }
+    // A favour is itself a send question.
+    FAVOUR_RE.is_match(text) || (ARTICLE_RE.is_match(text) && !SEND_QUESTION_RE.is_match(text))
+}
+
 /// What a title, label or field hint says the screen is for.
 fn wording_class(raw: &str) -> Option<ScreenClass> {
     let chars = raw.chars().count();
@@ -626,7 +645,7 @@ fn wording_class(raw: &str) -> Option<ScreenClass> {
         return None;
     }
     let text = normalize_for_matching(raw);
-    if MENTION_RE.is_match(&text) {
+    if is_mention(&text) {
         return None;
     }
     if DELETE_QUESTION_RE.is_match(&text) {
@@ -662,7 +681,7 @@ fn wording_class(raw: &str) -> Option<ScreenClass> {
 fn stated_class(raw: &str) -> Option<ScreenClass> {
     let text = normalize_for_matching(raw);
     let class = wording_class(raw).or_else(|| {
-        if text.chars().count() > SCREEN_TEXT_MAX_CHARS || MENTION_RE.is_match(&text) {
+        if text.chars().count() > SCREEN_TEXT_MAX_CHARS || is_mention(&text) {
             None
         } else if DELETE_TITLE_RE.is_match(&text) {
             Some(ScreenClass::Destructive)
@@ -827,17 +846,23 @@ fn is_frame_button(control: &AxNode, nodes: &[AxNode]) -> bool {
         && words.all(|s| FRAME_RE.is_match(s))
 }
 
-/// Whether the press lands on a control known to commit nothing. Where controls overlap, the one
-/// drawn last takes the touch.
+/// Whether the press lands on a control known to commit nothing. Dump order is not drawing order,
+/// so every control under a finger has to be one, save those that hold another of them.
 fn commits_nothing(nodes: &[AxNode], press: PressAt) -> bool {
-    let control = match press {
+    let harmless = |c: &AxNode| is_tab(c) || is_frame_button(c, nodes);
+    match press {
         PressAt::Touch { from, .. } | PressAt::SecondFinger { from, .. } => {
-            nodes.iter().rfind(|n| is_pressable(n) && contains(n, from))
+            let under = || {
+                nodes
+                    .iter()
+                    .filter(move |n| is_pressable(n) && contains(n, from))
+            };
+            under().next().is_some()
+                && under().all(|c| harmless(c) || under().any(|d| is_ancestor(nodes, c, d)))
         }
-        PressAt::Focus | PressAt::Space => nodes.iter().find(|n| n.focused),
-        _ => None,
-    };
-    control.is_some_and(|c| is_tab(c) || is_frame_button(c, nodes))
+        PressAt::Focus | PressAt::Space => nodes.iter().find(|n| n.focused).is_some_and(harmless),
+        _ => false,
+    }
 }
 
 /// Payment, transfer, sign-in or destructive screen, with what gave it away.
@@ -1067,10 +1092,21 @@ fn effect(nodes: &[AxNode], press: PressAt, height: i32) -> Option<Option<u64>> 
             if !takes_drag(control) && scroll_takes(nodes, control, from, dx, dy) {
                 return None;
             }
-            // Up or down off the control only scrolls; level, it may slide the control.
+            // Up or down off the control only scrolls a container of it; level, it may slide the
+            // control.
             let level = dy <= (height / 10).unsigned_abs()
-                && (dx >= dy || smallest_at(nodes, from, |n| n.scrollable).is_none());
-            (level || contains(control, to)).then(|| Some(control_id(control)))
+                && (dx >= dy
+                    || !nodes.iter().any(|n| {
+                        n.scrollable && contains(n, from) && is_ancestor(nodes, n, control)
+                    }));
+            // A finger stays on a control until it is the touch slop outside it.
+            let b = control.bounds;
+            let off = |v: i32, start: i32, len: i32| {
+                v.clamp(start, start.saturating_add(len)).abs_diff(v)
+            };
+            let on = off(to.0, b.x, b.width) <= TOUCH_SLOP_PX
+                && off(to.1, b.y, b.height) <= TOUCH_SLOP_PX;
+            (level || on).then(|| Some(control_id(control)))
         }
         PressAt::Submit(x, y) => {
             let field = smallest_at(nodes, (x, y), is_text_input_node);
