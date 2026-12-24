@@ -286,7 +286,7 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// A sum of money, or a number grouped like one.
 static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:[$€£¥₩₹₽₫₺฿]|\b(?:USD|EUR|KRW|JPY|GBP|CNY))\s*\d[\d.,]*|\d[\d.,]*\s*(?:(?:[천만억]\s*)?원|[$€£¥₩₹₽₫₺฿円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|zł)\b)|\b\d{1,3}(?:,\d{3})+",
+        r"(?i)(?:[$€£¥₩₹₽₫₺฿]|\b(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|INR|Rp|Rs\.?))\s*\d|\d\s*(?:(?:[천만억]\s*)?원|[$€£¥₩₹₽₫₺฿円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|zł|đ|руб|TL)\b)|\b\d{1,3}(?:,\d{3})+",
     )
     .expect("amount regex")
 });
@@ -335,17 +335,38 @@ fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
     row
 }
 
-/// The sums of money on a row. Hidden text may be one, so its digest counts as one.
-fn amounts<'a>(row: &Row<'a>) -> (Vec<&'a str>, Vec<u64>) {
+/// What a row says about money: the whole of each text that holds a sum, since a sum may be written
+/// in parts ("1 000 €", "5만 3천원"). Hidden text may be one, so its digest counts as one.
+fn amounts(row: &[(String, String, u64)]) -> (Vec<&str>, Vec<u64>) {
     let mut sums: Vec<_> = row
         .iter()
-        .flat_map(|&(text, desc, _)| [text, desc])
-        .flat_map(|text| AMOUNT_RE.find_iter(text).map(|m| m.as_str()))
+        .flat_map(|(text, desc, _)| [text.as_str(), desc.as_str()])
+        .filter(|text| AMOUNT_RE.is_match(text))
         .collect();
     sums.sort_unstable();
     sums.dedup();
     let hidden = row.iter().map(|r| r.2).filter(|&h| h != 0).collect();
     (sums, hidden)
+}
+
+/// Whether each name or sentence of `before` is still on the row, if need be with more words after
+/// it ("Mina is typing..."). Texts with numbers may count on by themselves.
+fn names_stay(before: &[(String, String, u64)], now: &[(String, String, u64)]) -> bool {
+    let stays = |said: &str| {
+        said.is_empty()
+            || said.chars().any(char::is_numeric)
+            || now
+                .iter()
+                .flat_map(|(text, desc, _)| [text, desc])
+                .any(|t| {
+                    t.strip_prefix(said).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(char::is_whitespace)
+                    })
+                })
+    };
+    before
+        .iter()
+        .all(|(text, desc, _)| stays(text) && stays(desc))
 }
 
 /// Whether the node scrolls with a list, so that its place may be taken by the next entry.
@@ -449,10 +470,10 @@ fn owned_pairs(row: &[(String, String, u64)]) -> impl Iterator<Item = (&str, &st
 /// The node of `live` that is the element `el` of the observation `seen`. Its name has to read
 /// the same, hidden text included, and be in the same app and role.
 ///
-/// The only element of its name has to be the same child of its container, beside the same sums
-/// of money, and in a list beside the same text. Several elements of one name are told apart by
-/// the text of their rows; where that does not tell, none of them may have moved. What ticks by
-/// itself is left out wherever the rest still tells.
+/// The only element of its name has to be the same child of its container, beside the same names
+/// and sums of money, and in a list beside the same text. Several elements of one name are told
+/// apart by the text of their rows; where that does not tell, none of them may have moved. What
+/// ticks by itself is left out wherever the rest still tells.
 pub(super) fn find_matching_live_node(
     el: &UiElement,
     seen: &[AxNode],
@@ -507,22 +528,24 @@ pub(super) fn find_matching_live_node(
                 what: format!("{name} is at another place inside its container"),
             });
         }
-        let now = row_context(node, live);
+        let (before, now) = (lasting(&row), lasting(&row_context(node, live)));
         if in_list(observed, seen) || in_list(node, live) {
-            let (before, now) = (lasting(&row), lasting(&now));
             if before != now {
                 return Err(row_changed(&name, owned_pairs(&before), owned_pairs(&now)));
             }
         } else {
-            let (before, now) = (amounts(&row), amounts(&now));
-            if before != now {
+            let (sums, sums_now) = (amounts(&before), amounts(&now));
+            if sums != sums_now {
                 return Err(Stale {
                     cause: "row_changed",
                     what: format!(
                         "the amount beside {name} changed: {}",
-                        differences(&before.0, &now.0)
+                        differences(&sums.0, &sums_now.0)
                     ),
                 });
+            }
+            if !names_stay(&before, &now) {
+                return Err(row_changed(&name, owned_pairs(&before), owned_pairs(&now)));
             }
         }
         return Ok(found);

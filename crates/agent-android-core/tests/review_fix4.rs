@@ -9,7 +9,7 @@ use agent_android_core::{
     InMemorySecretProvider, MockAndroidBackend, ObserveOptions, RpcDispatcher, ScriptRunOptions,
     execute_flow, parse_flow_str, run_script,
 };
-use agent_android_protocol::InputFastEvent;
+use agent_android_protocol::{AxBounds, InputFastEvent};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -788,6 +788,10 @@ async fn a_ref_is_stale_once_its_row_is_about_someone_else_or_another_sum() {
             "₩12,000",
             "₩99,000",
         ),
+        (row("Kim"), row("Park"), "Kim", "Park"),
+        (row("1 000 €"), row("2 000 €"), "1 000", "2 000"),
+        (row("5만 3천원"), row("7만 3천원"), "5만", "7만"),
+        (row("Rp500.000"), row("Rp900.000"), "Rp500", "Rp900"),
     ] {
         let err = ref_across(&before, &after, "Accept", 0).await.unwrap_err();
         let envelope = err.to_json_envelope().to_string();
@@ -858,6 +862,39 @@ async fn a_ref_from_a_redacted_observation_compares_redacted_with_redacted() {
             assert_eq!(err.code(), "STALE_REF", "{envelope}");
             assert!(!envelope.contains("example.com"), "{envelope}");
         }
+    }
+}
+
+/// A press that reads the screen again, after closing a banner or the keyboard, asks for approval
+/// when that read shows a password screen.
+#[tokio::test]
+async fn a_screen_read_again_before_the_press_is_judged_again() {
+    let plain = button("Continue", WIDE);
+    let secret = secret_field() + &button("Continue", WIDE);
+    let hierarchy = |nodes: &str| format!(r#"<hierarchy rotation="0">{nodes}</hierarchy>"#);
+    for keyboard in [false, true] {
+        let device = Device::new();
+        device.show(&plain);
+        let element = reference(&device.observe().await, "Continue", 0);
+        {
+            let mut state = device.backend.state.lock().unwrap();
+            state.next_ax_xml = [hierarchy(&plain), hierarchy(&secret)].into();
+            state.keyboard_shown = keyboard;
+            state.shade_expanded = !keyboard;
+            state.ime_bounds = keyboard.then(|| AxBounds::new(0, 800, 1080, 1600));
+        }
+        let value = if keyboard {
+            json!({"action": "tap", "selector": "Continue"})
+        } else {
+            json!({"action": "tap", "ref": element, "display_id": 0, "banner_guard": true})
+        };
+        let got = device.act(value).await;
+        assert_eq!(got.unwrap_err(), "APPROVAL_REQUIRED", "keyboard={keyboard}");
+        let log = device.backend.state.lock().unwrap().action_log.clone();
+        assert!(
+            log.iter().all(|sent| sent.get("double_tap").is_none()),
+            "{log:?}"
+        );
     }
 }
 

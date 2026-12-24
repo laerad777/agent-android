@@ -1239,6 +1239,8 @@ impl AndroidClient {
 
         // Banner-guard preflight (runs ONLY AFTER all ControlPolicy gates & !dry_run pass)
         let mut banner_dismissed = false;
+        // Whether the screen was read again after the gates.
+        let mut looked_again = false;
         if req.banner_guard {
             let st_opt = match cached_status {
                 Some(st) => Some(st),
@@ -1326,6 +1328,7 @@ impl AndroidClient {
                 resolved_xy = Some(pick_unoccluded_tap_point(&live_ax.nodes, live_idx));
                 resolved_target_idx = Some(live_idx);
                 resolved_ax_nodes = live_ax.nodes;
+                looked_again = true;
             }
         }
 
@@ -1406,6 +1409,7 @@ impl AndroidClient {
                         resolved_target_idx = Some(idx);
                     }
                     resolved_ax_nodes = ax2.nodes;
+                    looked_again = true;
                 }
                 if let (Some((nx, ny)), Some(ib2)) = (resolved_xy, resolved_ime_bounds) {
                     if point_in_ax_bounds(nx, ny, ib2) {
@@ -1419,6 +1423,33 @@ impl AndroidClient {
                         ));
                     }
                 }
+            }
+        }
+
+        // What is pressed is what that second read showed, so that has to pass the gate as well.
+        if looked_again
+            && !effective_confirm
+            && let Some((x, y)) = resolved_xy
+        {
+            let target = resolved_target_idx.and_then(|i| resolved_ax_nodes.get(i));
+            let presses = press_gate::presses_of(
+                &act_name,
+                req,
+                Resolved {
+                    point: resolved_xy,
+                    path: None,
+                    screen: None,
+                },
+            );
+            let risk = inspect_tap_risk_with_packages(&resolved_ax_nodes, x, y, target)
+                .0
+                .or_else(|| {
+                    press_gate::inspect(&resolved_ax_nodes, &presses)
+                        .risk()
+                        .cloned()
+                });
+            if let Some(risk) = risk {
+                return Err(risk.approval_required(&act_name));
             }
         }
 
