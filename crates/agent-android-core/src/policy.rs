@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
 use android_core_platform::{
-    SensitiveKind, SplitLabel, TextPiece, find_split_labels, fold_confusables, match_sensitive_text,
-    rejoin_spaced_letters,
+    Keyword, SensitiveKind, SplitLabel, TextPiece, find_split_labels, fold_confusables,
+    match_sensitive_text, rejoin_spaced_letters,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -169,7 +169,7 @@ pub fn match_risky_label(raw: &str) -> Option<String> {
         if trimmed.chars().count() > RISKY_LABEL_MAX_CHARS || is_safe_label(trimmed) {
             return None;
         }
-        match_sensitive_text(trimmed).map(|keyword| keyword.name.to_string())
+        sensitive_keyword(trimmed).map(|keyword| keyword.name.to_string())
     })
 }
 
@@ -201,11 +201,10 @@ fn match_risky_reading(trimmed: &str) -> Option<String> {
     if let Some(m) = ko_re.find(trimmed) {
         return Some(m.as_str().to_string());
     }
-    if let Some(caps) = other_language_re().captures(trimmed) {
-        return caps
-            .get(1)
-            .or_else(|| caps.get(2))
-            .map(|m| m.as_str().to_string());
+    static OTHER_RE: OnceLock<Regex> = OnceLock::new();
+    let other_re = OTHER_RE.get_or_init(|| other_language_re(|r| r != Reach::Ordinary));
+    if let Some(word) = other_language_word(other_re, trimmed) {
+        return Some(word.to_string());
     }
     if let Some(m) = ko_exact_re.find(trimmed) {
         return Some(m.as_str().trim().to_string());
@@ -216,15 +215,103 @@ fn match_risky_reading(trimmed: &str) -> Option<String> {
     None
 }
 
-/// Paying, buying and sending in other languages than Korean and English. Group 1 holds words
-/// that need their own boundaries, group 2 those of scripts written without spaces.
-fn other_language_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        crate::error::static_regex(
-            r"(?i)(?:^|[^\p{L}])(payer|bezahlen|kaufen|senden|pagar|comprar|enviar|envoyer|acheter|paga|acquista|invia|betalen|оплатить|оплата|купить|отправить)(?:$|[^\p{L}])|(支付|付款|购买|購買|转账|轉賬|发送|發送|支払|購入|送金|振込|送信|注文を確定)",
-        )
-    })
+/// How a word of another language than Korean and English counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Needs approval wherever it stands in a label.
+    Say,
+    /// Needs approval as the whole label; inside a longer one it says something else, as "sent",
+    /// "shipping" or "translate into" do.
+    SayLabel,
+    /// Like `Say`, and a button of it makes the screen a payment screen.
+    Pay,
+    /// Like `SayLabel`, for paying.
+    PayLabel,
+    /// Needs no approval, though the English payment keywords read into it.
+    Ordinary,
+}
+
+/// Paying, ordering, moving money and sending in other languages than Korean and English. The one
+/// table of them: `|` separates words, which are regular expressions.
+const OTHER_LANGUAGE_WORDS: &[(Reach, &str)] = {
+    use Reach::{Ordinary, Pay, PayLabel, Say, SayLabel};
+    &[
+        // German
+        (
+            Pay,
+            "bezahlen|überweisen|jetzt bestellen|zahlungspflichtig bestellen|kostenpflichtig bestellen",
+        ),
+        (Say, "kaufen|senden"),
+        (SayLabel, "absenden"),
+        // French
+        (Pay, "payer|virer"),
+        (PayLabel, "commander"),
+        (Say, "envoyer|acheter"),
+        // Spanish and Portuguese
+        (Pay, "pagar|finalizar compra"),
+        (Say, "comprar|enviar"),
+        // Italian
+        (Pay, "ordina ora"),
+        (Say, "paga|acquista|invia"),
+        // Dutch
+        (Say, "betalen"),
+        (SayLabel, "verzenden"),
+        // Russian
+        (Pay, "оплатить|заказать"),
+        (PayLabel, "перевести(?: деньги)?"),
+        (Say, "оплата|купить|отправить"),
+        // Chinese
+        (Pay, "支付|付款|转账|下单|下單"),
+        (Say, "购买|購買|轉賬|发送|發送"),
+        // Japanese
+        (Pay, "支払|購入|送金|振込|注文する"),
+        (Say, "送信|注文を確定"),
+        // Turkish, Polish, Vietnamese, Indonesian, Arabic, Thai: the send button of a chat
+        (SayLabel, "gönder|wyślij|gửi|kirim|إرسال|أرسل|ส่ง|ส่งข้อความ"),
+        // Turkish "share"
+        (Ordinary, r"paylaş\p{L}*"),
+    ]
+};
+
+/// Finds the words of [`OTHER_LANGUAGE_WORDS`] that `counts`. Scripts from CJK on are written
+/// without spaces, so their words need no boundaries.
+fn other_language_re(counts: impl Fn(Reach) -> bool) -> Regex {
+    let (mut words, mut unspaced, mut labels) = (Vec::new(), Vec::new(), Vec::new());
+    for &(reach, list) in OTHER_LANGUAGE_WORDS {
+        if !counts(reach) {
+            continue;
+        }
+        let list = list.replace(' ', r"\s+");
+        match reach {
+            Reach::SayLabel | Reach::PayLabel => labels.push(list),
+            _ if list.starts_with(|c| c >= '\u{3000}') => unspaced.push(list),
+            _ => words.push(list),
+        }
+    }
+    let forms = [
+        (words, r"(?:^|[^\p{L}0-9])(", r")(?:$|[^\p{L}0-9])"),
+        (unspaced, "(", ")"),
+        (labels, r"^[^\p{L}]*(", r")[^\p{L}]*$"),
+    ];
+    let forms: Vec<String> = forms
+        .into_iter()
+        .filter(|(list, ..)| !list.is_empty())
+        .map(|(list, head, tail)| format!("{head}{}{tail}", list.join("|")))
+        .collect();
+    crate::error::static_regex(&format!("(?i){}", forms.join("|")))
+}
+
+/// [`match_sensitive_text`], past the words of [`OTHER_LANGUAGE_WORDS`] it reads wrongly.
+pub(crate) fn sensitive_keyword(text: &str) -> Option<Keyword> {
+    static ORDINARY_RE: OnceLock<Regex> = OnceLock::new();
+    let ordinary = ORDINARY_RE.get_or_init(|| other_language_re(|r| r == Reach::Ordinary));
+    match_sensitive_text(&ordinary.replace_all(text, " "))
+}
+
+/// The word of `re` found in `label`.
+fn other_language_word<'a>(re: &Regex, label: &'a str) -> Option<&'a str> {
+    let caps = re.captures(label)?;
+    caps.iter().skip(1).flatten().next().map(|m| m.as_str())
 }
 
 /// Match irreversible destructive control labels (factory reset, wipe, delete account, erase all,
@@ -498,16 +585,22 @@ fn match_payment_button_reading(trimmed: &str) -> Option<String> {
     static PAY_RE: OnceLock<Regex> = OnceLock::new();
     let re = PAY_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:결제|송금|이체|출금|입금하기|충전하기|구매하기|주문하기|바로\s?구매|支付|付款|支払|購入|送金|振込|转账|(?:^|[^\p{L}0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|send\s+money|withdraw|purchase|buy\s+now|checkout|transfer|payer|bezahlen|pagar|оплатить)(?:$|[^\p{L}0-9]))",
+            r"(?i)(?:결제|송금|이체|출금|입금하기|충전하기|구매하기|주문하기|바로\s?구매|(?:^|[^\p{L}0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|send\s+money|withdraw|purchase|buy\s+now|checkout|transfer)(?:$|[^\p{L}0-9]))",
         )
     });
-    re.find(trimmed).map(|m| m.as_str().trim().to_string())
+    static OTHER_RE: OnceLock<Regex> = OnceLock::new();
+    let other_re = OTHER_RE
+        .get_or_init(|| other_language_re(|r| matches!(r, Reach::Pay | Reach::PayLabel)));
+    re.find(trimmed)
+        .map(|m| m.as_str().trim())
+        .or_else(|| other_language_word(other_re, trimmed))
+        .map(str::to_string)
 }
 
 /// Whether the wording or the id of the node names a payment, an order or a transfer.
 fn names_payment(node: &AxNode) -> bool {
     let is_payment =
-        |s: &str| match_sensitive_text(s).is_some_and(|k| k.kind == SensitiveKind::Payment);
+        |s: &str| sensitive_keyword(s).is_some_and(|k| k.kind == SensitiveKind::Payment);
     let texts = [&node.text, &node.content_desc, &node.label];
     if texts.into_iter().any(|s| {
         match_any_reading(s, match_payment_button_reading).is_some()
@@ -755,7 +848,7 @@ pub fn inspect_tap_risk_with_packages(
                 .iter()
                 .map(String::as_str)
                 .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(t))
-                .or_else(|| match_sensitive_text(id_name).map(|keyword| keyword.name))
+                .or_else(|| sensitive_keyword(id_name).map(|keyword| keyword.name))
             {
                 return (
                     Some(TapRisk {
@@ -932,7 +1025,7 @@ fn risky_resource_id(node: &AxNode) -> Option<String> {
         .iter()
         .map(String::as_str)
         .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(t))
-        .or_else(|| match_sensitive_text(id_name).map(|keyword| keyword.name))
+        .or_else(|| sensitive_keyword(id_name).map(|keyword| keyword.name))
         .map(|tok| format!("id:{tok}"))
 }
 
@@ -946,7 +1039,7 @@ fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
             let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
             is_high_severity_payment_or_irreversible(s).or_else(|| {
                 short
-                    .then(|| match_sensitive_text(s))
+                    .then(|| sensitive_keyword(s))
                     .flatten()
                     .map(|keyword| keyword.name.to_string())
             })

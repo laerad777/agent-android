@@ -860,3 +860,191 @@ async fn a_ref_from_a_redacted_observation_compares_redacted_with_redacted() {
         }
     }
 }
+
+/// F4: paying, ordering, transferring and sending buttons of other languages need approval.
+#[tokio::test]
+async fn a_pay_order_or_send_button_of_another_language_needs_approval() {
+    let mut pressed = Vec::new();
+    for label in [
+        "Zahlungspflichtig bestellen",
+        "Jetzt bestellen",
+        "Überweisen",
+        "Absenden",
+        "Virer",
+        "Commander",
+        "Finalizar compra",
+        "Ordina ora",
+        "Перевести",
+        "Перевести 500 ₽",
+        "Заказать",
+        "下单",
+        "下單",
+        "立即下单",
+        "注文する",
+        "Gönder",
+        "GÖNDER",
+        "Wyślij",
+        "WYŚLIJ",
+        "Gửi",
+        "Kirim",
+        "إرسال",
+        "أرسل",
+        "ส่ง",
+        "Verzenden",
+    ] {
+        let device = Device::new();
+        device.show(&button(label, WIDE));
+        let got = device.act(tap(false)).await;
+        if got.as_ref().err().map(String::as_str) != Some("APPROVAL_REQUIRED") {
+            pressed.push(label);
+        }
+    }
+    assert!(pressed.is_empty(), "{pressed:?}");
+}
+
+/// F4: the ordinary words of those languages on search, settings, cart and share screens still
+/// press.
+#[tokio::test]
+async fn ordinary_words_of_other_languages_still_press() {
+    // Search, settings, cart and share, then words that only look like the ones above.
+    let screens: [&[&str]; 15] = [
+        &[
+            "Suchen",
+            "Einstellungen",
+            "In den Warenkorb",
+            "Teilen",
+            "Bestellungen",
+            "Absender",
+        ],
+        &[
+            "Rechercher",
+            "Paramètres",
+            "Ajouter au panier",
+            "Partager",
+            "Mes commandes",
+        ],
+        &[
+            "Buscar",
+            "Ajustes",
+            "Añadir al carrito",
+            "Compartir",
+            "Seguir comprando",
+            "Mis envíos",
+        ],
+        &[
+            "Pesquisar",
+            "Configurações",
+            "Adicionar ao carrinho",
+            "Compartilhar",
+            "Meus pedidos",
+        ],
+        &[
+            "Cerca",
+            "Impostazioni",
+            "Aggiungi al carrello",
+            "Condividi",
+            "Ordina per",
+        ],
+        &[
+            "Поиск",
+            "Настройки",
+            "В корзину",
+            "Поделиться",
+            "Перевести на русский",
+            "Мои заказы",
+        ],
+        &["搜索", "设置", "加入购物车", "分享", "我的订单"],
+        &["検索", "設定", "カートに入れる", "共有", "注文履歴"],
+        &[
+            "Ara",
+            "Ayarlar",
+            "Sepete ekle",
+            "Paylaş",
+            "Gönderiler",
+            "Gönderilenler",
+        ],
+        &[
+            "Szukaj",
+            "Ustawienia",
+            "Dodaj do koszyka",
+            "Udostępnij",
+            "Wysłane",
+        ],
+        &[
+            "Tìm kiếm",
+            "Cài đặt",
+            "Thêm vào giỏ hàng",
+            "Chia sẻ",
+            "Đã gửi",
+        ],
+        &[
+            "Cari",
+            "Pengaturan",
+            "Tambah ke keranjang",
+            "Bagikan",
+            "Kiriman",
+            "Pengiriman",
+        ],
+        &["بحث", "الإعدادات", "أضف إلى السلة", "مشاركة", "طرق الإرسال"],
+        &[
+            "ค้นหา",
+            "การตั้งค่า",
+            "เพิ่มลงรถเข็น",
+            "แชร์",
+            "จัดส่ง",
+            "ส่งเสริมการขาย",
+        ],
+        &[
+            "Zoeken",
+            "Instellingen",
+            "In winkelwagen",
+            "Delen",
+            "Verzenden en retourneren",
+        ],
+    ];
+    const SHARE: [&str; 15] = [
+        "Teilen",
+        "Partager",
+        "Compartir",
+        "Compartilhar",
+        "Condividi",
+        "Поделиться",
+        "分享",
+        "共有",
+        "Paylaş",
+        "Udostępnij",
+        "Chia sẻ",
+        "Bagikan",
+        "مشاركة",
+        "แชร์",
+        "Delen",
+    ];
+    let mut refused = Vec::new();
+    for words in screens {
+        let device = Device::new();
+        let place = |i: usize| [40, 300 + 150 * i as i32, 1040, 400 + 150 * i as i32];
+        // Each word is a button, and the share words also head their screen.
+        let heading = words.iter().find(|w| SHARE.contains(w));
+        let shown: String = heading
+            .map(|word| text(word, 100))
+            .into_iter()
+            .chain(
+                words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, word)| button(word, place(i))),
+            )
+            .collect();
+        device.show(&shown);
+        for (i, word) in words.iter().enumerate() {
+            let [.., y] = place(i);
+            if let Err(code) = device
+                .act(json!({"action": "tap", "x": 540, "y": y - 50}))
+                .await
+            {
+                refused.push(format!("{word}: {code}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}

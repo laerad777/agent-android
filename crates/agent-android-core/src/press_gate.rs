@@ -42,14 +42,14 @@ use agent_android_protocol::{
     INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH, InputFastEvent, ScreenGeometry,
     TouchAction, TouchPlan, pinch_plan, resolve_key_spec,
 };
-use android_core_platform::{SensitiveKind, match_sensitive_text};
+use android_core_platform::SensitiveKind;
 use regex::Regex;
 
 use crate::error::{CoreError, CoreResult, static_regex};
 use crate::policy::{
     TapRisk, inspect_tap_risk_with_packages, inspect_untargeted_press_risk, is_button_like_node,
     is_high_severity_payment_or_irreversible, is_text_input_node,
-    match_irreversible_destructive_label, small_control_limit, split_labels,
+    match_irreversible_destructive_label, sensitive_keyword, small_control_limit, split_labels,
     split_resource_id_tokens,
 };
 use crate::privacy::normalize_for_matching;
@@ -667,7 +667,7 @@ fn wording_class(raw: &str) -> Option<ScreenClass> {
         (chars <= SIGN_IN_TEXT_MAX_CHARS).then_some(ScreenClass::SignIn)
     } else if PAYMENT_RE.is_match(&text) {
         Some(ScreenClass::Payment)
-    } else if let Some(keyword) = match_sensitive_text(raw) {
+    } else if let Some(keyword) = sensitive_keyword(raw) {
         Some(match keyword.kind {
             SensitiveKind::Payment => ScreenClass::Payment,
             _ => ScreenClass::SignIn,
