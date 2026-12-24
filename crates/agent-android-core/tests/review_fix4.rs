@@ -1074,3 +1074,21 @@ async fn a_blocked_or_empty_capture_does_not_clear_the_taint() {
     device.observe().await;
     device.act(tap(false)).await.unwrap();
 }
+
+/// F8: the list of captures is not flushed to disk. One that a power cut left as zeroes must not
+/// keep the next server from starting.
+#[tokio::test]
+async fn a_capture_list_lost_with_the_power_does_not_stop_the_next_start() {
+    let mut device = Device::new();
+    let session = device
+        .runtime
+        .path()
+        .join("agent-android-sessions/00000000000000000000000000000000");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("lock"), "").unwrap();
+    std::fs::write(session.join("captures"), [0u8; 32]).unwrap();
+    let started = device.client.start_resident_session().await;
+    let started = started.unwrap_or_else(|e| panic!("{e}"));
+    assert!(!session.exists());
+    device.client.close_resident_session(started).await.unwrap();
+}

@@ -210,6 +210,16 @@ pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
 
 /// Atomically write bytes to a `0600` file (rejecting symlinks, fsyncing before rename).
 pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    write_private(path, bytes, true)
+}
+
+/// [`write_private_bytes`] without the flush to disk, for a list whose loss costs nothing that
+/// matters: the flush is slow, on macOS milliseconds per call.
+pub(crate) fn write_private_bytes_unsynced(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    write_private(path, bytes, false)
+}
+
+fn write_private(path: &Path, bytes: &[u8], durable: bool) -> CoreResult<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -244,7 +254,9 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
             opts.open(&tmp)?
         };
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
         #[cfg(unix)]
         {
@@ -259,7 +271,7 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         return Err(err);
     }
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
+    if durable && let Some(parent) = path.parent() {
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {

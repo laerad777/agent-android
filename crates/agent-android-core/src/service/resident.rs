@@ -15,7 +15,10 @@ use uuid::Uuid;
 use super::AndroidClient;
 use crate::backend::{SECRET_FRESH_SECS, SecretField};
 use crate::error::CoreResult;
-use crate::runtime_paths::{create_missing_private_dirs, read_private_bytes, write_private_bytes};
+use crate::runtime_paths::{
+    create_missing_private_dirs, read_private_bytes, write_private_bytes,
+    write_private_bytes_unsynced,
+};
 use crate::state_journal::SettingsJournal;
 
 /// Named so that it cannot be taken for a folder of the user's own.
@@ -84,6 +87,8 @@ fn read_list(path: &Path) -> CoreResult<BTreeSet<String>> {
         read_private_bytes(path)?.map_or_else(BTreeSet::new, |bytes| {
             String::from_utf8_lossy(&bytes)
                 .lines()
+                // A power cut may leave zeroes, which name no file.
+                .filter(|line| !line.contains('\0'))
                 .map(str::to_string)
                 .collect()
         }),
@@ -238,7 +243,8 @@ impl AndroidClient {
         names.retain(|listed| self.runtime_dir.join(listed).exists());
         names.insert(name.to_string());
         let lines: Vec<&str> = names.iter().map(String::as_str).collect();
-        write_private_bytes(&list, lines.join("\n").as_bytes())
+        // Losing the list with the power only leaves old captures unpruned.
+        write_private_bytes_unsynced(&list, lines.join("\n").as_bytes())
     }
 
     /// Record, before a secret is typed, the fields it goes into, so that every process reading
