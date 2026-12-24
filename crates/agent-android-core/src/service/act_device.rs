@@ -938,7 +938,7 @@ impl AndroidClient {
         let mut dispatch = None;
         let res = async {
             self.identify_device(serial).await;
-            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("vdisplay")?;
             let mut fg_pkgs = self
@@ -1086,7 +1086,7 @@ impl AndroidClient {
         match act.as_str() {
             "start" => {
                 self.identify_device(serial).await;
-                let dispatch = self.preflight_mutation_for_serial(serial, None, None)?;
+                let dispatch = self.preflight_mutation_for_serial(serial, None, None).await?;
                 // A host-side capture: nothing on the device is left unknown.
                 self.taint.end_dispatch(dispatch);
                 self.enforce_control_enabled_and_not_paused("logcat_start")?;
@@ -1198,7 +1198,7 @@ impl AndroidClient {
                 let mut dispatch = None;
                 let res = async {
                     self.identify_device(serial).await;
-                    dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+                    dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
                     self.effective_check_admitted(session_key)?;
                     // P0-CO-03: `record start` enforces allow_control, !is_paused(), and non-bypassable
                     // live foreground + overlay sensitive-app gating (`stop`/`status` remain read-only).
@@ -1319,7 +1319,7 @@ impl AndroidClient {
         let started = Instant::now();
         let mut dispatch = None;
         let res = async {
-            dispatch = self.preflight_mutation(control_epoch, session_key)?;
+            dispatch = self.preflight_mutation(control_epoch, session_key).await?;
             self.enforce_control_enabled_and_not_paused("pair_wifi")?;
             self.effective_check_admitted(session_key)?;
             if self.is_mock() {
@@ -1413,7 +1413,7 @@ impl AndroidClient {
         let started = Instant::now();
         let mut dispatch = None;
         let res = async {
-            dispatch = self.preflight_mutation(control_epoch, session_key)?;
+            dispatch = self.preflight_mutation(control_epoch, session_key).await?;
             self.enforce_control_enabled_and_not_paused(&format!("connect:{op}"))?;
             self.effective_check_admitted(session_key)?;
 
@@ -1787,7 +1787,7 @@ impl AndroidClient {
         let mut dispatch = None;
         let res = async {
             self.identify_device(serial).await;
-            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
             self.owe_quarantine(&mut dispatch, "send_input_fast", serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("send_input_fast")?;
@@ -2253,7 +2253,7 @@ impl AndroidClient {
         let mut dispatch = None;
         let res = async {
             self.identify_device(serial).await;
-            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
             self.owe_quarantine(&mut dispatch, &format!("otg_{act}"), serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("otg:{act}"))?;

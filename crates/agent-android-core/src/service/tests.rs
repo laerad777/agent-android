@@ -5117,7 +5117,7 @@ async fn a_taint_that_cannot_be_saved_blocks_across_restarts_until_it_is_saved()
 
     // The disk takes the write-ahead record and then fails before the outcome is known.
     let client = start();
-    let dispatch = client.preflight_mutation(None, None).unwrap();
+    let dispatch = client.preflight_mutation(None, None).await.unwrap();
     writable(false);
     client.finish_mutation(
         "tap",
@@ -5211,7 +5211,7 @@ async fn an_action_abandoned_mid_dispatch_taints_the_next_start_only() {
     let tmp = tempfile::tempdir().unwrap();
     let start = || AndroidClient::mock(true, false, false, None, Some(tmp.path()));
     let client = start();
-    let in_flight = client.preflight_mutation(None, None).unwrap();
+    let in_flight = client.preflight_mutation(None, None).await.unwrap();
     // While its sender is alive it blocks nobody.
     start().taint().assert_clean().unwrap();
 

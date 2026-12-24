@@ -128,7 +128,7 @@ impl AndroidClient {
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
-        ) {
+        ).await {
             Ok(recorded) => {
                 dispatch = recorded;
                 match self.owe_quarantine(&mut dispatch, &act_name, req.serial.as_deref()) {
@@ -2469,7 +2469,7 @@ impl AndroidClient {
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
-        )?;
+        ).await?;
         if !self.policy.allow_control {
             return Err(CoreError::policy(
                 "CONTROL_DISABLED",

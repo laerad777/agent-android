@@ -46,7 +46,7 @@ use crate::control_lock::{ControlLock, KeepAwakeManager};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::estop::EstopController;
 use crate::eval::Postcondition;
-use crate::journal::{Dispatch, ExecutionJournal, TaintTracker};
+use crate::journal::{Dispatch, ExecutionJournal, TURN_WAIT, TaintTracker};
 use crate::policy::ControlPolicy;
 use crate::privacy::{PseudonymStore, RedactionMode};
 use crate::quarantine::HIDInputQuarantine;
@@ -1141,16 +1141,16 @@ impl AndroidClient {
     /// The returned write-ahead record goes to [`TaintTracker::end_dispatch`] once the outcome
     /// has been through `finish_mutation`; left behind, it taints the session.
     #[must_use = "end the dispatch after recording its outcome"]
-    pub(super) fn preflight_mutation(
+    pub(super) async fn preflight_mutation(
         &self,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
     ) -> CoreResult<Option<Dispatch>> {
-        self.preflight(None, control_epoch, session_key)
+        self.preflight(None, control_epoch, session_key).await
     }
 
     #[must_use = "end the dispatch after recording its outcome"]
-    pub(super) fn preflight_mutation_for_serial(
+    pub(super) async fn preflight_mutation_for_serial(
         &self,
         serial: Option<&str>,
         control_epoch: Option<u64>,
@@ -1158,11 +1158,11 @@ impl AndroidClient {
     ) -> CoreResult<Option<Dispatch>> {
         self.estop.check_fast()?;
         self.assert_device_not_quarantined(serial)?;
-        self.preflight(serial, control_epoch, session_key)
+        self.preflight(serial, control_epoch, session_key).await
     }
 
     /// The checks of [`Self::preflight_mutation`], also for calls that press nothing.
-    fn preflight(
+    async fn preflight(
         &self,
         serial: Option<&str>,
         control_epoch: Option<u64>,
@@ -1170,6 +1170,17 @@ impl AndroidClient {
     ) -> CoreResult<Option<Dispatch>> {
         self.estop.check_fast()?;
         let eff_serial = self.effective_quarantine_serial(serial);
+        // Before the checks: what another program's press left behind is part of them.
+        let turn = if self.policy.allow_control {
+            let serial_hash = HIDInputQuarantine::serial_hash_prefix(&eff_serial);
+            let turn = self.taint.wait_turn(&serial_hash, TURN_WAIT).await?;
+            // Stopped or quarantined while waiting.
+            self.estop.check_fast()?;
+            self.assert_device_not_quarantined(serial)?;
+            turn
+        } else {
+            None
+        };
         self.quarantine.assert_not_quarantined(&eff_serial)?;
         if eff_serial != UNKNOWN_SERIAL {
             self.quarantine.assert_not_quarantined(UNKNOWN_SERIAL)?;
@@ -1215,7 +1226,7 @@ impl AndroidClient {
                     self.record_observed_epoch(session_key, lease.epoch);
                 }
             }
-            return self.taint.begin_dispatch();
+            return Ok(self.taint.begin_dispatch()?.map(|d| d.hold(turn)));
         }
         // A read-only session sends nothing.
         Ok(None)

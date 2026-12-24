@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -216,9 +216,17 @@ pub struct Dispatch {
     file: File,
     /// Serial hash of the quarantine that losing this outcome owes.
     quarantine: Option<String>,
+    /// This program's turn at the device, held until the outcome has been recorded.
+    turn: Option<File>,
 }
 
 impl Dispatch {
+    /// Keep `turn` for as long as this mutation is under way.
+    pub(crate) fn hold(mut self, turn: Option<File>) -> Self {
+        self.turn = turn;
+        self
+    }
+
     /// Note on the record, before HID input is sent, that losing its outcome owes a quarantine:
     /// see [`crate::quarantine::HIDInputQuarantine::settle`].
     pub(crate) fn owe_quarantine(
@@ -268,8 +276,12 @@ fn create_dispatch(dir: &Path) -> CoreResult<Dispatch> {
         path,
         file,
         quarantine: None,
+        turn: None,
     })
 }
+
+/// How long a program waits for another one to finish acting on the same device.
+pub(crate) const TURN_WAIT: Duration = Duration::from_secs(30);
 
 /// The dispatch records beside `taint` that nobody holds: their sender died, was cancelled or
 /// could not save the taint.
@@ -374,6 +386,49 @@ impl TaintTracker {
         // Sets the flags if a mutation was left without an outcome; `assert_clean` reports it.
         let _ = tracker.assert_clean();
         tracker
+    }
+
+    /// Wait until no other program is acting on the device `serial_hash`, so that whoever looks
+    /// at the screen next sees what the one before did. Held from before the look until the
+    /// outcome is recorded. It is a lock of the OS, which lets go of a dead owner's. `None`
+    /// without a disk.
+    pub(crate) async fn wait_turn(
+        &self,
+        serial_hash: &str,
+        limit: Duration,
+    ) -> CoreResult<Option<File>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let dir = path.with_file_name(PENDING_DIR);
+        ensure_private_dir(&dir)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // No dispatch record has such a name.
+        let file = options.open(dir.join(format!("turn-{serial_hash}.lock")))?;
+        let started = Instant::now();
+        loop {
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(Some(file)),
+                Err(err) if err.kind() == fs2::lock_contended_error().kind() => {}
+                Err(err) => return Err(err.into()),
+            }
+            if started.elapsed() >= limit {
+                return Err(CoreError::coded(
+                    "LOCK_WAIT_TIMEOUT",
+                    format!(
+                        "Nothing was sent: another agent-android program has been acting on this device for {} s. Run the action again once it has finished, or stop that program.",
+                        limit.as_secs()
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Write ahead that a mutation is about to be sent. Refused when that cannot be written: an
@@ -590,6 +645,21 @@ mod tests {
         journal.clear();
         assert!(journal.is_empty());
         assert_eq!(journal.recent(10).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_device_ends_with_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let taint = || TaintTracker::with_path(dir.path().join("taint.json"));
+        let limit = Duration::from_millis(200);
+        let held = taint().wait_turn("one", limit).await.unwrap();
+        // Another device is nobody's business.
+        assert!(taint().wait_turn("two", limit).await.unwrap().is_some());
+        let err = taint().wait_turn("one", limit).await.unwrap_err();
+        assert_eq!(err.code(), "LOCK_WAIT_TIMEOUT");
+        assert!(err.to_string().contains("Nothing was sent"), "{err}");
+        drop(held);
+        assert!(taint().wait_turn("one", limit).await.unwrap().is_some());
     }
 
     #[test]
