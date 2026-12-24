@@ -77,10 +77,8 @@ impl SequenceViolation {
             Self::ReplayDetected {
                 sequence,
                 timestamp_ms,
-                fingerprint,
-            } => format!(
-                "replay detected: sequence={sequence} timestamp_ms={timestamp_ms} fingerprint={fingerprint:016x}"
-            ),
+                ..
+            } => format!("replay detected: sequence={sequence} timestamp_ms={timestamp_ms}"),
         }
     }
 }

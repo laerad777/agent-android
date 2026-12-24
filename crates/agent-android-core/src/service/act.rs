@@ -4,8 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AxBounds, AxDumpResult, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
-    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_ESCAPE,
+    AxBounds, AxDumpResult, AxNode, KEYCODE_ESCAPE,
     KeyStroke, ScreenGeometry,
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
     resolve_button_keycode, resolve_key_spec, scroll_swipe_coords,
@@ -17,7 +16,7 @@ use super::*;
 use crate::backend::{is_valid_android_component, resolve_app_alias};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
-use crate::press_gate::{self, PressAt};
+use crate::press_gate::{self, PressAt, Resolved, ScreenPress, mouse_buttons};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
     detect_hidden_secure_keypad, first_risk, inspect_slide_risk, inspect_slider_risk,
@@ -697,6 +696,7 @@ impl AndroidClient {
                     .any(|&(x, y)| is_on_silent_web_page(&resolved_ax_nodes, x, y)))
                 || (clicks && may_press_silent_web_page(&resolved_ax_nodes, false));
             tap_risk = screen_unreadable
+                .clone()
                 .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
                 .map(TapRisk::screen_unreadable);
         }
@@ -734,6 +734,7 @@ impl AndroidClient {
         };
         let mut stays_on_control = false;
         let mut control = None;
+        let mut seen = None;
         if tap_risk.is_none() {
             let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
             let press = self.indirect_press(&act_name, req, path, serial_opt).await;
@@ -741,15 +742,80 @@ impl AndroidClient {
             sensitive_screen |= press.sensitive_screen;
             stays_on_control = press.stays_on_control;
             control = press.control;
+            seen = press.screen;
         }
+        let geometry = if matches!(act_name.as_str(), "pinch" | "uhid_mouse") {
+            self.backend
+                .get_geometry(serial_opt, req.display_id)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let pinch_center = match geometry {
+            Some(geom) if act_name == "pinch" => Some(pinch_center_of(req, geom)?),
+            _ => None,
+        };
+        // A slide that the checks above call a press is one, however far it goes.
+        let slid = matches!(act_name.as_str(), "swipe" | "drag")
+            && tap_risk.as_ref().is_some_and(TapRisk::is_control);
+        let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
+        let presses = match path {
+            Some(path) if slid => vec![PressAt::tap(path.from.0, path.from.1)],
+            _ => press_gate::presses_of(
+                &act_name,
+                req,
+                Resolved {
+                    point: pinch_center.or(resolved_xy),
+                    path: path.map(|path| (path.from, path.to)),
+                    screen: geometry,
+                },
+            ),
+        };
+        // Keys, text and pinches name no target, so the screen has not been read for them yet.
+        let unread = if resolved_ax_nodes.is_empty() && !presses.is_empty() {
+            Some(match seen {
+                Some(screen) => screen,
+                None => {
+                    self.read_press_screen(serial_opt, req.display_id, path.is_some())
+                        .await
+                }
+            })
+        } else {
+            None
+        };
+        let mut screen_press = press_gate::inspect(
+            unread
+                .as_ref()
+                .map_or(&resolved_ax_nodes, |screen| &screen.nodes),
+            &presses,
+        );
+        // Only an unreadable screen has a risk without a label here.
+        if let Some(reason) = tap_risk
+            .as_ref()
+            .filter(|risk| risk.label().is_none())
+            .map(|risk| risk.matched.as_str())
+            .or(screen_unreadable.as_deref())
+            .or_else(|| unread.as_ref().and_then(|screen| screen.unreadable.as_deref()))
+        {
+            screen_press.unseen(&presses, reason);
+        }
+        // Digits on a code screen need approval, yet typing them is no press: the repeat guards do
+        // not count it.
+        let typing = tap_risk.is_none() && matches!(screen_press, ScreenPress::Typing(_));
+        if tap_risk.is_none() {
+            tap_risk = screen_press.risk().cloned();
+        }
+        sensitive_screen |= !typing && screen_press.risk().is_some();
         // An approved slide of such a control presses it, however far it goes.
         stays_on_control |= tap_risk.as_ref().is_some_and(|risk| risk.label().is_some());
-        sensitive_screen |= tap_risk.is_some()
+        sensitive_screen |= (tap_risk.is_some() && !typing)
             || effective_fg_pkgs
                 .iter()
                 .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
         let press_target = match &tap_risk {
             None => PressTarget::Plain,
+            Some(_) if typing => PressTarget::Plain,
             // Filling a field again presses nothing.
             Some(risk) if risk.is_control() && act_name == "fill" && !req.submit => {
                 PressTarget::Plain
@@ -768,36 +834,6 @@ impl AndroidClient {
             }
             Some(_) => PressTarget::Risky,
         };
-        // A slide that the checks above call a press is one, however far it goes.
-        let slid = matches!(act_name.as_str(), "swipe" | "drag")
-            && tap_risk.as_ref().is_some_and(TapRisk::is_control);
-        let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
-        let presses = match path {
-            Some(path) if slid => vec![PressAt::tap(path.from.0, path.from.1)],
-            _ => presses_of(&act_name, req, resolved_xy, path),
-        };
-        // Keys and text name no target, so the screen has not been read for them yet.
-        let unread_nodes = if resolved_ax_nodes.is_empty() && !presses.is_empty() {
-            Some(
-                self.read_press_screen(serial_opt, req.display_id, path.is_some())
-                    .await
-                    .nodes,
-            )
-        } else {
-            None
-        };
-        let mut screen_press = press_gate::inspect(
-            unread_nodes.as_deref().unwrap_or(&resolved_ax_nodes),
-            &presses,
-        );
-        // Only an unreadable screen has a risk without a label here.
-        if tap_risk.as_ref().is_some_and(|risk| risk.label().is_none()) {
-            screen_press.unseen(&presses);
-        }
-        if tap_risk.is_none() {
-            tap_risk = screen_press.risk().cloned();
-        }
-        sensitive_screen |= screen_press.risk().is_some();
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -861,9 +897,6 @@ impl AndroidClient {
             }
         }
         let tap_risk_triggered = tap_risk.is_some();
-        // A flag approves the whole gesture. A receipt approves only a risk that was already seen.
-        let gesture_approved = tap_risk_triggered
-            || (req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag);
         let unread_reason = tap_risk
             .as_ref()
             .filter(|risk| risk.label().is_none())
@@ -1432,17 +1465,14 @@ impl AndroidClient {
                 Ok(res)
             }
             "pinch" => {
-                let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
-                    .await?;
-                let (cx, cy) = if let (Some(rx), Some(ry)) = (req.x, req.y) {
-                    let space =
-                        CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-                    let (pt, _) = resolve_rotated_point(rx, ry, space, geom)?;
-                    pt
-                } else {
-                    ((geom.width / 2) as i32, (geom.height / 2) as i32)
+                let (cx, cy) = match pinch_center {
+                    Some(center) => center,
+                    None => pinch_center_of(
+                        req,
+                        self.backend
+                            .get_geometry(serial_opt, req.display_id)
+                            .await?,
+                    )?,
                 };
                 let scale = req.scale.unwrap_or(1.5);
                 let steps = req.steps.unwrap_or(16);
@@ -1716,11 +1746,20 @@ impl AndroidClient {
                             )
                             .await;
                         // Each step starts at the same point, but on whatever has moved there.
-                        let step_risk = match &dump {
-                            _ if step == 0 || gesture_approved => None,
-                            Ok((ax, _)) => path.risk(&ax.nodes, None),
-                            Err(err) => path.risk(&[], Some(read_failure(err))),
-                        };
+                        let step_risk = (step > 0)
+                            .then(|| {
+                                let (nodes, unread) = match &dump {
+                                    Ok((ax, _)) => (&ax.nodes[..], None),
+                                    Err(err) => (&[][..], Some(read_failure(err))),
+                                };
+                                path.risk(nodes, unread)
+                                    .or_else(|| {
+                                        press_gate::inspect(nodes, &presses)
+                                            .repeat_risk(effective_confirm)
+                                            .cloned()
+                                    })
+                            })
+                            .flatten();
                         if let Ok((ax, _)) = dump {
                             let found = q.find_matches(&ax.nodes);
                             if !found.is_empty() {
@@ -2234,30 +2273,38 @@ impl AndroidClient {
             return IndirectPress::default();
         }
         // The knob and the track of a slider are often nodes without any text.
-        let PressScreen { nodes, unreadable, .. } = self
+        let screen = self
             .read_press_screen(serial, req.display_id, path.is_some())
             .await;
-        let sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
+        let nodes = &screen.nodes;
+        let unreadable = screen.unreadable.clone();
+        let sensitive_screen = unreadable.is_some() || is_sensitive_screen(nodes);
         let risk = match path {
-            None => inspect_untargeted_press_risk(&nodes, true)
+            None => inspect_untargeted_press_risk(nodes, true)
                 .or_else(|| {
                     unreadable
                         .or_else(|| {
-                            may_press_silent_web_page(&nodes, true)
+                            may_press_silent_web_page(nodes, true)
                                 .then(|| SILENT_WEB_PAGE.to_string())
                         })
                         .map(TapRisk::screen_unreadable)
                 }),
-            Some(path) => path.risk(&nodes, unreadable),
+            Some(path) => path.risk(nodes, unreadable),
         };
         let control = match path {
-            Some(path) => pressed_control(&nodes, path.from, path.geom),
-            None => focused_control(&nodes),
+            Some(path) => pressed_control(nodes, path.from, path.geom),
+            None => focused_control(nodes),
         };
         let stays_on_control = path.is_some_and(|path| {
             control.is_some_and(|control| point_in_ax_bounds(path.to.0, path.to.1, control))
         });
-        IndirectPress { risk, sensitive_screen, stays_on_control, control }
+        IndirectPress {
+            risk,
+            sensitive_screen,
+            stays_on_control,
+            control,
+            screen: Some(screen),
+        }
     }
 
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
@@ -2892,65 +2939,6 @@ impl AndroidClient {
     }
 }
 
-/// What the request would press, for the press gate. Double taps and key counts are one entry:
-/// on a sensitive screen they run as one press.
-fn presses_of(
-    act_name: &str,
-    req: &AndroidAction,
-    xy: Option<(i32, i32)>,
-    swipe: Option<&GesturePath>,
-) -> Vec<PressAt> {
-    let mut presses = Vec::new();
-    match act_name {
-        "tap" | "double_tap" | "long_press" => {
-            presses.extend(xy.map(|(x, y)| PressAt::tap(x, y)));
-        }
-        // Without a target some slider on the screen moves.
-        "set_slider" => presses.push(xy.map_or(PressAt::Pointer, |(x, y)| PressAt::tap(x, y))),
-        "fill" => {
-            if let Some((x, y)) = xy {
-                presses.push(PressAt::tap(x, y));
-                let text = req.text.as_deref().unwrap_or("");
-                press_gate::text_presses(&mut presses, text, Some((x, y)));
-                if req.submit {
-                    presses.push(PressAt::Submit(x, y));
-                }
-            }
-        }
-        "type_text" => {
-            press_gate::text_presses(&mut presses, req.text.as_deref().unwrap_or(""), None);
-            if req.submit {
-                presses.push(PressAt::Focus);
-            }
-        }
-        "press_key" | "uhid_key" => {
-            if presses_focused_control(act_name, req) {
-                presses.push(PressAt::Focus);
-            }
-        }
-        "uhid_mouse" => {
-            if mouse_buttons(req) & (HID_MOUSE_BTN_LEFT | HID_MOUSE_BTN_RIGHT | HID_MOUSE_BTN_MIDDLE)
-                != 0
-            {
-                presses.push(PressAt::Pointer);
-            }
-        }
-        "multi_touch" => {
-            if let Some(ref plan) = req.touch_plan {
-                presses = press_gate::touch_plan_presses(plan);
-            }
-        }
-        "swipe" | "drag" => {
-            presses.extend(swipe.map(|path| PressAt::Touch {
-                from: path.from,
-                to: path.to,
-            }));
-        }
-        _ => {}
-    }
-    presses
-}
-
 /// The request as an approval binds to it. A secret is named by its alias, never by its text,
 /// because the arguments are kept on the approval card.
 fn approval_args(req: &AndroidAction) -> Value {
@@ -2972,6 +2960,8 @@ struct IndirectPress {
     stays_on_control: bool,
     /// The button the gesture begins on, or the one that holds the focus.
     control: Option<AxBounds>,
+    /// What was read to judge it, so that it is read once.
+    screen: Option<PressScreen>,
 }
 
 /// See [`AndroidClient::read_press_screen`].
@@ -3053,22 +3043,13 @@ fn touch_plan_slide_risk(
     })
 }
 
-fn mouse_buttons(req: &AndroidAction) -> u8 {
-    req.buttons.unwrap_or_else(|| {
-        match req
-            .button
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("left") => HID_MOUSE_BTN_LEFT,
-            Some("right") => HID_MOUSE_BTN_RIGHT,
-            Some("middle") => HID_MOUSE_BTN_MIDDLE,
-            Some("back") => HID_MOUSE_BTN_BACK,
-            Some("forward") => HID_MOUSE_BTN_FORWARD,
-            _ => 0,
-        }
-    })
+fn pinch_center_of(req: &AndroidAction, geom: ScreenGeometry) -> CoreResult<(i32, i32)> {
+    if let (Some(rx), Some(ry)) = (req.x, req.y) {
+        let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+        Ok(resolve_rotated_point(rx, ry, space, geom)?.0)
+    } else {
+        Ok(((geom.width / 2) as i32, (geom.height / 2) as i32))
+    }
 }
 
 fn slider_geometry_from_bounds(bounds: AxBounds) -> SliderGeometry {

@@ -562,7 +562,11 @@ async fn third_press_stops(texts: &str, label: &str, how: &str, between: Option<
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 device.client.send_input_fast(&[key(61, DOWN)], None, None, None, false).await
             }
-            Some(name) => device.act(&with_key("press_key", name)).await,
+            // A digit on a code screen needs approval; it is still no press.
+            Some(name) => {
+                let request = AndroidAction { confirm_risky: true, ..with_key("press_key", name) };
+                device.act(&request).await
+            }
         };
         assert!(result.is_ok(), "{between:?}: {result:?}");
     }
@@ -681,6 +685,10 @@ async fn an_amount_typed_in_one_batch_arrives_whole() {
                     }
                     let device = device_with_keypad(texts, |d| format!(r#"text="{d}""#));
                     let mut steps: Vec<Value> = digits(amount).into_iter().map(step).collect();
+                    // A code screen may act on the digits, so they need approval there.
+                    if *texts == "인증번호 입력" {
+                        steps.iter_mut().for_each(|step| step["confirm_risky"] = json!(true));
+                    }
                     // "다음" on an amount/payment screen needs approval; a keypad digit does not.
                     steps.push(tap_step(NEXT, true));
                     let res = batch(&device, &steps, stop_on_error).await;
@@ -752,6 +760,12 @@ async fn one_input_fast_call_may_press_the_same_spot_or_key_many_times() {
                 let device = device_with_keypad(texts, |d| format!(r#"text="{d}""#));
                 let run = device.client.send_input_fast(events, None, None, None, confirm_risky);
                 let result = run.await;
+                let code_typing = *texts == "인증번호 입력" && !name.starts_with("keypad");
+                if code_typing && !confirm_risky {
+                    assert_eq!(result.unwrap_err().code(), "APPROVAL_REQUIRED", "{texts} / {name}");
+                    assert!(device.delivered().is_empty(), "{texts} / {name}");
+                    continue;
+                }
                 if presses_screen {
                     let code = result.map(drop).map_err(|err| err.code().to_string());
                     let refusal = if confirm_risky {

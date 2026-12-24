@@ -4,6 +4,7 @@
 mod act;
 mod act_device;
 mod helpers;
+pub(crate) use helpers::is_press_keycode;
 mod observe;
 mod rpc;
 #[cfg(test)]

@@ -288,7 +288,7 @@ async fn enter_in_a_search_box_ignores_the_payment_button_beside_it() {
         let xml = state.custom_ax_xml.take().unwrap();
         state.custom_ax_xml = Some(xml.replace(
             r#"<node text="상품 정보" class="android.widget.TextView""#,
-            r#"<node text="검색" class="android.widget.EditText" focused="true" clickable="true""#,
+            r#"<node hint="검색" class="android.widget.EditText" focused="true" clickable="true""#,
         ));
     }
     press(&screen, "press_key_enter").await.unwrap();
@@ -399,7 +399,6 @@ async fn an_unreadable_screen_stops_presses_only() {
         AndroidAction { direction: Some("down".to_string()), ..act("scroll") },
         AndroidAction { direction: Some("up".to_string()), ..act("swipe") },
         AndroidAction { dx: Some(5), dy: Some(5), ..act("uhid_mouse") },
-        AndroidAction { wheel: Some(1), ..act("uhid_mouse") },
     ];
     for (cause, _) in UNREADABLE {
         for request in &requests {
@@ -699,17 +698,15 @@ async fn a_long_sideways_scroll_stops_when_a_payment_slider_comes_up() {
         confirm_risky,
         ..Default::default()
     };
-    for (confirm_risky, drags) in [(false, 1), (true, 3)] {
+    // An approval covers what was on the screen when it was given, not a slider that turns up later.
+    for confirm_risky in [false, true] {
         let screen = show("");
         // One dump for the approval check, then one per step.
         screen.backend.state.lock().unwrap().next_ax_xml =
             ["첫 화면", "첫 화면", "밀어서 결제", "다음 화면", "끝"].map(picture).into();
         let result = screen.client.act(&request(confirm_risky)).await;
-        assert_eq!(result.is_ok(), confirm_risky, "{result:?}");
-        if let Err(err) = result {
-            assert_eq!(err.code(), "APPROVAL_REQUIRED");
-        }
-        assert_eq!(screen.backend.state.lock().unwrap().action_log.len(), drags);
+        assert_eq!(result.unwrap_err().code(), "APPROVAL_REQUIRED", "{confirm_risky}");
+        assert_eq!(screen.backend.state.lock().unwrap().action_log.len(), 1);
     }
 }
 

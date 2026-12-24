@@ -875,6 +875,8 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let pinch_res = client
         .act(&AndroidAction {
             action: "pinch".into(),
+            // Nothing can be read from this device, so the gate wants an approval.
+            confirm_risky: true,
             scale: Some(1.4),
             steps: Some(4),
             duration: Some(0.08),

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use agent_android_protocol::{
     AoaControlTransport, AoaHidSession, AxNode, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE,
-    HID_MOUSE_BTN_RIGHT, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN, INPUT_FAST_ACTION_MOVE,
-    INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
+    HID_MOUSE_BTN_RIGHT, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN,
+    INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
     InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult,
     ScreenGeometry, android_key_to_hid_usage, ascii_to_hid_chord, discover_usb_aoa_devices,
     encode_aoa_keyboard_report, encode_aoa_mouse_report, resolve_key_spec,
@@ -1830,14 +1830,20 @@ impl AndroidClient {
                         && may_press_silent_web_page(&nodes, true));
                     tap_risk = screen
                         .unreadable
+                        .clone()
                         .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
                         .map(TapRisk::screen_unreadable);
                 }
             }
-            let presses = input_fast_presses(events);
+            let presses = press_gate::input_fast_presses(events);
             let mut screen_press = press_gate::inspect(&nodes, &presses);
-            if tap_risk.as_ref().is_some_and(|risk| risk.label().is_none()) {
-                screen_press.unseen(&presses);
+            if let Some(reason) = tap_risk
+                .as_ref()
+                .filter(|risk| risk.label().is_none())
+                .map(|risk| risk.matched.as_str())
+                .or(screen.unreadable.as_deref())
+            {
+                screen_press.unseen(&presses, reason);
             }
             if tap_risk.is_none() {
                 tap_risk = screen_press.risk().cloned();
@@ -2234,6 +2240,7 @@ impl AndroidClient {
                 sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
                 let geom = self.press_screen_size(target_opt, None).await;
                 let (sw, sh) = (geom.width, geom.height);
+                let unread_screen = unreadable.clone();
                 let mut unreadable = unreadable;
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
@@ -2301,11 +2308,16 @@ impl AndroidClient {
                 } else if act == "key"
                     && let Some(text) = text_or_key.map(str::trim)
                 {
-                    presses = otg_key_presses(text);
+                    presses = press_gate::otg_key_presses(text);
                 }
                 screen_press = press_gate::inspect(&nodes, &presses);
-                if tap_risk.as_ref().is_some_and(|risk| risk.label().is_none()) {
-                    screen_press.unseen(&presses);
+                if let Some(reason) = tap_risk
+                    .as_ref()
+                    .filter(|risk| risk.label().is_none())
+                    .map(|risk| risk.matched.as_str())
+                    .or(unread_screen.as_deref())
+                {
+                    screen_press.unseen(&presses, reason);
                 }
             }
             if tap_risk.is_none() {
@@ -3007,56 +3019,6 @@ fn input_press_target(
         None if is_on_silent_web_page(nodes, x, y) => PressTarget::Risky,
         None => PressTarget::Plain,
     }
-}
-
-/// Presses in one `input_fast` batch: each finger that goes down and each press key.
-fn input_fast_presses(events: &[InputFastEvent]) -> Vec<PressAt> {
-    let is_down = |e: &InputFastEvent| {
-        !matches!(
-            e.action,
-            INPUT_FAST_ACTION_MOVE | INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL
-        )
-    };
-    let at = |e: &InputFastEvent| (e.x.round() as i32, e.y.round() as i32);
-    events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| is_down(e))
-        .filter_map(|(i, down)| match down.kind {
-            INPUT_FAST_KIND_KEY => is_press_keycode(down.pointer_id).then_some(PressAt::Focus),
-            INPUT_FAST_KIND_TOUCH => {
-                let same_finger = |e: &&InputFastEvent| {
-                    (e.kind, e.display_id, e.pointer_id)
-                        == (down.kind, down.display_id, down.pointer_id)
-                };
-                let end = events[i + 1..]
-                    .iter()
-                    .take_while(|e| e.kind != INPUT_FAST_KIND_RELEASE_ALL)
-                    .filter(same_finger)
-                    .take_while(|e| !is_down(e))
-                    .last()
-                    .unwrap_or(down);
-                Some(PressAt::Touch {
-                    from: at(down),
-                    to: at(end),
-                })
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Presses in OTG key text: one key name, or characters typed one by one.
-fn otg_key_presses(text: &str) -> Vec<PressAt> {
-    let mut presses = Vec::new();
-    if resolve_key_spec(text).is_ok() {
-        if keys_press_focus(text) {
-            presses.push(PressAt::Focus);
-        }
-    } else {
-        press_gate::text_presses(&mut presses, text, None);
-    }
-    presses
 }
 
 fn execute_aoa_hid_action<T: AoaControlTransport>(
