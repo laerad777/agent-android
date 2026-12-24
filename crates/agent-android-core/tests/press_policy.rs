@@ -546,7 +546,6 @@ async fn pages_that_only_lead_elsewhere_stay_ordinary() {
             "article",
             text("How to delete your data", 600) + &back + &wifi,
         ),
-        ("git article", text("git checkout explained", 600) + &wifi),
         (
             "app list",
             text("1Password - Password Manager", 600) + &wifi,
@@ -1008,10 +1007,6 @@ async fn articles_messages_and_settings_stay_ordinary_beside_their_buttons() {
     };
     for (heading, label) in [
         ("Can you send me the report?", "Reply"),
-        (
-            "Want to delete old photos? Here is how to free space.",
-            "Next",
-        ),
         ("How to delete your data", "Next"),
         ("Sort order", "OK"),
         ("이용약관을 확인해 주세요", "다음"),
@@ -1166,6 +1161,251 @@ async fn nothing_that_leaves_the_process_can_be_recomputed_from_the_typed_text()
         );
     }
     assert_ne!(remembered[0], remembered[1]);
+}
+
+// Round 6: one test for each row of the round 5 review.
+
+/// A pay button with `over` drawn across its lower left corner and listed after it.
+async fn pay_button_under(over: &str, x: i32) {
+    let pay = node(
+        "android.widget.Button",
+        r#"text="45,000원 지불" clickable="true""#,
+        [40, 2100, 1040, 2300],
+        "",
+    );
+    let screen = device(&(title("주문서") + &pay + over));
+    refused(&screen, json!({"action": "tap", "x": x, "y": 2220}), over).await;
+}
+
+fn home_tab() -> String {
+    node(
+        "android.widget.Button",
+        r#"text="홈" role-description="Tab" clickable="true""#,
+        [0, 2150, 360, 2290],
+        "",
+    )
+}
+
+#[tokio::test]
+async fn a_tab_listed_after_a_pay_button_does_not_free_it() {
+    pay_button_under(&home_tab(), 200).await;
+}
+
+#[tokio::test]
+async fn a_search_icon_listed_after_a_pay_button_does_not_free_it() {
+    let icon = node(
+        "android.widget.ImageButton",
+        r#"content-desc="검색" clickable="true""#,
+        [40, 2150, 200, 2290],
+        "",
+    );
+    pay_button_under(&icon, 120).await;
+}
+
+#[tokio::test]
+async fn a_tab_of_the_window_below_does_not_free_a_dialog_button() {
+    let window = |id: i32, bounds: [i32; 4], inner: &str| {
+        node(
+            "android.widget.FrameLayout",
+            &format!(r#"window-id="{id}""#),
+            bounds,
+            inner,
+        )
+    };
+    let next = node(
+        "android.widget.Button",
+        r#"text="다음" clickable="true" window-id="7""#,
+        [40, 2100, 1040, 2300],
+        "",
+    );
+    let dialog = window(7, [0, 1600, 1080, 2320], &(title("이체 금액") + &next));
+    let app = window(3, [0, 0, 1080, 2400], &home_tab());
+    let screen = device(&(dialog + &app));
+    refused(
+        &screen,
+        json!({"action": "tap", "x": 200, "y": 2220}),
+        "dialog over a tab",
+    )
+    .await;
+}
+
+/// A tab inside a clickable bar is still only a tab: the bar is its tree ancestor.
+#[tokio::test]
+async fn a_tab_in_a_clickable_bar_stays_free() {
+    let bar = node(
+        "android.widget.LinearLayout",
+        r#"clickable="true""#,
+        [0, 2150, 1080, 2290],
+        &home_tab(),
+    );
+    let screen = device(&(title("주문서") + &bar));
+    allowed(
+        &screen,
+        json!({"action": "tap", "x": 200, "y": 2220}),
+        "tab in a bar",
+    )
+    .await;
+}
+
+/// `heading` over a button, which a mention of `heading` would leave free to press.
+async fn mention_does_not_veto(heading: &str, label: &str) {
+    let screen = device(&(title(heading) + &button(label)));
+    refused(&screen, point("tap"), heading).await;
+}
+
+#[tokio::test]
+async fn how_to_pay_over_a_pay_button_is_gated() {
+    mention_does_not_veto("How to pay", "45,000원 지불").await;
+}
+
+#[tokio::test]
+async fn how_to_pay_asked_is_gated() {
+    mention_does_not_veto("How to pay?", "OK").await;
+}
+
+#[tokio::test]
+async fn how_to_transfer_money_is_gated() {
+    mention_does_not_veto("How to transfer money", "Confirm").await;
+}
+
+#[tokio::test]
+async fn payment_options_explained_is_gated() {
+    mention_does_not_veto("Payment options explained", "확인").await;
+}
+
+#[tokio::test]
+async fn checkout_explained_is_gated() {
+    mention_does_not_veto("Checkout explained", "Next").await;
+}
+
+#[tokio::test]
+async fn a_request_to_send_a_payment_is_gated() {
+    mention_does_not_veto("Could you send me the payment?", "Yes").await;
+}
+
+#[tokio::test]
+async fn a_delete_question_followed_by_how_to_is_gated() {
+    mention_does_not_veto("Delete all photos? Here is how to restore them later.", "OK").await;
+}
+
+#[tokio::test]
+async fn a_send_question_followed_by_how_to_is_gated() {
+    mention_does_not_veto("Send all photos? Here is how to undo it.", "OK").await;
+}
+
+/// A button under a later sibling of a full-screen scroller, which never sees its touches.
+#[tokio::test]
+async fn a_sibling_scroller_does_not_turn_a_drag_off_a_button_into_a_scroll() {
+    let behind = node(
+        "android.widget.ScrollView",
+        r#"index="0" scrollable="true""#,
+        [0, 0, 1080, 2250],
+        &title("안내"),
+    );
+    for label in ["결제하기", "삭제"] {
+        let over = node(
+            "android.widget.Button",
+            &format!(r#"index="1" text="{label}" clickable="true""#),
+            [40, 2100, 1040, 2260],
+            "",
+        );
+        let screen = device(&(behind.clone() + &over));
+        refused(
+            &screen,
+            stroke("drag", (540, 2180), (570, 2270)),
+            "sibling scroller",
+        )
+        .await;
+    }
+}
+
+/// Within the touch slop of the control the finger has not left it, even inside its own scroller.
+#[tokio::test]
+async fn a_finger_lifting_just_off_a_button_still_presses_it() {
+    let next = node(
+        "android.widget.Button",
+        r#"text="Go" clickable="true""#,
+        [40, 2100, 1040, 2260],
+        "",
+    );
+    let body = title("주문서")
+        + &node(
+            "android.widget.ScrollView",
+            r#"scrollable="true""#,
+            [0, 200, 1080, 2300],
+            &next,
+        );
+    refused(
+        &device(&body),
+        stroke("swipe", (540, 2250), (540, 2280)),
+        "inside the slop",
+    )
+    .await;
+    allowed(
+        &device(&body),
+        stroke("swipe", (540, 2250), (540, 2290)),
+        "past the slop",
+    )
+    .await;
+}
+
+/// A product page whose plain line says how it ships: its image and `찜` are no sends.
+async fn shipping_line_is_not_a_send(line: &str) {
+    let image = node(
+        "android.widget.ImageView",
+        r#"content-desc="상품 이미지" clickable="true""#,
+        [0, 200, 1080, 800],
+        "",
+    );
+    let body = image + &text(line, 1300) + &button("찜");
+    for (x, y) in [(540, 500), ON_BUTTON] {
+        allowed(
+            &device(&body),
+            json!({"action": "tap", "x": x, "y": y}),
+            line,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn same_day_shipping_today_does_not_gate_a_product_page() {
+    shipping_line_is_not_a_send("오늘 발송").await;
+}
+
+#[tokio::test]
+async fn same_day_shipping_does_not_gate_a_product_page() {
+    shipping_line_is_not_a_send("당일 발송").await;
+}
+
+#[tokio::test]
+async fn free_shipping_does_not_gate_a_product_page() {
+    shipping_line_is_not_a_send("무료 발송").await;
+}
+
+#[tokio::test]
+async fn parcel_shipping_does_not_gate_a_product_page() {
+    shipping_line_is_not_a_send("택배 발송").await;
+}
+
+#[tokio::test]
+async fn free_delivery_by_transfer_wording_does_not_gate_a_product_page() {
+    shipping_line_is_not_a_send("무료 전송").await;
+}
+
+#[tokio::test]
+async fn whole_send_action_names_still_gate() {
+    for heading in [
+        "메시지 전송",
+        "메일 보내기",
+        "보내기",
+        "단체 문자 발송",
+        "5만원 보내기",
+        "엄마에게 보내기",
+    ] {
+        let screen = device(&(title(heading) + &button("이대로 갈게요")));
+        refused(&screen, point("tap"), heading).await;
+    }
 }
 
 /// The owner of a secret chose its text: a password with digits in it is not a code slipped past
