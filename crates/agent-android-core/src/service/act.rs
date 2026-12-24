@@ -4,8 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AxBounds, AxNode, HID_MOUSE_BTN_BACK, HID_MOUSE_BTN_FORWARD, HID_MOUSE_BTN_LEFT,
-    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, KEYCODE_ESCAPE, KeyStroke, ScreenGeometry,
+    AxBounds, AxNode, KEYCODE_ESCAPE, KeyStroke, ScreenGeometry,
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
     resolve_key_spec, scroll_swipe_coords,
 };
@@ -15,10 +14,10 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
-use crate::press_gate::{self, PressAt};
+use crate::press_gate::{self, Resolved, mouse_buttons};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, TapRisk, detect_hidden_secure_keypad,
-    inspect_tap_risk_with_packages, inspect_untargeted_press_risk, match_financial_action_label,
+    inspect_tap_risk_with_packages, match_financial_action_label,
     match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
@@ -686,28 +685,46 @@ impl AndroidClient {
         } else {
             (None, Vec::new())
         };
-        let level_swipe = if matches!(act_name.as_str(), "swipe" | "drag") {
+        // Resolved once, so that the path sent is the path that was checked.
+        let gesture = if matches!(act_name.as_str(), "swipe" | "drag" | "scroll") {
+            Some(self.gesture_path(&act_name, req, serial_opt).await)
+        } else {
+            None
+        };
+        let geometry = if matches!(act_name.as_str(), "pinch" | "uhid_mouse") {
             self.backend
                 .get_geometry(serial_opt, req.display_id)
                 .await
                 .ok()
-                .and_then(|geom| level_swipe_endpoints(req, geom))
         } else {
             None
         };
-        let presses = presses_of(&act_name, req, resolved_xy, level_swipe);
-        let by_mouse = act_name == "uhid_mouse" && mouse_buttons(req) != 0;
-        // Keys, text and swipes name no target, so the screen has not been read for them yet.
-        let unread_nodes = if resolved_ax_nodes.is_empty() && (!presses.is_empty() || by_mouse) {
+        let pinch_center = match geometry {
+            Some(geom) if act_name == "pinch" => Some(pinch_center_of(req, geom)?),
+            _ => None,
+        };
+        let presses = press_gate::presses_of(
+            &act_name,
+            req,
+            Resolved {
+                point: pinch_center.or(resolved_xy),
+                path: gesture
+                    .as_ref()
+                    .and_then(|g| g.as_ref().ok())
+                    .map(|path| (path.from, path.to)),
+                screen: geometry,
+            },
+        );
+        // Keys, text and gestures name no target, so the screen has not been read for them yet.
+        let unread_nodes = if resolved_ax_nodes.is_empty() && !presses.is_empty() {
             self.screen_nodes(req, serial_opt).await
         } else {
             None
         };
-        let press_nodes = unread_nodes.as_deref().unwrap_or(&resolved_ax_nodes);
-        if tap_risk.is_none() {
-            tap_risk = indirect_press_risk(&act_name, req, press_nodes, level_swipe);
-        }
-        let screen_press = press_gate::inspect(press_nodes, &presses);
+        let screen_press = press_gate::inspect(
+            unread_nodes.as_deref().unwrap_or(&resolved_ax_nodes),
+            &presses,
+        );
         if tap_risk.is_none() {
             tap_risk = screen_press.risk().cloned();
         }
@@ -1276,32 +1293,8 @@ impl AndroidClient {
                 }
             }
             "swipe" | "drag" => {
-                let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
-                    .await?;
-                let (x1, y1, x2, y2) =
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (req.x, req.y, req.x2, req.y2) {
-                        let space =
-                            CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-                        let ((px1, py1), _) = resolve_rotated_point(a, b, space, geom)?;
-                        let ((px2, py2), _) = resolve_rotated_point(c, d, space, geom)?;
-                        (px1, py1, px2, py2)
-                    } else if let Some(ref dir) = req.direction {
-                        if let Some(bounds) = self
-                            .resolve_scroll_container_bounds(req, serial_opt, geom)
-                            .await?
-                        {
-                            scoped_container_swipe_coords(dir, bounds, false)?
-                        } else {
-                            directional_swipe_coords(dir, geom)?
-                        }
-                    } else {
-                        return Err(CoreError::coded(
-                            "INVALID_PARAMS",
-                            "swipe/drag requires direction or (x, y, x2, y2).",
-                        ));
-                    };
+                let path = resolved_gesture(gesture)?;
+                let ((x1, y1), (x2, y2)) = (path.from, path.to);
                 let ime_dismissed = if req.dismiss_ime.unwrap_or(true) {
                     self.dismiss_keyboard_if_shown(serial_opt, req.display_id)
                         .await
@@ -1312,7 +1305,7 @@ impl AndroidClient {
                     if act_name == "drag" {
                         0.55
                     } else {
-                        adaptive_swipe_duration(x1, y1, x2, y2, geom)
+                        adaptive_swipe_duration(x1, y1, x2, y2, path.geom)
                     }
                 });
                 let mut res = if act_name == "drag" {
@@ -1340,17 +1333,14 @@ impl AndroidClient {
                 Ok(res)
             }
             "pinch" => {
-                let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
-                    .await?;
-                let (cx, cy) = if let (Some(rx), Some(ry)) = (req.x, req.y) {
-                    let space =
-                        CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
-                    let (pt, _) = resolve_rotated_point(rx, ry, space, geom)?;
-                    pt
-                } else {
-                    ((geom.width / 2) as i32, (geom.height / 2) as i32)
+                let (cx, cy) = match pinch_center {
+                    Some(center) => center,
+                    None => pinch_center_of(
+                        req,
+                        self.backend
+                            .get_geometry(serial_opt, req.display_id)
+                            .await?,
+                    )?,
                 };
                 let scale = req.scale.unwrap_or(1.5);
                 let steps = req.steps.unwrap_or(16);
@@ -1603,19 +1593,9 @@ impl AndroidClient {
                     .await
             }
             "scroll" => {
-                let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
-                    .await?;
                 let dir = req.direction.as_deref().unwrap_or("down");
-                let (x1, y1, x2, y2) = if let Some(bounds) = self
-                    .resolve_scroll_container_bounds(req, serial_opt, geom)
-                    .await?
-                {
-                    scoped_container_swipe_coords(dir, bounds, true)?
-                } else {
-                    scroll_swipe_coords(dir, geom)?
-                };
+                let path = resolved_gesture(gesture)?;
+                let ((x1, y1), (x2, y2)) = (path.from, path.to);
                 let mut ime_dismissed = false;
                 if let Some(ref until_sel) = req.until {
                     let q = SelectorQuery::parse_value(until_sel)?;
@@ -1623,7 +1603,7 @@ impl AndroidClient {
                     let mut prev_fingerprint: Option<String> = None;
                     let mut stagnant_steps = 0usize;
                     for step in 0..=max_steps {
-                        if let Ok((ax, _)) = self
+                        let dump = self
                             .backend
                             .dump_ax_tree(
                                 serial_opt,
@@ -1632,8 +1612,17 @@ impl AndroidClient {
                                 req.display_id,
                                 Some(Duration::from_secs(8)),
                             )
-                            .await
-                        {
+                            .await;
+                        // Each step starts at the same point, but on whatever has moved there.
+                        let step_risk = (step > 0)
+                            .then(|| {
+                                let nodes = dump.as_ref().map_or(&[][..], |(ax, _)| &ax.nodes);
+                                press_gate::inspect(nodes, &presses)
+                                    .repeat_risk(effective_confirm)
+                                    .cloned()
+                            })
+                            .flatten();
+                        if let Ok((ax, _)) = dump {
                             let found = q.find_matches(&ax.nodes);
                             if !found.is_empty() {
                                 let mut matched_node = found[0].clone();
@@ -1681,6 +1670,21 @@ impl AndroidClient {
                             prev_fingerprint = Some(fp);
                         }
                         if step < max_steps {
+                            if let Some(risk) = step_risk {
+                                return Err(CoreError::policy_with_details(
+                                    "APPROVAL_REQUIRED",
+                                    format!(
+                                        "Action 'scroll' stopped: the next step would press ({}: {:?}).",
+                                        risk.kind, risk.matched
+                                    ),
+                                    json!({
+                                        "risk_kind": risk.kind,
+                                        "matched": risk.matched,
+                                        "package": risk.package,
+                                        "steps_taken": step,
+                                    }),
+                                ));
+                            }
                             if step == 0 && req.dismiss_ime.unwrap_or(true) {
                                 ime_dismissed = self
                                     .dismiss_keyboard_if_shown(serial_opt, req.display_id)
@@ -2064,6 +2068,46 @@ impl AndroidClient {
                 .filter(|_| req.display_id.is_none())
                 .map(|o| o.ax_nodes.clone()),
         }
+    }
+
+    /// Where a swipe, drag or scroll goes.
+    async fn gesture_path(
+        &self,
+        act_name: &str,
+        req: &AndroidAction,
+        serial: Option<&str>,
+    ) -> CoreResult<GesturePath> {
+        let geom = self.backend.get_geometry(serial, req.display_id).await?;
+        let scrolls = act_name == "scroll";
+        let (x1, y1, x2, y2) = if let (false, Some(a), Some(b), Some(c), Some(d)) =
+            (scrolls, req.x, req.y, req.x2, req.y2)
+        {
+            let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+            let ((x1, y1), _) = resolve_rotated_point(a, b, space, geom)?;
+            let ((x2, y2), _) = resolve_rotated_point(c, d, space, geom)?;
+            (x1, y1, x2, y2)
+        } else {
+            let direction = match req.direction.as_deref() {
+                Some(direction) => direction,
+                None if scrolls => "down",
+                None => {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "swipe/drag requires direction or (x, y, x2, y2).",
+                    ));
+                }
+            };
+            match self.resolve_scroll_container_bounds(req, serial, geom).await? {
+                Some(bounds) => scoped_container_swipe_coords(direction, bounds, scrolls)?,
+                None if scrolls => scroll_swipe_coords(direction, geom)?,
+                None => directional_swipe_coords(direction, geom)?,
+            }
+        };
+        Ok(GesturePath {
+            from: (x1, y1),
+            to: (x2, y2),
+            geom,
+        })
     }
 
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
@@ -2694,86 +2738,6 @@ impl AndroidClient {
     }
 }
 
-/// Risk of actions that press a control without naming it: a swipe that never leaves one button,
-/// a mouse button at the current pointer position, and ENTER / SPACE / D-pad center on the
-/// focused control.
-fn indirect_press_risk(
-    act_name: &str,
-    req: &AndroidAction,
-    nodes: &[AxNode],
-    level_swipe: Option<((i32, i32), (i32, i32))>,
-) -> Option<TapRisk> {
-    if nodes.is_empty() {
-        return None;
-    }
-    if matches!(act_name, "swipe" | "drag") {
-        let (from, to) = level_swipe?;
-        inspect_tap_risk_with_packages(nodes, to.0, to.1, None).0?;
-        return inspect_tap_risk_with_packages(nodes, from.0, from.1, None).0;
-    }
-    let by_mouse = act_name == "uhid_mouse" && mouse_buttons(req) != 0;
-    if !by_mouse && !presses_focused_control(act_name, req) {
-        return None;
-    }
-    inspect_untargeted_press_risk(nodes, !by_mouse)
-}
-
-/// What the request would press, for the press gate. Double taps and key counts are one entry:
-/// on a sensitive screen they run as one press.
-fn presses_of(
-    act_name: &str,
-    req: &AndroidAction,
-    xy: Option<(i32, i32)>,
-    level_swipe: Option<((i32, i32), (i32, i32))>,
-) -> Vec<PressAt> {
-    let mut presses = Vec::new();
-    match act_name {
-        "tap" | "double_tap" | "long_press" => {
-            presses.extend(xy.map(|(x, y)| PressAt::tap(x, y)));
-        }
-        // Without a target some slider on the screen moves.
-        "set_slider" => presses.push(xy.map_or(PressAt::Pointer, |(x, y)| PressAt::tap(x, y))),
-        "fill" => {
-            if let Some((x, y)) = xy {
-                presses.push(PressAt::tap(x, y));
-                let text = req.text.as_deref().unwrap_or("");
-                press_gate::text_presses(&mut presses, text, Some((x, y)));
-                if req.submit {
-                    presses.push(PressAt::Submit(x, y));
-                }
-            }
-        }
-        "type_text" => {
-            press_gate::text_presses(&mut presses, req.text.as_deref().unwrap_or(""), None);
-            if req.submit {
-                presses.push(PressAt::Focus);
-            }
-        }
-        "press_key" | "uhid_key" => {
-            if presses_focused_control(act_name, req) {
-                presses.push(PressAt::Focus);
-            }
-        }
-        "uhid_mouse" => {
-            if mouse_buttons(req) & (HID_MOUSE_BTN_LEFT | HID_MOUSE_BTN_RIGHT | HID_MOUSE_BTN_MIDDLE)
-                != 0
-            {
-                presses.push(PressAt::Pointer);
-            }
-        }
-        "multi_touch" => {
-            if let Some(ref plan) = req.touch_plan {
-                presses = press_gate::touch_plan_presses(plan);
-            }
-        }
-        "swipe" | "drag" => {
-            presses.extend(level_swipe.map(|(from, to)| PressAt::Touch { from, to }));
-        }
-        _ => {}
-    }
-    presses
-}
-
 /// The request as an approval binds to it. A secret is named by its alias, never by its text,
 /// because the arguments are kept on the approval card.
 fn approval_args(req: &AndroidAction) -> Value {
@@ -2786,40 +2750,26 @@ fn approval_args(req: &AndroidAction) -> Value {
     serde_json::to_value(&args).unwrap_or(Value::Null)
 }
 
-/// Endpoints of a swipe level enough to stay on one button. Steeper swipes scroll.
-fn level_swipe_endpoints(
-    req: &AndroidAction,
+/// Resolved end points of a swipe, drag or scroll.
+struct GesturePath {
+    from: (i32, i32),
+    to: (i32, i32),
     geom: ScreenGeometry,
-) -> Option<((i32, i32), (i32, i32))> {
-    let (x1, y1, x2, y2) =
-        if let (Some(a), Some(b), Some(c), Some(d)) = (req.x, req.y, req.x2, req.y2) {
-            let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel")).ok()?;
-            let ((x1, y1), _) = resolve_rotated_point(a, b, space, geom).ok()?;
-            let ((x2, y2), _) = resolve_rotated_point(c, d, space, geom).ok()?;
-            (x1, y1, x2, y2)
-        } else {
-            directional_swipe_coords(req.direction.as_deref()?, geom).ok()?
-        };
-    let is_level = i64::from(y1).abs_diff(i64::from(y2)) <= u64::from(geom.height) / 10;
-    is_level.then_some(((x1, y1), (x2, y2)))
 }
 
-fn mouse_buttons(req: &AndroidAction) -> u8 {
-    req.buttons.unwrap_or_else(|| {
-        match req
-            .button
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("left") => HID_MOUSE_BTN_LEFT,
-            Some("right") => HID_MOUSE_BTN_RIGHT,
-            Some("middle") => HID_MOUSE_BTN_MIDDLE,
-            Some("back") => HID_MOUSE_BTN_BACK,
-            Some("forward") => HID_MOUSE_BTN_FORWARD,
-            _ => 0,
-        }
+fn resolved_gesture(gesture: Option<CoreResult<GesturePath>>) -> CoreResult<GesturePath> {
+    gesture.unwrap_or_else(|| {
+        Err(CoreError::coded("INVALID_PARAMS", "The gesture has no path."))
     })
+}
+
+fn pinch_center_of(req: &AndroidAction, geom: ScreenGeometry) -> CoreResult<(i32, i32)> {
+    if let (Some(rx), Some(ry)) = (req.x, req.y) {
+        let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+        Ok(resolve_rotated_point(rx, ry, space, geom)?.0)
+    } else {
+        Ok(((geom.width / 2) as i32, (geom.height / 2) as i32))
+    }
 }
 
 fn slider_geometry_from_bounds(bounds: AxBounds) -> SliderGeometry {

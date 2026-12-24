@@ -1240,6 +1240,8 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let unknown_err = client
         .act(&AndroidAction {
             action: "pinch".into(),
+            // Nothing can be read from this device, so the gate wants an approval.
+            confirm_risky: true,
             scale: Some(1.4),
             steps: Some(4),
             duration: Some(0.08),
@@ -1255,6 +1257,7 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let stale_err = client
         .act(&AndroidAction {
             action: "pinch".into(),
+            confirm_risky: true,
             observation_id: Some("obs-stale-000".into()),
             scale: Some(1.4),
             steps: Some(4),
@@ -1271,6 +1274,7 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let human_check_err = client
         .act(&AndroidAction {
             action: "pinch".into(),
+            confirm_risky: true,
             observation_id: Some(obs_id.clone()),
             scale: Some(1.4),
             steps: Some(4),
@@ -1288,6 +1292,7 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     let pinch_res = client
         .act(&AndroidAction {
             action: "pinch".into(),
+            confirm_risky: true,
             observation_id: Some(obs_id),
             scale: Some(1.4),
             steps: Some(4),

@@ -13,7 +13,7 @@ use agent_android_protocol::helper_dex::{
 use agent_android_protocol::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AdbClient, AdbDevice, AppInfo, AudioFormat, AxBounds,
     AxDumpResult, AxNode, CameraInfo, CameraStreamOptions, DeviceStatus, FlagSecureState,
-    ForegroundState, HID_MOUSE_BTN_LEFT, HardwareDecoderPreference, HelperAudioClient,
+    ForegroundState, HardwareDecoderPreference, HelperAudioClient,
     HelperDexClient, HelperStartupTimings, HelperVideoClient, InputAtom, InputAtomOptions,
     InputFastClient, InputFastEvent, KEYCODE_BACK, KEYCODE_DEL, KEYCODE_ENTER, KEYCODE_PASTE,
     KeyStroke, MdnsService, NotificationEntry, ProtocolError, PullResult, SCRCPY_REMOTE_SERVER_JAR,
@@ -2145,28 +2145,17 @@ impl AdbBackend {
             .get_geometry(Some(target), display_id)
             .await
             .unwrap_or_else(|_| ScreenGeometry::new(1080, 2400, 420, 0));
-        let cx = (geom.width / 2) as i32;
-        let cy = (geom.height / 2) as i32;
-        if (buttons & HID_MOUSE_BTN_LEFT) != 0 && dx == 0 && dy == 0 {
-            let _ = self
-                .tap(cx, cy, Some(target), false, 0.04, display_id)
-                .await?;
-        } else if dx != 0 || dy != 0 {
-            let tx = (cx + i32::from(dx) * 4).clamp(0, geom.width.saturating_sub(1) as i32);
-            let ty = (cy + i32::from(dy) * 4).clamp(0, geom.height.saturating_sub(1) as i32);
-            let _ = self
-                .swipe(cx, cy, tx, ty, Some(target), 0.15, display_id)
-                .await?;
-        } else if wheel != 0 {
-            let ty = (cy + i32::from(wheel) * 40).clamp(0, geom.height.saturating_sub(1) as i32);
-            let _ = self
-                .swipe(cx, cy, cx, ty, Some(target), 0.18, display_id)
-                .await?;
-        } else if pan != 0 {
-            let tx = (cx + i32::from(pan) * 40).clamp(0, geom.width.saturating_sub(1) as i32);
-            let _ = self
-                .swipe(cx, cy, tx, cy, Some(target), 0.18, display_id)
-                .await?;
+        // The press gate judges this same touch.
+        if let Some((from, to, duration)) =
+            crate::press_gate::mouse_fallback_touch(buttons, dx, dy, wheel, pan, geom)
+        {
+            if from == to {
+                self.tap(from.0, from.1, Some(target), false, duration, display_id)
+                    .await?;
+            } else {
+                self.swipe(from.0, from.1, to.0, to.1, Some(target), duration, display_id)
+                    .await?;
+            }
         }
         Ok(json!({
             "transport": "adb_touch_fallback",

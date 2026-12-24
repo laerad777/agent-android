@@ -275,7 +275,7 @@ async fn enter_in_a_search_box_ignores_the_payment_button_beside_it() {
         let xml = state.custom_ax_xml.take().unwrap();
         state.custom_ax_xml = Some(xml.replace(
             r#"<node text="상품 정보" class="android.widget.TextView""#,
-            r#"<node text="검색" class="android.widget.EditText" focused="true" clickable="true""#,
+            r#"<node hint="검색" class="android.widget.EditText" focused="true" clickable="true""#,
         ));
     }
     press(&screen, "press_key_enter").await.unwrap();

@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AoaControlTransport, AoaHidSession, AxNode, HID_MOUSE_BTN_LEFT,
-    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_MOVE,
-    INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
+    AoaControlTransport, AoaHidSession, AxNode, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT,
+    INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_TOUCH,
     InputFastEvent,
     LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
     ascii_to_hid_chord, discover_usb_aoa_devices, encode_aoa_keyboard_report,
@@ -1724,7 +1723,7 @@ impl AndroidClient {
                     .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
             };
             let mut tap_risk: Option<TapRisk> = None;
-            let mut screen_press = ScreenPress::Nothing;
+            let screen_press;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
             if let Some((nodes, sw, sh)) = live_ax {
@@ -1739,7 +1738,7 @@ impl AndroidClient {
                         fg_pkgs.push(pkg);
                     }
                 }
-                screen_press = press_gate::inspect(&nodes, &input_fast_presses(events));
+                screen_press = press_gate::inspect(&nodes, &press_gate::input_fast_presses(events));
                 let has_touch = events.iter().any(|e| e.kind == INPUT_FAST_KIND_TOUCH);
                 if has_touch && let Err(err) = detect_hidden_secure_keypad(&nodes) {
                     hidden_keypad_err = Some(err);
@@ -1793,6 +1792,8 @@ impl AndroidClient {
                         }
                     }
                 }
+            } else {
+                screen_press = press_gate::inspect(&[], &press_gate::input_fast_presses(events));
             }
             if tap_risk.is_none() {
                 tap_risk = screen_press.risk().cloned();
@@ -2144,7 +2145,7 @@ impl AndroidClient {
                     if keys_press_focus(text) {
                         tap_risk = inspect_untargeted_press_risk(&nodes, true);
                     }
-                    screen_press = press_gate::inspect(&nodes, &otg_key_presses(text));
+                    screen_press = press_gate::inspect(&nodes, &press_gate::otg_key_presses(text));
                 }
             }
             if tap_risk.is_none() {
@@ -2762,56 +2763,6 @@ impl AndroidClient {
 fn control_label(risk: Option<&TapRisk>) -> Option<&str> {
     risk.filter(|r| r.kind != press_gate::SENSITIVE_SCREEN)
         .map(|r| r.matched.as_str())
-}
-
-/// Presses in one `input_fast` batch: each finger that goes down and each press key.
-fn input_fast_presses(events: &[InputFastEvent]) -> Vec<PressAt> {
-    let is_down = |e: &InputFastEvent| {
-        !matches!(
-            e.action,
-            INPUT_FAST_ACTION_MOVE | INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL
-        )
-    };
-    let at = |e: &InputFastEvent| (e.x.round() as i32, e.y.round() as i32);
-    events
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| is_down(e))
-        .filter_map(|(i, down)| match down.kind {
-            INPUT_FAST_KIND_KEY => is_press_keycode(down.pointer_id).then_some(PressAt::Focus),
-            INPUT_FAST_KIND_TOUCH => {
-                let same_finger = |e: &&InputFastEvent| {
-                    (e.kind, e.display_id, e.pointer_id)
-                        == (down.kind, down.display_id, down.pointer_id)
-                };
-                let end = events[i + 1..]
-                    .iter()
-                    .take_while(|e| e.kind != INPUT_FAST_KIND_RELEASE_ALL)
-                    .filter(same_finger)
-                    .take_while(|e| !is_down(e))
-                    .last()
-                    .unwrap_or(down);
-                Some(PressAt::Touch {
-                    from: at(down),
-                    to: at(end),
-                })
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Presses in OTG key text: one key name, or characters typed one by one.
-fn otg_key_presses(text: &str) -> Vec<PressAt> {
-    let mut presses = Vec::new();
-    if resolve_key_spec(text).is_ok() {
-        if keys_press_focus(text) {
-            presses.push(PressAt::Focus);
-        }
-    } else {
-        press_gate::text_presses(&mut presses, text, None);
-    }
-    presses
 }
 
 fn execute_aoa_hid_action<T: AoaControlTransport>(

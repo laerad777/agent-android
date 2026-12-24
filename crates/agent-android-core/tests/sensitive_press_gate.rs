@@ -203,13 +203,18 @@ async fn a2_submit_keys_from_a_focused_field_need_approval() {
         assert!(otg.is_err(), "{title}: otg {otg:?}");
         assert_eq!(presses(&device), 0, "{title}");
 
-        // Focusing the field and typing press nothing.
+        // Focusing the field and typing press nothing. A secret code is the exception: the
+        // screen may act on it as soon as the last digit is in.
         let typed = act(
             &device,
             json!({"action": "fill", "x": 540, "y": 350, "text": "5000"}),
         )
         .await;
-        assert!(typed.is_ok(), "{title}: {typed:?}");
+        if title == "이체 금액" {
+            assert!(typed.is_ok(), "{title}: {typed:?}");
+        } else {
+            assert_eq!(typed.err().as_deref(), Some("APPROVAL_REQUIRED"), "{title}");
+        }
     }
 }
 
