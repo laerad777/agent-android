@@ -53,6 +53,7 @@ pub fn claim_user_runtime_dir(explicit: Option<&Path>) -> CoreResult<()> {
     // Looked at again: another process may have claimed the directory and written meanwhile.
     if let Some(name) = taken
         && !marked()
+        && !left_by_an_earlier_version(&dir)
     {
         return Err(CoreError::coded(
             "UNSAFE_RUNTIME_DIR",
@@ -72,6 +73,87 @@ pub fn claim_user_runtime_dir(explicit: Option<&Path>) -> CoreResult<()> {
         _ => Ok(()),
     }
 }
+
+/// What earlier versions wrote beside [`CONTROL_PLANE_DENYLIST_NAMES`] and [`OTHER_STATE_NAMES`].
+const EARLIER_NAMES: &[&str] = &[
+    ".agent-android-owner",
+    "observations",
+    "audio",
+    "uploads",
+    "pulled",
+    "exports",
+    "recordings",
+    "cache",
+    "secret_fields.json",
+    "secret_fields.lock",
+    "state_journal.json.lock",
+];
+
+/// A directory that only agent-android has used: private, every entry one of its own names with
+/// the owner and mode it writes, and at least one file only it would have made.
+#[cfg(unix)]
+fn left_by_an_earlier_version(dir: &Path) -> bool {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(own) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    // Every earlier version set 0700 on the runtime directory it wrote to.
+    if !own.is_dir() || own.mode() & 0o077 != 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut signed = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            return false;
+        };
+        let known = CONTROL_PLANE_DENYLIST_NAMES
+            .iter()
+            .chain(OTHER_STATE_NAMES)
+            .chain(EARLIER_NAMES)
+            .any(|n| *n == name)
+            || (name.starts_with("diagnose_") && name.ends_with(".json"));
+        if !known || meta.uid() != own.uid() || meta.file_type().is_symlink() {
+            return false;
+        }
+        // State files are written 0600, directories 0700; lock and gate files may be 0644.
+        let empty_file = meta.is_file() && meta.len() == 0;
+        if meta.mode() & 0o077 != 0 && !empty_file {
+            return false;
+        }
+        signed |= match name.as_str() {
+            "agent-android-helper.dex" => meta.is_file(),
+            SESSIONS_NAME | PENDING_NAME => meta.is_dir(),
+            "audit.jsonl" => std::fs::File::open(entry.path()).is_ok_and(|file| {
+                let mut line = String::new();
+                std::io::BufReader::new(std::io::Read::take(file, 1 << 16))
+                    .read_line(&mut line)
+                    .is_ok()
+                    && serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| {
+                        v["action"].is_string() && v["outcome"].is_string() && v["ok"].is_boolean()
+                    })
+            }),
+            _ => false,
+        };
+    }
+    signed
+}
+
+#[cfg(not(unix))]
+fn left_by_an_earlier_version(_dir: &Path) -> bool {
+    false
+}
+
+const SESSIONS_NAME: &str = crate::service::SESSIONS_DIR;
+const PENDING_NAME: &str = crate::journal::PENDING_DIR;
 
 fn refuse_symlink_dir(dir: &Path) -> CoreResult<()> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
@@ -507,5 +589,60 @@ mod tests {
         assert!(pulled.ends_with("report.json"));
         let diag = validate_mcp_output_path("exports/diag_123.json", tmp.path(), ".json").unwrap();
         assert!(diag.ends_with("diag_123.json"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod takeover_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn put(dir: &Path, name: &str, body: &str, mode: u32) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn private(mode: u32) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        tmp
+    }
+
+    const AUDIT: &str = "{\"action\":\"tap\",\"ok\":true,\"outcome\":\"done\"}\n";
+
+    #[test]
+    fn a_folder_of_an_earlier_version_is_taken_over_and_a_foreign_one_refused() {
+        let ours = private(0o700);
+        put(ours.path(), "audit.jsonl", AUDIT, 0o600);
+        put(ours.path(), "pause.json", "{}", 0o600);
+        put(ours.path(), "state_journal.json.lock", "", 0o600);
+        claim_user_runtime_dir(Some(ours.path())).unwrap();
+        assert!(ours.path().join(OWNER_MARK).is_file());
+
+        // A user file beside our names.
+        let mixed = private(0o700);
+        put(mixed.path(), "audit.jsonl", AUDIT, 0o600);
+        put(mixed.path(), "notes.txt", "mine", 0o600);
+        // Our names, nothing only we would write.
+        let unsigned = private(0o700);
+        put(unsigned.path(), "taint.json", "{}", 0o600);
+        put(unsigned.path(), "audit.jsonl", "my log\n", 0o600);
+        // Shared with a group.
+        let shared = private(0o770);
+        put(shared.path(), "audit.jsonl", AUDIT, 0o600);
+        // A file we would never have left readable.
+        let readable = private(0o700);
+        put(readable.path(), "audit.jsonl", AUDIT, 0o600);
+        put(readable.path(), "taint.json", "{}", 0o644);
+        let linked = private(0o700);
+        put(linked.path(), "audit.jsonl", AUDIT, 0o600);
+        std::os::unix::fs::symlink("/etc/hosts", linked.path().join("pause.json")).unwrap();
+        for dir in [&mixed, &unsigned, &shared, &readable, &linked] {
+            let err = claim_user_runtime_dir(Some(dir.path())).unwrap_err();
+            assert_eq!(err.code(), "UNSAFE_RUNTIME_DIR");
+            assert!(!dir.path().join(OWNER_MARK).exists());
+        }
     }
 }
