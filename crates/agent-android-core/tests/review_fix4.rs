@@ -4,10 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_android_core::policy::ApprovalPolicyMode;
 use agent_android_core::{
-    AndroidAction, AndroidClient, CoreError, FillSecretRequest, FlowRunOptions,
-    InMemorySecretProvider, MockAndroidBackend, ObserveOptions, RpcDispatcher, ScriptRunOptions,
-    execute_flow, parse_flow_str, run_script,
+    AndroidAction, AndroidClient, ApprovalDecisionKind, CoreError, FillSecretRequest,
+    FlowRunOptions, InMemorySecretProvider, MockAndroidBackend, ObserveOptions, RpcDispatcher,
+    ScriptRunOptions, execute_flow, parse_flow_str, run_script,
 };
 use agent_android_protocol::{AxBounds, InputFastEvent};
 use serde_json::{Value, json};
@@ -865,37 +866,327 @@ async fn a_ref_from_a_redacted_observation_compares_redacted_with_redacted() {
     }
 }
 
-/// A press that reads the screen again, after closing a banner or the keyboard, asks for approval
-/// when that read shows a password screen.
+/// How the screen is read again before a press: after closing a banner over a ref tap, or after
+/// closing the keyboard over the button.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ReadAgain {
+    Banner,
+    Keyboard,
+}
+
+/// A device under `mode` whose screen reads `first` when the press is judged and `second` when it
+/// is read again, with the tap that goes with it.
+async fn read_twice(
+    mode: ApprovalPolicyMode,
+    how: ReadAgain,
+    first: &str,
+    second: &str,
+) -> (Device, Value) {
+    let mut device = Device::new();
+    device.client = client_on(&device.backend, &device.runtime).with_approval_mode(mode);
+    device.show(first);
+    let element = reference(&device.observe().await, "Continue", 0);
+    cover(&device, how, first, second);
+    let value = match how {
+        ReadAgain::Keyboard => json!({"action": "tap", "selector": "Continue"}),
+        ReadAgain::Banner => {
+            json!({"action": "tap", "ref": element, "display_id": 0, "banner_guard": true})
+        }
+    };
+    (device, value)
+}
+
+fn cover(device: &Device, how: ReadAgain, first: &str, second: &str) {
+    let hierarchy = |nodes: &str| format!(r#"<hierarchy rotation="0">{nodes}</hierarchy>"#);
+    let keyboard = how == ReadAgain::Keyboard;
+    let mut state = device.backend.state.lock().unwrap();
+    state.next_ax_xml = [hierarchy(first), hierarchy(second)].into();
+    state.keyboard_shown = keyboard;
+    state.shade_expanded = !keyboard;
+    state.ime_bounds = keyboard.then(|| AxBounds::new(0, 800, 1080, 1600));
+}
+
+fn taps(device: &Device) -> usize {
+    let log = device.backend.state.lock().unwrap().action_log.clone();
+    log.iter()
+        .filter(|sent| sent.get("double_tap").is_some())
+        .count()
+}
+
+/// A receipt for `value` as it stands, approved by an operator.
+fn receipt_for(device: &Device, value: &Value) -> Value {
+    let mut value = value.clone();
+    value["session_key"] = json!("sess");
+    let action: AndroidAction = serde_json::from_value(value).unwrap();
+    let broker = device.client.approval_broker();
+    let card = broker.request_approval(
+        "sess",
+        "REVIEW-FIX4",
+        "",
+        "tap",
+        &serde_json::to_value(&action).unwrap(),
+        "Approve",
+        Some(60),
+        false,
+    );
+    broker
+        .decide(
+            &card.card_id,
+            ApprovalDecisionKind::AllowOnce,
+            "operator",
+            None,
+        )
+        .unwrap();
+    serde_json::to_value(
+        broker
+            .issue_receipt_for_card(&card.card_id, APP, 0)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// A risk that shows only when the screen is read again is judged as the approval mode says:
+/// `--confirm-risky` covers it under `confirm_flag` alone.
 #[tokio::test]
 async fn a_screen_read_again_before_the_press_is_judged_again() {
+    use ApprovalPolicyMode::{BrokerRequired, ConfirmFlag, DenyAll};
     let plain = button("Continue", WIDE);
     let secret = secret_field() + &button("Continue", WIDE);
-    let hierarchy = |nodes: &str| format!(r#"<hierarchy rotation="0">{nodes}</hierarchy>"#);
-    for keyboard in [false, true] {
-        let device = Device::new();
-        device.show(&plain);
-        let element = reference(&device.observe().await, "Continue", 0);
-        {
-            let mut state = device.backend.state.lock().unwrap();
-            state.next_ax_xml = [hierarchy(&plain), hierarchy(&secret)].into();
-            state.keyboard_shown = keyboard;
-            state.shade_expanded = !keyboard;
-            state.ime_bounds = keyboard.then(|| AxBounds::new(0, 800, 1080, 1600));
+    for how in [ReadAgain::Banner, ReadAgain::Keyboard] {
+        for (mode, confirm_risky, refused) in [
+            (ConfirmFlag, false, Some("APPROVAL_REQUIRED")),
+            (ConfirmFlag, true, None),
+            (BrokerRequired, false, Some("APPROVAL_RECEIPT_REQUIRED")),
+            (BrokerRequired, true, Some("APPROVAL_RECEIPT_REQUIRED")),
+            (DenyAll, false, Some("APPROVAL_DENIED_BY_POLICY")),
+            (DenyAll, true, Some("APPROVAL_DENIED_BY_POLICY")),
+        ] {
+            let (device, mut value) = read_twice(mode, how, &plain, &secret).await;
+            value["confirm_risky"] = json!(confirm_risky);
+            let got = device.act(value).await;
+            let case = format!("{how:?} {mode:?} confirm_risky={confirm_risky}");
+            assert_eq!(got.as_ref().err().map(String::as_str), refused, "{case}");
+            assert_eq!(taps(&device), usize::from(refused.is_none()), "{case}");
         }
-        let value = if keyboard {
-            json!({"action": "tap", "selector": "Continue"})
-        } else {
-            json!({"action": "tap", "ref": element, "display_id": 0, "banner_guard": true})
-        };
-        let got = device.act(value).await;
-        assert_eq!(got.unwrap_err(), "APPROVAL_REQUIRED", "keyboard={keyboard}");
-        let log = device.backend.state.lock().unwrap().action_log.clone();
-        assert!(
-            log.iter().all(|sent| sent.get("double_tap").is_none()),
-            "{log:?}"
-        );
     }
+}
+
+/// A receipt covers what was on the screen when it was given: the same risk on the second read,
+/// and none that only that read shows.
+#[tokio::test]
+async fn a_receipt_covers_only_the_risk_the_first_read_showed() {
+    let plain = button("Continue", WIDE);
+    let secret = secret_field() + &button("Continue", WIDE);
+    for how in [ReadAgain::Banner, ReadAgain::Keyboard] {
+        for (first, pressed) in [(&plain, false), (&secret, true)] {
+            let (device, mut value) =
+                read_twice(ApprovalPolicyMode::BrokerRequired, how, first, &secret).await;
+            value["approval_receipt"] = receipt_for(&device, &value);
+            let got = device.act(value).await;
+            let want = (!pressed).then_some("APPROVAL_RECEIPT_REQUIRED");
+            assert_eq!(
+                got.as_ref().err().map(String::as_str),
+                want,
+                "{how:?}: {got:?}"
+            );
+            assert_eq!(taps(&device), usize::from(pressed), "{how:?}");
+        }
+    }
+}
+
+/// An app on the block list that only the second read shows is judged as it is on the first.
+#[tokio::test]
+async fn a_blocked_app_shown_by_the_second_read_is_not_pressed() {
+    let plain = button("Continue", WIDE);
+    let other = plain.replace(APP, "com.blocked.bank");
+    let block = |device: &mut Device| {
+        let placeholder = AndroidClient::mock(false, false, false, None, None);
+        let client = std::mem::replace(&mut device.client, placeholder);
+        device.client = client.with_blocked_prefixes(vec!["com.blocked".into()]);
+    };
+    for (mode, confirm_risky, pressed) in [
+        (ApprovalPolicyMode::ConfirmFlag, false, false),
+        // `--confirm-risky` lets such an app be navigated, on either read.
+        (ApprovalPolicyMode::ConfirmFlag, true, true),
+        (ApprovalPolicyMode::BrokerRequired, false, false),
+        (ApprovalPolicyMode::BrokerRequired, true, false),
+        (ApprovalPolicyMode::DenyAll, true, false),
+    ] {
+        let (mut device, mut value) = read_twice(mode, ReadAgain::Keyboard, &plain, &other).await;
+        block(&mut device);
+        value["confirm_risky"] = json!(confirm_risky);
+        let got = device.act(value).await;
+        assert_eq!(
+            got.as_ref().err().map(String::as_str),
+            (!pressed).then_some("BLOCKED_SENSITIVE_APP"),
+            "{mode:?} confirm_risky={confirm_risky}"
+        );
+        assert_eq!(taps(&device), usize::from(pressed));
+    }
+}
+
+/// A sum is compared whole, however it is written, and so are the words around it.
+#[tokio::test]
+async fn a_ref_is_stale_once_any_part_of_a_sum_or_the_words_around_it_change() {
+    let row = |said: &str| text(said, 900) + &button("Accept", [760, 900, 1040, 1000]);
+    for (before, after) in [
+        ("1 000 €", "2 000 €"),
+        ("1\u{a0}500 ₽", "7\u{a0}500 ₽"),
+        ("1 000,00 zł", "2 000,00 zł"),
+        ("$1 000", "$1 500"),
+        ("5만 3천원", "7만 3천원"),
+        ("1억 5,000만원", "2억 5,000만원"),
+        ("Rp500.000", "Rp900.000"),
+        ("500.000đ", "900.000đ"),
+        ("500 руб.", "900 руб."),
+        ("CHF 500", "CHF 900"),
+        ("-$500", "$500"),
+        ("$5K", "$9K"),
+        ("3万5000円", "4万5000円"),
+        ("잔액 조회 100,000원", "잔액 조회 200,000원"),
+        ("₩5,000 viewing fee", "₩9,000 viewing fee"),
+        ("Kim ₩12,000", "Park ₩12,000"),
+        ("Send ₩12,000", "Receive ₩12,000"),
+        ("₩12,000 · 59s", "₩13,000 · 57s"),
+    ] {
+        let err = ref_across(&row(before), &row(after), "Accept", 0)
+            .await
+            .expect_err(&format!("{before} -> {after}"));
+        assert_eq!(err.code(), "STALE_REF", "{before} -> {after}");
+    }
+}
+
+/// Seconds, viewers and trailing dots change by themselves.
+#[tokio::test]
+async fn a_ref_stays_good_while_seconds_viewers_and_dots_tick() {
+    let row = |said: &str| text(said, 900) + &button("Accept", [760, 900, 1040, 1000]);
+    for (before, after) in [
+        ("₩12,000 · 59s", "₩12,000 · 57s"),
+        ("₩12,000 · 00분 59초", "₩12,000 · 00분 57초"),
+        ("59秒", "57秒"),
+        ("₩12,000 · 128명 보는 중", "₩12,000 · 131명 보는 중"),
+        (
+            "₩12,000 · 1,234명이 보고 있어요",
+            "₩12,000 · 1,301명이 보고 있어요",
+        ),
+        ("1,234 watching", "1,301 watching"),
+        (
+            "$5 · 1,234 people are viewing",
+            "$5 · 1,301 people are viewing",
+        ),
+        ("조회수 1,234회", "조회수 1,301회"),
+        ("₩12,000 · 3개 남음", "₩12,000 · 2개 남음"),
+        ("Searching.", "Searching.."),
+        ("Searching...", "Searching"),
+    ] {
+        for screen in [false, true] {
+            let show = |said: &str| if screen { list(&row(said)) } else { row(said) };
+            // In a list a row is compared by all its text, counts of things included.
+            if screen && before.contains("남음") {
+                continue;
+            }
+            let result = ref_across(&show(before), &show(after), "Accept", 0).await;
+            assert!(result.is_ok(), "{before} -> {after}: {result:?}");
+        }
+    }
+}
+
+/// A message field and a button on one line, the field reading `typed`.
+fn composer(typed: &str, name: &str) -> String {
+    node(
+        "EditText",
+        &format!(r#"text="{typed}" clickable="true" focused="true""#),
+        [40, 900, 740, 1000],
+    ) + &button(name, [760, 900, 1040, 1000])
+}
+
+/// Look at the field reading `hint`, type `typed` into it, press the button by the ref from before.
+async fn type_then_press(
+    screen: fn(&str) -> String,
+    (hint, typed): (&str, &str),
+    name: &str,
+) -> Result<(), String> {
+    let device = Device::new();
+    device.show(&screen(hint));
+    let element = reference(&device.observe().await, name, 0);
+    device
+        .act(json!({"action": "type_text", "text": typed}))
+        .await?;
+    device.show(&screen(typed));
+    let mut tap = follow(&element);
+    tap["confirm_risky"] = json!(true);
+    device.act(tap).await.map(drop)
+}
+
+/// The case, its screen by what the field reads, what it reads before and after typing, the button
+/// and whether that is pressed.
+type Typing = (
+    &'static str,
+    fn(&str) -> String,
+    (&'static str, &'static str),
+    &'static str,
+    bool,
+);
+
+/// What is typed into a field does not make the button beside it stale, unless the button is a
+/// risky one and a sum changed.
+#[tokio::test]
+async fn a_ref_stays_good_across_typing_into_the_field_beside_it() {
+    let send = |typed: &str| composer(typed, "Send");
+    let go = |typed: &str| composer(typed, "Go");
+    let post = |typed: &str| list(&composer(typed, "Post"));
+    let next = |typed: &str| composer(typed, "Next");
+    let pay = |typed: &str| composer(typed, "Pay");
+    let transfer = |typed: &str| text("송금", 200) + &composer(typed, "다음");
+    let cases: [Typing; 11] = [
+        ("chat", send, ("Message", "see you at 5"), "Send", true),
+        ("search", go, ("Search", "shoes 42"), "Go", true),
+        ("in a list", post, ("Comment", "Nice"), "Post", true),
+        ("plain button", next, ("Amount", "50,000"), "Next", true),
+        ("pay", pay, ("Amount", "50000"), "Pay", false),
+        ("pay another sum", pay, ("10,000", "90,000"), "Pay", false),
+        ("pay the same sum", pay, ("50000", "50,000"), "Pay", true),
+        ("pay a memo", pay, ("Memo", "lunch"), "Pay", true),
+        ("send a sum", send, ("Message", "₩50,000"), "Send", false),
+        (
+            "transfer screen",
+            transfer,
+            ("Amount", "50000"),
+            "다음",
+            false,
+        ),
+        (
+            "transfer screen, no number",
+            transfer,
+            ("Memo", "lunch"),
+            "다음",
+            true,
+        ),
+    ];
+    for (case, screen, typed, name, pressed) in cases {
+        let got = type_then_press(screen, typed, name).await;
+        let want = (!pressed).then_some("STALE_REF");
+        assert_eq!(got.as_ref().err().map(String::as_str), want, "{case}");
+    }
+}
+
+/// Inline replies: of two buttons of one name, the ref still finds its own after typing beside it.
+#[tokio::test]
+async fn one_of_two_equal_buttons_stays_good_across_typing_beside_it() {
+    let line = |typed: &str, y: i32, focused: bool| {
+        node(
+            "EditText",
+            &format!(r#"text="{typed}" clickable="true" focused="{focused}""#),
+            [40, y, 740, y + 100],
+        ) + &button("Reply", [760, y, 1040, y + 100])
+    };
+    let screen = |typed: &str| list(&(line("Comment", 300, false) + &line(typed, 900, true)));
+    let device = Device::new();
+    device.show(&screen("Comment"));
+    let second = reference(&device.observe().await, "Reply", 1);
+    device.show(&screen("Nice"));
+    let got = device.act(follow(&second)).await;
+    assert!(got.is_ok(), "{got:?}");
 }
 
 /// F4: paying, ordering, transferring and sending buttons of other languages need approval.

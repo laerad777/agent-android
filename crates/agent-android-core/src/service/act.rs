@@ -994,7 +994,7 @@ impl AndroidClient {
             && !effective_confirm
             && tap_risk_triggered
         {
-            if let Some(risk) = tap_risk {
+            if let Some(risk) = &tap_risk {
                 policy_res = Err(risk.approval_required(&act_name));
             }
         }
@@ -1241,6 +1241,39 @@ impl AndroidClient {
         let mut banner_dismissed = false;
         // Whether the screen was read again after the gates.
         let mut looked_again = false;
+        // What that shows has to pass the gates too. `--confirm-risky` approves it unseen under
+        // `confirm_flag` only; otherwise an approval covers just the risk the first read showed.
+        let flag_approves =
+            req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag;
+        let judge_second = |risk: TapRisk| -> CoreResult<()> {
+            if flag_approves || tap_risk.as_ref() == Some(&risk) {
+                return Ok(());
+            }
+            let (code, next) = match self.policy.approval_mode {
+                ApprovalPolicyMode::ConfirmFlag => return Err(risk.approval_required(&act_name)),
+                ApprovalPolicyMode::BrokerRequired => (
+                    "APPROVAL_RECEIPT_REQUIRED",
+                    "No receipt covers it: send the action again to get an approval card for this screen.",
+                ),
+                ApprovalPolicyMode::DenyAll => (
+                    "APPROVAL_DENIED_BY_POLICY",
+                    "Approval policy mode `deny_all` refuses it.",
+                ),
+            };
+            Err(CoreError::policy_with_details(
+                code,
+                format!(
+                    "Action '{act_name}' was not sent: the screen read again before the press is risky ({}: {:?}). {next}",
+                    risk.kind, risk.matched
+                ),
+                json!({
+                    "approval_mode": self.policy.approval_mode.as_str(),
+                    "risk_kind": risk.kind,
+                    "matched": risk.matched,
+                    "package": risk.package,
+                }),
+            ))
+        };
         if req.banner_guard {
             let st_opt = match cached_status {
                 Some(st) => Some(st),
@@ -1321,6 +1354,9 @@ impl AndroidClient {
                     .await
                     .map_err(|err| unread_target(raw_ref, &err, &act_name, effective_confirm))?;
                 resolved_ime_bounds = live_ax.ime_bounds;
+                if let Some(reason) = cut_short(&live_ax) {
+                    judge_second(TapRisk::screen_unreadable(reason))?;
+                }
                 // Closing a banner moves the page, so the element may be anywhere on it now.
                 let live_idx =
                     find_matching_live_node(el, seen, &self.as_observed(&live_ax.nodes, redaction))
@@ -1368,10 +1404,8 @@ impl AndroidClient {
                     let target = req.element_ref.as_deref().unwrap_or("the target");
                     unread_target(target, &err, &act_name, effective_confirm)
                 })?;
-                if let Some(reason) = cut_short(&ax2)
-                    && !effective_confirm
-                {
-                    return Err(TapRisk::screen_unreadable(reason).approval_required(&act_name));
+                if let Some(reason) = cut_short(&ax2) {
+                    judge_second(TapRisk::screen_unreadable(reason))?;
                 }
                 {
                     resolved_ime_bounds = ax2.ime_bounds;
@@ -1404,10 +1438,10 @@ impl AndroidClient {
                         None
                     };
                     if let Some(idx) = re_idx {
-                        let new_pt = pick_unoccluded_tap_point(&ax2.nodes, idx);
-                        resolved_xy = Some(new_pt);
-                        resolved_target_idx = Some(idx);
+                        resolved_xy = Some(pick_unoccluded_tap_point(&ax2.nodes, idx));
                     }
+                    // An index into the first read says nothing about this one.
+                    resolved_target_idx = re_idx;
                     resolved_ax_nodes = ax2.nodes;
                     looked_again = true;
                 }
@@ -1426,11 +1460,8 @@ impl AndroidClient {
             }
         }
 
-        // What is pressed is what that second read showed, so that has to pass the gate as well.
-        if looked_again
-            && !effective_confirm
-            && let Some((x, y)) = resolved_xy
-        {
+        // What is pressed is what that second read showed, so that has to pass the gates as well.
+        if looked_again && let Some((x, y)) = resolved_xy {
             let target = resolved_target_idx.and_then(|i| resolved_ax_nodes.get(i));
             let presses = press_gate::presses_of(
                 &act_name,
@@ -1441,15 +1472,52 @@ impl AndroidClient {
                     screen: None,
                 },
             );
-            let risk = inspect_tap_risk_with_packages(&resolved_ax_nodes, x, y, target)
-                .0
-                .or_else(|| {
-                    press_gate::inspect(&resolved_ax_nodes, &presses)
-                        .risk()
-                        .cloned()
-                });
+            let (risk, mut packages) =
+                inspect_tap_risk_with_packages(&resolved_ax_nodes, x, y, target);
+            // A blocked app that the first read did not show is checked as if it had.
+            let (screen_w, screen_h) = self
+                .last_obs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|o| (o.width, o.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((1080, 2400));
+            let by_area = sensitive_packages_by_area(
+                &self.policy,
+                &resolved_ax_nodes,
+                screen_w,
+                screen_h,
+                0.15,
+            );
+            packages.extend(by_area.into_iter().map(|(package, _)| package));
+            let shown_before = |package: &String| {
+                effective_fg_pkgs
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(package))
+            };
+            if packages
+                .iter()
+                .any(|p| self.policy.is_sensitive_package(p) && !shown_before(p))
+            {
+                let mut all = effective_fg_pkgs.clone();
+                all.extend(packages);
+                self.policy.check_action_preflight(
+                    &act_name,
+                    target_package,
+                    &all,
+                    resolved_label.as_deref(),
+                    req.uri.as_deref(),
+                    flag_approves,
+                )?;
+            }
+            let risk = risk.or_else(|| {
+                press_gate::inspect(&resolved_ax_nodes, &presses)
+                    .risk()
+                    .cloned()
+            });
             if let Some(risk) = risk {
-                return Err(risk.approval_required(&act_name));
+                judge_second(risk)?;
             }
         }
 

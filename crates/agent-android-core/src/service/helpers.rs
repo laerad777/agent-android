@@ -1,5 +1,6 @@
 //! Pure helper functions shared by `AndroidClient` submodules.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -20,6 +21,8 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::error::{CoreError, CoreResult};
+use crate::policy::{inspect_tap_risk, is_text_input_node};
+use crate::press_gate;
 
 pub(super) fn ax_node_to_ui_element(idx: usize, n: AxNode, source: &str) -> UiElement {
     UiElement {
@@ -268,7 +271,7 @@ pub(super) fn has_empty_webview_shell(nodes: &[AxNode]) -> bool {
 }
 
 /// Text that changes by itself while a screen stands still: clocks and playback positions, how long
-/// ago something was, and countdowns.
+/// ago something was, countdowns, and how many are watching.
 static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:(?:오전|오후|上午|下午|午前|午後)\s*)?\b\d{1,2}(?::\d{2}){1,2}(?:\s*[ap]\.?m\b\.?)?",
@@ -279,15 +282,35 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+(?:전|남음|남았\S*|후)",
         r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+",
         r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+(?:前|後|后)",
+        // Countdowns to the second. A bare "59s" only where it stands by itself: "iPhone 5s".
+        r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\b",
+        r"|(?:\d+\s*(?:小时|小時|時間|分钟|分鐘|分)\s*)*\d+\s*秒",
+        r"|\b\d+\s*(?:secs?|seconds?)\b",
+        r"|(?:^|[·•|:(\[\-–—]\s*)(?:\d+\s*[hm]\s*)*\d{1,2}s\b",
+        // Viewers and views. "조회" and "view" are also verbs before a sum, so they take "수",
+        // "회" or a colon here, and "views" after a number has to stand by itself.
+        r"|(?:조회\s*수|시청자(?:\s*수)?|보는\s*사람|\b(?:viewers|views)\s*:)\s*[:：]?\s*\d[\d.,]*\s*[천만억]?(?:\s*[회명])?",
+        r"|조회\s*\d[\d.,]*\s*[천만억]?\s*회",
+        r"|\d[\d.,]*(?:\s*[천만万萬])*\+?\s*[명人](?:이|が)?\s*(?:(?:실시간|함께|正在|同时)\s*)?",
+        r"(?:보는|보고|시청|관람|접속|在看|观看|觀看|視聴|閲覧|見て)\S*(?:\s*중\b)?",
+        r"|\d[\d.,]*\s*[km]?\+?\s*(?:(?:people\s+(?:are\s+)?)(?:watching|viewing)|watching|viewers)\b",
+        r"|(?:^|[·•|(\-–—]\s*)\d[\d.,]*\s*[km]?\+?\s*(?:viewing|views)\b",
     ))
     .expect("ticking text regex")
 });
 
-/// A sum of money, or a number grouped like one.
+/// A sum of money, or a number grouped like one, with all of its parts: sign, currency, digits
+/// grouped by spaces ("1 000 €") and Korean or Chinese units ("1억 5,000만원").
 static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:[$€£¥₩₹₽₫₺฿]|\b(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|INR|Rp|Rs\.?))\s*\d|\d\s*(?:(?:[천만억]\s*)?원|[$€£¥₩₹₽₫₺฿円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|zł|đ|руб|TL)\b)|\b\d{1,3}(?:,\d{3})+",
-    )
+    let number = concat!(
+        r"(?:\b\d{1,3}(?:[ \x{a0}\x{2009}\x{202f}]\d{3}\b)+(?:[.,]\d+)?|\d+(?:[.,'’]\d+)*)",
+        r"(?:\s*[십백천만억조十百千万萬億兆]+(?:\s*\d+(?:,\d{3})*)?)*(?:[kmb]\b)?",
+    );
+    let before = r"(?:[$€£¥₩₹₽₫₺฿₴₦₱₪]|\b(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|INR|Rp|Rs\.?))";
+    let after = r"(?:원|[$€£¥₩₹₽₫₺฿₴₦₱₪円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|zł|đ|руб|TL)\b)";
+    Regex::new(&format!(
+        r"(?i)[-−+]?{before}\s*[-−+]?{number}(?:\s*{after})?|[-−+]?{number}\s*{after}|[-−+]?\b\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
+    ))
     .expect("amount regex")
 });
 
@@ -295,14 +318,19 @@ static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 type Row<'a> = Vec<(&'a str, &'a str, u64)>;
 
 /// What a node says about the line it stands on: the texts of the app drawn across the same
-/// height, which tell one "Open" of a list from the next.
-fn row_context<'a>(target: &AxNode, nodes: &'a [AxNode]) -> Row<'a> {
+/// height, which tell one "Open" of a list from the next. Only the nodes that are `wanted`.
+fn row_context<'a>(
+    target: &AxNode,
+    nodes: &'a [AxNode],
+    wanted: impl Fn(&AxNode) -> bool,
+) -> Row<'a> {
     let b = target.bounds;
     let mut context: Vec<_> = nodes
         .iter()
         .filter(|n| {
             let (_, y) = n.center();
-            !n.is_ime
+            wanted(n)
+                && !n.is_ime
                 && n.package == target.package
                 && n.bounds != b
                 && y >= b.y
@@ -316,12 +344,15 @@ fn row_context<'a>(target: &AxNode, nodes: &'a [AxNode]) -> Row<'a> {
     context
 }
 
-/// A row without what ticks in it.
+/// A row without what ticks in it, the dots of "Searching..." included.
 fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
     let kept = |text: &str| {
         let rest = TICKING_RE.replace_all(text, "");
         if rest.chars().any(char::is_alphanumeric) {
-            rest.trim().to_string()
+            rest.trim()
+                .trim_end_matches(['.', '…', '‥'])
+                .trim_end()
+                .to_string()
         } else {
             String::new()
         }
@@ -335,13 +366,12 @@ fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
     row
 }
 
-/// What a row says about money: the whole of each text that holds a sum, since a sum may be written
-/// in parts ("1 000 €", "5만 3천원"). Hidden text may be one, so its digest counts as one.
+/// The sums of money on a row. Hidden text may be one, so its digest counts as one.
 fn amounts(row: &[(String, String, u64)]) -> (Vec<&str>, Vec<u64>) {
     let mut sums: Vec<_> = row
         .iter()
         .flat_map(|(text, desc, _)| [text.as_str(), desc.as_str()])
-        .filter(|text| AMOUNT_RE.is_match(text))
+        .flat_map(|text| AMOUNT_RE.find_iter(text).map(|m| m.as_str()))
         .collect();
     sums.sort_unstable();
     sums.dedup();
@@ -349,24 +379,81 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<&str>, Vec<u64>) {
     (sums, hidden)
 }
 
+/// The words of a text that have to stay on the row: all of it, or of a text that holds a sum what
+/// is written around the sums ("Kim ₩12,000"). Other texts with numbers may count on by themselves.
+fn words(text: &str) -> Cow<'_, str> {
+    if AMOUNT_RE.is_match(text) {
+        let around = AMOUNT_RE.replace_all(text, "");
+        let around: String = around.chars().filter(|c| !c.is_numeric()).collect();
+        Cow::Owned(around.trim().to_string())
+    } else if text.chars().any(char::is_numeric) {
+        Cow::Borrowed("")
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Whether each name or sentence of `before` is still on the row, if need be with more words after
-/// it ("Mina is typing..."). Texts with numbers may count on by themselves.
+/// it ("Mina is typing...").
 fn names_stay(before: &[(String, String, u64)], now: &[(String, String, u64)]) -> bool {
-    let stays = |said: &str| {
+    fn texts(row: &[(String, String, u64)]) -> impl Iterator<Item = &str> {
+        row.iter()
+            .flat_map(|(text, desc, _)| [text.as_str(), desc.as_str()])
+    }
+    let now: Vec<_> = texts(now)
+        .flat_map(|text| [Cow::Borrowed(text), words(text)])
+        .collect();
+    texts(before).map(words).all(|said| {
         said.is_empty()
-            || said.chars().any(char::is_numeric)
-            || now
-                .iter()
-                .flat_map(|(text, desc, _)| [text, desc])
-                .any(|t| {
-                    t.strip_prefix(said).is_some_and(|rest| {
-                        rest.is_empty() || rest.starts_with(char::is_whitespace)
-                    })
-                })
+            || now.iter().any(|t| {
+                t.strip_prefix(&*said)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            })
+    })
+}
+
+/// What is typed into a field is left out of the row, but a button that moves money or does
+/// something as risky is not pressed once a sum typed beside it has changed. One that moves money
+/// is held to every number there, since an amount field need not name its currency.
+fn typed_sums_stay(
+    name: &str,
+    (observed, seen): (&AxNode, &[AxNode]),
+    (node, live): (&AxNode, &[AxNode]),
+) -> Result<(), Stale> {
+    // The digits of a password are no sum.
+    let field = |n: &AxNode| is_text_input_node(n) && !n.password;
+    let before = row_context(observed, seen, field);
+    let now = row_context(node, live, field);
+    if before == now {
+        return Ok(());
+    }
+    let (x, y) = node.center();
+    let risk = inspect_tap_risk(live, x, y, Some(node));
+    let money = risk.as_ref().is_some_and(|r| r.payment) || press_gate::asks_for_money(live);
+    if !money && !risk.is_some_and(|r| r.is_control()) {
+        return Ok(());
+    }
+    let sums = |row: &Row<'_>| {
+        let mut sums = Vec::new();
+        for text in row.iter().flat_map(|&(text, desc, _)| [text, desc]) {
+            if money {
+                sums.push(text.chars().filter(|c| c.is_numeric()).collect::<String>());
+            } else {
+                sums.extend(AMOUNT_RE.find_iter(text).map(|m| m.as_str().to_string()));
+            }
+        }
+        sums.retain(|sum| !sum.is_empty());
+        sums.sort_unstable();
+        let hidden: Vec<_> = row.iter().map(|r| r.2).filter(|&h| h != 0).collect();
+        (sums, hidden)
     };
-    before
-        .iter()
-        .all(|(text, desc, _)| stays(text) && stays(desc))
+    if sums(&before) == sums(&now) {
+        return Ok(());
+    }
+    Err(Stale {
+        cause: "row_changed",
+        what: format!("the amount typed beside {name} changed"),
+    })
 }
 
 /// Whether the node scrolls with a list, so that its place may be taken by the next entry.
@@ -473,7 +560,8 @@ fn owned_pairs(row: &[(String, String, u64)]) -> impl Iterator<Item = (&str, &st
 /// The only element of its name has to be the same child of its container, beside the same names
 /// and sums of money, and in a list beside the same text. Several elements of one name are told
 /// apart by the text of their rows; where that does not tell, none of them may have moved. What
-/// ticks by itself is left out wherever the rest still tells.
+/// ticks by itself is left out wherever the rest still tells, and so is what is typed into a field,
+/// except for a sum typed beside a risky button.
 pub(super) fn find_matching_live_node(
     el: &UiElement,
     seen: &[AxNode],
@@ -518,7 +606,7 @@ pub(super) fn find_matching_live_node(
             gone()
         });
     };
-    let row = row_context(observed, seen);
+    let not_typed = |n: &AxNode| !is_text_input_node(n);
     let count = |nodes: &[AxNode]| nodes.iter().filter(|n| named(n)).count();
     if count(seen) == 1 && count(live) == 1 {
         let node = &live[found];
@@ -528,7 +616,8 @@ pub(super) fn find_matching_live_node(
                 what: format!("{name} is at another place inside its container"),
             });
         }
-        let (before, now) = (lasting(&row), lasting(&row_context(node, live)));
+        let before = lasting(&row_context(observed, seen, not_typed));
+        let now = lasting(&row_context(node, live, not_typed));
         if in_list(observed, seen) || in_list(node, live) {
             if before != now {
                 return Err(row_changed(&name, owned_pairs(&before), owned_pairs(&now)));
@@ -548,18 +637,46 @@ pub(super) fn find_matching_live_node(
                 return Err(row_changed(&name, owned_pairs(&before), owned_pairs(&now)));
             }
         }
+        typed_sums_stay(&name, (observed, seen), (node, live))?;
         return Ok(found);
     }
+    let whole = |n: &AxNode, nodes| row_context(n, nodes, |_| true);
+    let row = whole(observed, seen);
+    let places = |nodes: &[AxNode]| {
+        let mut places: Vec<_> = nodes.iter().filter(|n| named(n)).map(at).collect();
+        places.sort_unstable();
+        places
+    };
     // Rows that differ only by what ticks are told apart by it.
     let steady = lasting(&row);
     let tells = !steady.is_empty()
         && seen
             .iter()
-            .filter(|n| alike(n) && lasting(&row_context(n, seen)) == steady)
+            .filter(|n| alike(n) && lasting(&whole(n, seen)) == steady)
             .count()
             == 1;
+    // Typing changes a row, and may leave another one reading as it did, but not which element
+    // stands where: where none moved and the field typed into is on the row of the one at the old
+    // place, the rest of that row says whether it is still the same.
+    let typed_into = live
+        .iter()
+        .position(|n| alike(n) && at(n) == here)
+        .filter(|&i| {
+            let node = &live[i];
+            let focused = |n: &AxNode| is_text_input_node(n) && n.focused;
+            places(seen) == places(live)
+                && !row_context(node, live, focused).is_empty()
+                && row_context(node, live, is_text_input_node)
+                    != row_context(observed, seen, is_text_input_node)
+                && lasting(&row_context(node, live, not_typed))
+                    == lasting(&row_context(observed, seen, not_typed))
+        });
+    if let Some(i) = typed_into {
+        typed_sums_stay(&name, (observed, seen), (&live[i], live))?;
+        return Ok(i);
+    }
     let same = |n: &AxNode| {
-        let now = row_context(n, live);
+        let now = whole(n, live);
         if tells {
             lasting(&now) == steady
         } else {
@@ -573,18 +690,13 @@ pub(super) fn find_matching_live_node(
             .iter()
             .filter(|n| alike(n))
             .min_by_key(|n| n.bounds.y.abs_diff(here.1))
-            .map(|n| row_context(n, live))
+            .map(|n| whole(n, live))
             .unwrap_or_default();
         return Err(row_changed(&name, pairs(&row), pairs(&nearest)));
     };
     if same_row.next().is_none() && !row.is_empty() {
         return Ok(first);
     }
-    let places = |nodes: &[AxNode]| {
-        let mut places: Vec<_> = nodes.iter().filter(|n| named(n)).map(at).collect();
-        places.sort_unstable();
-        places
-    };
     let ambiguous = || Stale {
         cause: "ambiguous",
         what: format!(

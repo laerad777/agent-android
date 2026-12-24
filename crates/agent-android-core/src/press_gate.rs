@@ -872,6 +872,14 @@ fn hidden_on_ordinary_screen(node: &AxNode) -> bool {
     node.masked_identity != 0 && !node.masked_on_sensitive
 }
 
+/// Whether the screen asks for a payment or a transfer.
+pub(crate) fn asks_for_money(nodes: &[AxNode]) -> bool {
+    matches!(
+        classify_screen(nodes),
+        Some((ScreenClass::Payment | ScreenClass::Transfer, _))
+    )
+}
+
 /// Payment, transfer, sign-in or destructive screen, with what gave it away.
 ///
 /// Structure (a password field), titles and questions count on any screen. Weaker evidence, which
