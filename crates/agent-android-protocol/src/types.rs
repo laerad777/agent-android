@@ -194,6 +194,13 @@ fn is_false(value: &bool) -> bool {
 /// Only `PartialEq` is derived (not `Eq`) because the `range_*` fields are `f64`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AxNode {
+    /// Not zero when text of the node was hidden from output: a keyed digest of the name it had,
+    /// so that nodes which read alike after masking are still told apart. Never serialized.
+    #[serde(skip)]
+    pub masked_identity: u64,
+    /// Set on a hidden node when the screen was a sensitive one before anything was hidden.
+    #[serde(skip)]
+    pub masked_on_sensitive: bool,
     #[serde(rename = "ref")]
     pub element_ref: Option<String>,
     pub index: i32,

@@ -866,6 +866,12 @@ fn commits_nothing(nodes: &[AxNode], press: PressAt) -> bool {
     }
 }
 
+/// A node whose text was hidden on a screen that asked for nothing. What is left of it, action
+/// words and a password mark, must not make the screen a sensitive one.
+fn hidden_on_ordinary_screen(node: &AxNode) -> bool {
+    node.masked_identity != 0 && !node.masked_on_sensitive
+}
+
 /// Payment, transfer, sign-in or destructive screen, with what gave it away.
 ///
 /// Structure (a password field), titles and questions count on any screen. Weaker evidence, which
@@ -878,6 +884,9 @@ fn classify_screen(nodes: &[AxNode]) -> Option<(ScreenClass, &AxNode)> {
     let has_field = shown().any(|n| is_text_input_node(n) && !is_search_field(n));
     let answerable = answerable(nodes);
     let spelled_out = shown().find_map(|node| {
+        if hidden_on_ordinary_screen(node) {
+            return None;
+        }
         if node.password {
             return Some((ScreenClass::SignIn, node));
         }
@@ -947,7 +956,8 @@ pub(crate) fn is_sensitive_screen(nodes: &[AxNode]) -> bool {
 
 /// Whether the screen asks for a secret code.
 fn asks_for_code(nodes: &[AxNode]) -> bool {
-    nodes.iter().filter(|n| !n.is_ime).any(|n| {
+    let shown = |n: &&AxNode| !n.is_ime && !hidden_on_ordinary_screen(n);
+    nodes.iter().filter(shown).any(|n| {
         n.password
             || (!is_button_like_node(n)
                 && [&n.text, &n.content_desc, &n.label, &n.hint]

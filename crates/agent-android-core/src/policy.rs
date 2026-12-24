@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::approval::{ApprovalBroker, ApprovalReceipt, VerifiedApprovalReceipt};
+use crate::backend::MASKED_STATE;
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::privacy::normalize_for_matching;
 use crate::runtime_paths::{ensure_private_dir, read_private_bytes, write_private_bytes};
@@ -895,7 +896,8 @@ fn split_label_risk(nodes: &[AxNode], label: &SplitLabel) -> TapRisk {
 /// Whether the node is a text input or search field rather than a pressable control.
 pub(crate) fn is_text_input_node(node: &AxNode) -> bool {
     let class = node.class_name.to_ascii_lowercase();
-    node.password
+    // A node only masked as a password one stays what it was: a blanked button is a button.
+    (node.password && node.state_desc != MASKED_STATE)
         || node.role == "input"
         || class.contains("edittext")
         || class.contains("textinput")

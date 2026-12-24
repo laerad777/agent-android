@@ -266,8 +266,37 @@ pub(super) fn has_empty_webview_shell(nodes: &[AxNode]) -> bool {
     })
 }
 
-pub(super) fn find_matching_live_node(el: &UiElement, nodes: &[AxNode]) -> Option<usize> {
-    nodes.iter().position(|n| {
+/// What a node says about the line it stands on: the texts of the app drawn across the same
+/// height, which tell one "Open" of a list from the next.
+fn row_context<'a>(target: &AxNode, nodes: &'a [AxNode]) -> Vec<(&'a str, &'a str, u64)> {
+    let b = target.bounds;
+    let mut context: Vec<_> = nodes
+        .iter()
+        .filter(|n| {
+            let (_, y) = n.center();
+            !n.is_ime
+                && n.package == target.package
+                && n.bounds != b
+                && y >= b.y
+                && y < b.y.saturating_add(b.height)
+                && n.bounds.height <= b.height.saturating_mul(3)
+                && !(n.text.is_empty() && n.content_desc.is_empty())
+        })
+        .map(|n| (n.text.as_str(), n.content_desc.as_str(), n.masked_identity))
+        .collect();
+    context.sort_unstable();
+    context
+}
+
+/// The node of `live` that is the element `el` of the observation `seen`, or `None` when that
+/// cannot be told. Its name has to read the same, hidden text included, and so has its row.
+/// Where several nodes read alike and their rows do not tell them apart, none may have moved.
+pub(super) fn find_matching_live_node(
+    el: &UiElement,
+    seen: &[AxNode],
+    live: &[AxNode],
+) -> Option<usize> {
+    let named = |n: &AxNode| {
         let rid_ok = match el.resource_id.as_deref() {
             Some(r) if !r.is_empty() => n.resource_id == r,
             _ => true,
@@ -277,7 +306,34 @@ pub(super) fn find_matching_live_node(el: &UiElement, nodes: &[AxNode]) -> Optio
             _ => true,
         };
         rid_ok && pkg_ok && n.role == el.role && n.label == el.label
-    })
+    };
+    let at = |n: &AxNode| {
+        let b = n.bounds;
+        (b.x, b.y, b.width, b.height)
+    };
+    let here = (el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height);
+    let observed = seen.iter().find(|n| at(n) == here && named(n))?;
+    let alike = |n: &AxNode| named(n) && n.masked_identity == observed.masked_identity;
+    let row = row_context(observed, seen);
+    let mut same_row = live
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| alike(n) && row_context(n, live) == row);
+    let first = same_row.next()?;
+    let one = same_row.next().is_none();
+    let count = |nodes: &[AxNode]| nodes.iter().filter(|n| named(n)).count();
+    if one && (!row.is_empty() || (count(seen) == 1 && count(live) == 1)) {
+        return Some(first.0);
+    }
+    let places = |nodes: &[AxNode]| {
+        let mut places: Vec<_> = nodes.iter().filter(|n| named(n)).map(at).collect();
+        places.sort_unstable();
+        places
+    };
+    if places(seen) != places(live) {
+        return None;
+    }
+    live.iter().position(|n| alike(n) && at(n) == here)
 }
 
 /// P1-CO-03: Occlusion-aware tap point calculation. If `(cx, cy)` of `nodes[target_idx]` is

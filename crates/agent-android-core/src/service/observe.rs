@@ -2458,7 +2458,7 @@ impl AndroidClient {
             self.ref_stabilizer
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .stabilize(&mut elements);
+                .stabilize(&mut elements, &raw_ax_nodes);
         }
 
         // Coordinated Privacy Mode: redact PII in elements, raw AX nodes, AND toasts, and mask

@@ -480,35 +480,36 @@ struct RefStabilizer {
 }
 
 impl RefStabilizer {
-    fn identity_key(el: &UiElement, occ: usize) -> String {
-        format!(
-            "{}|{}|{}|{}|{}",
-            el.package.as_deref().unwrap_or(""),
-            el.resource_id.as_deref().unwrap_or(""),
-            el.role,
-            el.label.trim(),
-            occ
-        )
-    }
-
-    fn stabilize(&mut self, elements: &mut [UiElement]) {
+    /// `nodes` are what `elements` were made from: an element whose name was hidden keeps its
+    /// ref only while the hidden name stays the same.
+    fn stabilize(&mut self, elements: &mut [UiElement], nodes: &[AxNode]) {
+        let hidden: HashMap<(i32, i32, i32, i32), u64> = nodes
+            .iter()
+            .filter(|n| n.masked_identity != 0)
+            .map(|n| {
+                let b = n.bounds;
+                ((b.x, b.y, b.width, b.height), n.masked_identity)
+            })
+            .collect();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut new_active: HashMap<String, String> = HashMap::with_capacity(elements.len());
         let mut still_present: HashSet<String> = HashSet::with_capacity(elements.len());
         for el in elements.iter_mut() {
+            let b = el.bounds;
             let base = format!(
-                "{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}",
                 el.package.as_deref().unwrap_or(""),
                 el.resource_id.as_deref().unwrap_or(""),
                 el.role,
-                el.label.trim()
+                el.label.trim(),
+                hidden.get(&(b.x, b.y, b.width, b.height)).unwrap_or(&0)
             );
             let occ = {
-                let c = counts.entry(base).or_insert(0);
+                let c = counts.entry(base.clone()).or_insert(0);
                 *c += 1;
                 *c
             };
-            let key = Self::identity_key(el, occ);
+            let key = format!("{base}|{occ}");
             let assigned = if let Some(prev_ref) = self.active.get(&key) {
                 prev_ref.clone()
             } else {

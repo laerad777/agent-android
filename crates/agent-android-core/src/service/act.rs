@@ -391,7 +391,8 @@ impl AndroidClient {
         let mut resolved_ime_bounds: Option<AxBounds> = None;
         let mut target_from_raw_coords = false;
         let mut screen_unreadable: Option<String> = None;
-        let mut pinned_el_for_banner_recheck: Option<agent_android_vision::UiElement> = None;
+        let mut pinned_el_for_banner_recheck: Option<(&str, agent_android_vision::UiElement)> =
+            None;
         let mut multi_touch_points: Vec<(i32, i32)> = Vec::new();
 
         if matches!(
@@ -463,22 +464,24 @@ impl AndroidClient {
                     {
                         Ok((live_ax, _)) => {
                             resolved_ime_bounds = live_ax.ime_bounds;
-                            let (live_pt, live_idx) =
-                                resolve_live_ref_match(raw_ref, &el, &live_ax.nodes)?;
+                            let (live_pt, live_idx) = resolve_live_ref_match(
+                                raw_ref,
+                                &el,
+                                &cached_nodes,
+                                &live_ax.nodes,
+                            )?;
                             resolved_xy = Some(live_pt);
                             resolved_target_idx = Some(live_idx);
                             screen_unreadable = cut_short(&live_ax);
                             resolved_ax_nodes = live_ax.nodes;
                         }
+                        // Where the element was is no longer known to be where it is.
                         Err(err) => {
-                            resolved_xy = Some(el.center);
-                            resolved_ax_nodes = cached_nodes;
-                            resolved_ime_bounds = cached_ime;
-                            screen_unreadable = Some(read_failure(&err));
+                            return Err(unread_target(raw_ref, &err, &act_name, effective_confirm));
                         }
                     }
                 } else {
-                    if let Some(idx) = find_matching_live_node(&el, &cached_nodes) {
+                    if let Some(idx) = find_matching_live_node(&el, &cached_nodes, &cached_nodes) {
                         resolved_xy = Some(pick_unoccluded_tap_point(&cached_nodes, idx));
                         resolved_target_idx = Some(idx);
                     } else {
@@ -490,7 +493,7 @@ impl AndroidClient {
                 if resolved_label.is_none() {
                     resolved_label = Some(el.label.clone());
                 }
-                pinned_el_for_banner_recheck = Some(el);
+                pinned_el_for_banner_recheck = Some((raw_ref.as_str(), el));
             } else if let Some(ref sel_val) = req.selector {
                 let q = SelectorQuery::parse_value(sel_val)?;
                 let (ax, _) = self
@@ -1237,8 +1240,8 @@ impl AndroidClient {
             }
         }
         if banner_dismissed {
-            if let Some(ref el) = pinned_el_for_banner_recheck {
-                if let Ok((live_ax, _)) = self
+            if let Some((raw_ref, ref el)) = pinned_el_for_banner_recheck {
+                let (live_ax, _) = self
                     .backend
                     .dump_ax_tree(
                         serial_opt,
@@ -1248,14 +1251,14 @@ impl AndroidClient {
                         Some(Duration::from_secs(5)),
                     )
                     .await
-                {
-                    resolved_ime_bounds = live_ax.ime_bounds;
-                    if let Some(live_idx) = find_matching_live_node(el, &live_ax.nodes) {
-                        resolved_xy = Some(pick_unoccluded_tap_point(&live_ax.nodes, live_idx));
-                        resolved_target_idx = Some(live_idx);
-                    }
-                    resolved_ax_nodes = live_ax.nodes;
-                }
+                    .map_err(|err| unread_target(raw_ref, &err, &act_name, effective_confirm))?;
+                resolved_ime_bounds = live_ax.ime_bounds;
+                // Closing a banner moves the page, so the element may be anywhere on it now.
+                let live_idx = find_matching_live_node(el, &resolved_ax_nodes, &live_ax.nodes)
+                    .ok_or_else(|| gone_ref(raw_ref))?;
+                resolved_xy = Some(pick_unoccluded_tap_point(&live_ax.nodes, live_idx));
+                resolved_target_idx = Some(live_idx);
+                resolved_ax_nodes = live_ax.nodes;
             }
         }
 
@@ -1289,19 +1292,25 @@ impl AndroidClient {
                         Some(Duration::from_secs(6)),
                     )
                     .await;
-                let unread = match &reread {
-                    Ok((ax, _)) => cut_short(ax),
-                    Err(err) => Some(read_failure(err)),
-                };
-                if let Some(reason) = unread
+                // Closing the keyboard moves the page, so the target may be elsewhere now: without
+                // a fresh look it is not pressed where it was.
+                let (ax2, _) = reread.map_err(|err| {
+                    let target = req.element_ref.as_deref().unwrap_or("the target");
+                    unread_target(target, &err, &act_name, effective_confirm)
+                })?;
+                if let Some(reason) = cut_short(&ax2)
                     && !effective_confirm
                 {
-                    // Closing the keyboard moves the page, so the target may be elsewhere now.
                     return Err(TapRisk::screen_unreadable(reason).approval_required(&act_name));
                 }
-                if let Ok((ax2, _)) = reread {
+                {
                     resolved_ime_bounds = ax2.ime_bounds;
-                    let re_idx = if let Some(ref sel_val) = req.selector {
+                    let re_idx = if let Some((raw_ref, ref el)) = pinned_el_for_banner_recheck {
+                        Some(
+                            find_matching_live_node(el, &resolved_ax_nodes, &ax2.nodes)
+                                .ok_or_else(|| gone_ref(raw_ref))?,
+                        )
+                    } else if let Some(ref sel_val) = req.selector {
                         SelectorQuery::parse_value(sel_val).ok().and_then(|q| {
                             let ms = q.find_matches(&ax2.nodes);
                             ms.first()
@@ -3245,26 +3254,42 @@ fn sanitized_audit_params(req: &AndroidAction) -> Value {
     val
 }
 
+fn gone_ref(raw_ref: &str) -> CoreError {
+    CoreError::with_details(
+        "STALE_REF",
+        format!("Element ref '{raw_ref}' is no longer present in live AX tree; re-observe first."),
+        Some("Call `observe` again before retrying.".into()),
+        json!({ "stale_cause": "element_disappeared", "ref": raw_ref }),
+    )
+}
+
+/// The refusal to press where a target was when the screen cannot be read again. No approval
+/// makes it pressable.
+fn unread_target(target: &str, err: &CoreError, act_name: &str, confirmed: bool) -> CoreError {
+    if !confirmed {
+        return TapRisk::screen_unreadable(read_failure(err)).approval_required(act_name);
+    }
+    CoreError::with_details(
+        "STALE_REF",
+        format!(
+            "'{target}' was not pressed: the screen could not be read again ({}).",
+            read_failure(err)
+        ),
+        Some("Call `observe` again before retrying.".into()),
+        json!({ "stale_cause": "screen_unread", "ref": target }),
+    )
+}
+
 /// Re-verify a cached `@eN` reference against fresh live AX nodes, failing closed with `STALE_REF`
 /// both when the element disappears and when it moves by more than 120px.
 fn resolve_live_ref_match(
     raw_ref: &str,
     el: &agent_android_vision::UiElement,
+    seen_nodes: &[AxNode],
     live_nodes: &[AxNode],
 ) -> CoreResult<((i32, i32), usize)> {
-    let Some(live_idx) = find_matching_live_node(el, live_nodes) else {
-        return Err(CoreError::with_details(
-            "STALE_REF",
-            format!(
-                "Element ref '{raw_ref}' is no longer present in live AX tree; re-observe first."
-            ),
-            Some("Call `observe` again before retrying.".into()),
-            json!({
-                "stale_cause": "element_disappeared",
-                "ref": raw_ref,
-            }),
-        ));
-    };
+    let live_idx =
+        find_matching_live_node(el, seen_nodes, live_nodes).ok_or_else(|| gone_ref(raw_ref))?;
     let live_pt = pick_unoccluded_tap_point(live_nodes, live_idx);
     let dx = (live_pt.0 - el.center.0).abs();
     let dy = (live_pt.1 - el.center.1).abs();
@@ -3868,7 +3893,15 @@ mod security_tests {
             bounds: AxBounds::new(100, 100, 200, 80),
             ..Default::default()
         };
-        let err = resolve_live_ref_match("@e1", &el, &[other_node]).unwrap_err();
+        let seen = AxNode {
+            resource_id: "com.example:id/save".into(),
+            package: "com.example".into(),
+            role: el.role.clone(),
+            label: el.label.clone(),
+            bounds: AxBounds::new(el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height),
+            ..Default::default()
+        };
+        let err = resolve_live_ref_match("@e1", &el, &[seen], &[other_node]).unwrap_err();
         assert_eq!(err.code(), "STALE_REF");
         assert_eq!(
             err.to_json_envelope()["details"]["stale_cause"],

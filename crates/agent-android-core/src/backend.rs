@@ -4,7 +4,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_android_protocol::helper_dex::{
@@ -43,7 +44,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::error::{CoreError, CoreResult};
 use crate::eval::{DeviceFileProbe, validate_content_provider_uri, validate_device_eval_path};
 use crate::policy::{
-    match_financial_action_label, match_irreversible_destructive_label, match_risky_label,
+    is_high_severity_payment_or_irreversible, match_financial_action_label, match_risky_label,
 };
 use crate::secrets::ZeroizingSecret;
 use crate::service::recorded_secret_fields;
@@ -119,17 +120,31 @@ fn action_words(text: &str, values: &[ZeroizingSecret]) -> String {
     for value in values {
         rest = rest.replace(value.expose(), " ");
     }
-    // Each list has words the others lack, so every match is kept.
-    let mut words: Vec<String> = [
-        match_irreversible_destructive_label(&rest),
+    // Each list has words the others lack, so every match is kept, the longest phrases first: a
+    // gate that wants "구매하기" is not served by "구매".
+    let mut words: Vec<String> = Vec::new();
+    for word in [
+        is_high_severity_payment_or_irreversible(&rest),
         match_risky_label(&rest),
         match_financial_action_label(&rest),
     ]
     .into_iter()
     .flatten()
-    .collect();
-    words.dedup();
+    {
+        if !words.iter().any(|kept| kept.contains(&word)) {
+            words.push(word);
+        }
+    }
     words.join(" ")
+}
+
+/// Keys [`AxNode::masked_identity`], so that the digest says nothing outside this process.
+static IDENTITY_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn masked_identity(node: &AxNode) -> u64 {
+    // What is typed into a field changes and does not say which field it is.
+    let value = (!is_entry(node)).then_some((&node.text, &node.label));
+    IDENTITY_KEY.hash_one((value, &node.content_desc, &node.hint)) | 1
 }
 
 /// The strings that show what is in an entry field, as opposed to the app's name for it.
@@ -237,6 +252,8 @@ impl TypedSecrets {
         }
         let repeats = |text: &str| values.iter().any(|s| text.contains(s.expose()));
         let any_pin = known.iter().any(|f| f.pin);
+        // Judged on the screen as it is: hiding text must neither open it nor close it.
+        let sensitive = crate::press_gate::is_sensitive_screen(&dump.nodes);
         for node in &mut dump.nodes {
             let in_app = shown.iter().any(|f| f.package == node.package);
             // A keyboard may offer what was typed as a suggestion.
@@ -255,6 +272,7 @@ impl TypedSecrets {
                             && f.package == node.package
                             && f.resource_id == node.resource_id
                     }));
+            let identity = masked_identity(node);
             let mut echo = false;
             let mut relabel = field;
             for (name, text) in node_texts(node) {
@@ -277,6 +295,7 @@ impl TypedSecrets {
             if !field && !echo {
                 continue;
             }
+            node.masked_identity = identity;
             // The app's own name for the field still selects it.
             if relabel {
                 node.label = if node.content_desc.is_empty() {
@@ -289,6 +308,7 @@ impl TypedSecrets {
                 node.state_desc.clear();
                 node.state_desc.push_str(MASKED_STATE);
                 node.password = true;
+                node.masked_on_sensitive = sensitive;
             }
         }
         // A toast says no app and no screen.
