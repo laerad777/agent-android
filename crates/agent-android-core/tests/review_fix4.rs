@@ -1025,7 +1025,8 @@ async fn the_second_read_judges_every_way_of_naming_a_target() {
             (ReadAgain::Banner, &by_selector, &secret, code),
             (ReadAgain::Banner, &by_label, &secret, code),
             (ReadAgain::Banner, &tap(false), &secret, code),
-            (ReadAgain::Keyboard, &by_selector, &web, code),
+            // What the selector named is gone, so the old point is not pressed.
+            (ReadAgain::Keyboard, &by_selector, &web, "ELEMENT_NOT_FOUND"),
             (ReadAgain::Banner, &tap(false), &web, code),
             (
                 ReadAgain::Keyboard,
@@ -1066,6 +1067,180 @@ async fn a_receipt_does_not_cover_another_button_of_the_same_risk() {
     let got = device.act(value).await;
     assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
     assert_eq!(taps(&device), 0);
+}
+
+/// What a gate refuses on the first read it refuses on the second: irreversible controls even with
+/// `--confirm-risky`, blocked app icons, a target that is gone, and gestures behind a banner.
+#[tokio::test]
+async fn the_second_read_runs_every_gate_of_the_first() {
+    use ApprovalPolicyMode::{BrokerRequired, ConfirmFlag};
+    let plain = button("Continue", WIDE);
+    let launcher = "com.google.android.apps.nexuslauncher";
+    let home = plain.replace(APP, launcher);
+    let icon = plain.replace(APP, "com.blocked.bank");
+    let secret = secret_field() + &plain;
+    let multi = json!({"action": "multi_touch", "touch_plan": {"steps": [
+        {"t_ms": 0, "pointer_id": 0, "action": "down", "x": AT_WIDE.0, "y": AT_WIDE.1},
+        {"t_ms": 40, "pointer_id": 0, "action": "up", "x": AT_WIDE.0, "y": AT_WIDE.1},
+    ]}});
+    let by_selector = json!({"action": "tap", "selector": "Continue"});
+    for (case, mode, how, first, second, value, want) in [
+        (
+            "irreversible",
+            ConfirmFlag,
+            ReadAgain::Banner,
+            &plain,
+            &button("Factory reset", WIDE),
+            tap(true),
+            "IRREVERSIBLE_ACTION_BLOCKED",
+        ),
+        (
+            "launcher icon",
+            ConfirmFlag,
+            ReadAgain::Banner,
+            &home,
+            &icon,
+            tap(true),
+            "BLOCKED_APP_LAUNCHER_TAP",
+        ),
+        (
+            "gone",
+            ConfirmFlag,
+            ReadAgain::Keyboard,
+            &plain,
+            &button("Cancel", WIDE),
+            by_selector,
+            "ELEMENT_NOT_FOUND",
+        ),
+        (
+            "multi_touch",
+            BrokerRequired,
+            ReadAgain::Banner,
+            &plain,
+            &secret,
+            multi,
+            "APPROVAL_RECEIPT_REQUIRED",
+        ),
+    ] {
+        let mut device = Device::new();
+        device.client = client_on(&device.backend, &device.runtime)
+            .with_approval_mode(mode)
+            .with_blocked_prefixes(vec!["com.blocked".into()]);
+        if case == "launcher icon" {
+            device.backend.state.lock().unwrap().foreground_package = launcher.into();
+        }
+        device.show(first);
+        cover(&device, how, first, second);
+        let mut value = value;
+        value["banner_guard"] = json!(how == ReadAgain::Banner);
+        let got = device.act(value).await;
+        assert_eq!(got.err().as_deref(), Some(want), "{case}");
+        let log = device.backend.state.lock().unwrap().action_log.clone();
+        assert!(
+            log.iter()
+                .all(|sent| sent.get("x").is_none() && sent.get("pointers").is_none()),
+            "{case}: {log:?}"
+        );
+    }
+}
+
+/// A receipt for a gesture still covers it when nothing changed behind the banner, and a keyboard
+/// over the point of a gesture is closed as before.
+#[tokio::test]
+async fn an_unchanged_gesture_keeps_its_receipt_and_its_point() {
+    let secret = secret_field() + &button("Continue", WIDE);
+    let multi = json!({"action": "multi_touch", "touch_plan": {"steps": [
+        {"t_ms": 0, "pointer_id": 0, "action": "down", "x": AT_WIDE.0, "y": AT_WIDE.1},
+        {"t_ms": 40, "pointer_id": 0, "action": "up", "x": AT_WIDE.0, "y": AT_WIDE.1},
+    ]}});
+    for how in [ReadAgain::Banner, ReadAgain::Keyboard] {
+        let mut device = Device::new();
+        device.client = client_on(&device.backend, &device.runtime)
+            .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+        device.show(&secret);
+        cover(&device, how, &secret, &secret);
+        let mut value = multi.clone();
+        value["banner_guard"] = json!(how == ReadAgain::Banner);
+        let mut asked = value.clone();
+        asked["session_key"] = json!("sess");
+        let action: AndroidAction = serde_json::from_value(asked).unwrap();
+        let broker = device.client.approval_broker();
+        let card = broker.request_approval(
+            "sess",
+            "REVIEW-FIX4",
+            "",
+            "multi_touch",
+            &serde_json::to_value(&action).unwrap(),
+            "Approve",
+            Some(60),
+            false,
+        );
+        broker
+            .decide(
+                &card.card_id,
+                ApprovalDecisionKind::AllowOnce,
+                "operator",
+                None,
+            )
+            .unwrap();
+        let receipt = broker
+            .issue_receipt_for_card(&card.card_id, APP, 0)
+            .unwrap();
+        value["approval_receipt"] = serde_json::to_value(receipt).unwrap();
+        let got = device.act(value).await;
+        assert!(got.is_ok(), "{how:?}: {got:?}");
+    }
+}
+
+/// A payment button that only the second read shows is pressed once by a double tap, and counts
+/// against pressing it again.
+#[tokio::test]
+async fn a_press_approved_unseen_is_still_one_press() {
+    let plain = button("Continue", WIDE);
+    let pay = text("결제 금액 ₩5,000", 300) + &button("결제하기", WIDE);
+    let device = Device::new();
+    cover(&device, ReadAgain::Banner, &plain, &pay);
+    let mut double = tap(true);
+    double["action"] = json!("double_tap");
+    double["banner_guard"] = json!(true);
+    device.act(double).await.unwrap();
+    let sent = device.backend.state.lock().unwrap().action_log.clone();
+    assert!(sent.iter().all(|s| s["double_tap"] != true), "{sent:?}");
+    device.backend.state.lock().unwrap().shade_expanded = false;
+    device.show(&pay);
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(device.act(tap(true)).await.map(drop));
+    }
+    assert_eq!(got, [Ok(()), Err("ACTION_GUARD_BLOCKED".to_string())]);
+}
+
+/// A receipt given beside one sum is none for the same button beside another.
+#[tokio::test]
+async fn a_receipt_does_not_cover_the_same_button_beside_another_sum() {
+    for how in [ReadAgain::Banner, ReadAgain::Keyboard] {
+        let beside = |sum: &str| text(sum, 900) + &button("Pay", [760, 900, 1040, 1000]);
+        let above = |sum: &str| text(sum, 300) + &button("Pay", WIDE);
+        for (first, second) in [
+            (beside("₩1,000"), beside("₩900,000")),
+            (above("Total ₩1,000"), above("Total ₩900,000")),
+        ] {
+            let mut device = Device::new();
+            device.client = client_on(&device.backend, &device.runtime)
+                .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+            device.show(&first);
+            cover(&device, how, &first, &second);
+            let mut value = json!({"action": "tap", "selector": "Pay"});
+            value["banner_guard"] = json!(how == ReadAgain::Banner);
+            value["approval_receipt"] = receipt_for(&device, &value);
+            let got = device.act(value).await;
+            assert_eq!(
+                got.err().as_deref(),
+                Some("APPROVAL_RECEIPT_REQUIRED"),
+                "{how:?}: {second}"
+            );
+        }
+    }
 }
 
 /// An app on the block list that only the second read shows is judged as it is on the first.
@@ -1131,6 +1306,19 @@ async fn a_ref_is_stale_once_any_part_of_a_sum_or_the_words_around_it_change() {
         ("₩12,000 x 1", "₩12,000 x 10"),
         ("50000 · fee ₩500", "90000 · fee ₩500"),
         ("Fee ₩500 · Total ₩1,000", "Fee ₩1,000 · Total ₩500"),
+        // What only looks as if it changed by itself.
+        ("¥19秒杀", "¥99秒杀"),
+        ("₩5,000 · 30초 광고", "₩5,000 · 60초 광고"),
+        ("₩5,000 · 2명 관람권", "₩5,000 · 3명 관람권"),
+        ("₩5,000 · 2개 남성용", "₩5,000 · 3개 남성용"),
+        ("₩5,000 · Hits: 80s", "₩5,000 · Hits: 90s"),
+        ("₩5,000 · 3人在看护服务", "₩5,000 · 4人在看护服务"),
+        ("시청자 50,000원", "시청자 90,000원"),
+        // Words after a sum are part of what is paid.
+        ("Total ₩1,000", "Total ₩1,000 x 10"),
+        ("₩50,000", "₩50,000 110-234-567890"),
+        // A view count written like a sum may tick, but not take more words.
+        ("조회수 9,177회", "조회수 9,177회 · 9/6"),
     ] {
         let err = ref_across(&row(before), &row(after), "Accept", 0)
             .await
@@ -1172,6 +1360,43 @@ async fn a_ref_stays_good_while_seconds_viewers_and_dots_tick() {
             let result = ref_across(&show(before), &show(after), "Accept", 0).await;
             assert!(result.is_ok(), "{before} -> {after}: {result:?}");
         }
+    }
+}
+
+/// A count may tick, but not come or go, and only the field with the focus is typed into.
+#[tokio::test]
+async fn a_ref_is_stale_once_a_count_leaves_or_another_field_changes() {
+    let row = |texts: &str| texts.to_string() + &button("Accept", [760, 900, 1040, 1000]);
+    let viewers = node("TextView", r#"text="9명 시청 중""#, [650, 900, 750, 1000]);
+    let field = |said: &str| {
+        node(
+            "EditText",
+            &format!(r#"text="{said}" clickable="true" focused="false""#),
+            [40, 900, 740, 1000],
+        )
+    };
+    for (case, before, after) in [
+        (
+            "viewers gone",
+            list(&row(&(text("방송", 900) + &viewers))),
+            list(&row(&text("방송", 900))),
+        ),
+        ("recipient", row(&field("Kim")), row(&field("Lee"))),
+        (
+            "a countdown where viewers were",
+            list(&row(&text("6 watching", 900))),
+            list(&row(&text("15秒", 900))),
+        ),
+        (
+            "another name beside a count",
+            row(&text("Kim · 3 watching", 900)),
+            row(&text("Park · 3 watching", 900)),
+        ),
+    ] {
+        let err = ref_across(&before, &after, "Accept", 0)
+            .await
+            .expect_err(case);
+        assert_eq!(err.code(), "STALE_REF", "{case}");
     }
 }
 

@@ -900,27 +900,17 @@ impl AndroidClient {
             || effective_fg_pkgs
                 .iter()
                 .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
-        let press_target = match &tap_risk {
-            None => PressTarget::Plain,
-            Some(_) if typing => PressTarget::Plain,
-            // Filling a field again presses nothing.
-            Some(risk) if risk.is_control() && act_name == "fill" && !req.submit => {
-                PressTarget::Plain
-            }
-            Some(risk) if risk.payment && group.is_some() => {
-                let point = multi_touch_points.first().copied().or(resolved_xy);
-                let display = req.display_id.unwrap_or(0);
-                match (control, point) {
-                    (None, Some(point)) => {
-                        let screen = self.press_screen_size(serial_opt, req.display_id).await;
-                        PressTarget::payment_at(&resolved_ax_nodes, point, screen, display)
-                    }
-                    (Some(control), _) => PressTarget::Payment(display, control),
-                    (None, None) => PressTarget::Risky,
-                }
-            }
-            Some(_) => PressTarget::Risky,
-        };
+        let mut press_target = self
+            .press_target(
+                req,
+                &act_name,
+                tap_risk.as_ref().filter(|_| !typing),
+                group.is_some(),
+                control,
+                multi_touch_points.first().copied().or(resolved_xy),
+                &resolved_ax_nodes,
+            )
+            .await;
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -1011,43 +1001,19 @@ impl AndroidClient {
                     | "uhid_mouse"
             )
         {
-            let launcher_guard = BlockedAppTapGuard::from_policy(&self.policy);
-            let fg_pkg_opt = fg_pkgs.first().map(String::as_str);
-            let target_node_pkg = resolved_target_idx
-                .and_then(|i| resolved_ax_nodes.get(i))
-                .map(|n| n.package.as_str())
-                .filter(|p| !p.is_empty());
-            let target_pkg_opt = req.package.as_deref().or(target_node_pkg);
-            policy_res = launcher_guard.check_launcher_tap_blocked(
-                fg_pkg_opt,
+            policy_res = self.launcher_tap_blocked(
+                req,
+                &fg_pkgs,
+                &resolved_ax_nodes,
+                resolved_target_idx,
                 resolved_label.as_deref(),
-                target_pkg_opt,
+                resolved_xy.into_iter().chain(
+                    multi_touch_points
+                        .iter()
+                        .copied()
+                        .filter(|_| act_name == "multi_touch"),
+                ),
             );
-            // Also check live AX node label/package at raw coordinate point(s) so caller-supplied
-            // `req.label` cannot mask a launcher tap on a blocked app icon.
-            if policy_res.is_ok()
-                && let Some((tx, ty)) = resolved_xy
-            {
-                let (_, pt_lbl, pt_pkg) = resolve_node_at_point(&resolved_ax_nodes, tx, ty);
-                policy_res = launcher_guard.check_launcher_tap_blocked(
-                    fg_pkg_opt,
-                    pt_lbl.as_deref(),
-                    req.package.as_deref().or(pt_pkg.as_deref()),
-                );
-            }
-            if policy_res.is_ok() && act_name == "multi_touch" {
-                for &(px, py) in &multi_touch_points {
-                    let (_, pt_lbl, pt_pkg) = resolve_node_at_point(&resolved_ax_nodes, px, py);
-                    if let Err(e) = launcher_guard.check_launcher_tap_blocked(
-                        fg_pkg_opt,
-                        pt_lbl.as_deref(),
-                        req.package.as_deref().or(pt_pkg.as_deref()),
-                    ) {
-                        policy_res = Err(e);
-                        break;
-                    }
-                }
-            }
         }
         // Refuse automation when a hidden or scrambled secure numeric keypad is present.
         if policy_res.is_ok()
@@ -1212,7 +1178,7 @@ impl AndroidClient {
             return Err(err);
         }
         // Double taps and repeated keys keep their intent but run as one press on a sensitive control.
-        let single_press_only = sensitive_call && multi_press_call;
+        let mut single_press_only = sensitive_call && multi_press_call;
 
         if self.policy.dry_run {
             req_id_guard.commit(Outcome::NotSent);
@@ -1245,10 +1211,9 @@ impl AndroidClient {
         // `confirm_flag` only; otherwise an approval covers just the risk the first read showed.
         let flag_approves =
             req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag;
-        // An approval of "Pay ₩1,000" is none of "Pay ₩900,000", though "pay" is the risk of both.
-        let first_target = resolved_target_idx
-            .and_then(|i| resolved_ax_nodes.get(i))
-            .map(|n| n.label.clone());
+        // An approval of "Pay ₩1,000" is none of "Pay ₩900,000", though "pay" is the risk of both:
+        // it covers the same target beside the same sums.
+        let first_shown = action_is_risky.then(|| shown(&resolved_ax_nodes, resolved_target_idx));
         let judge_second = |risk: TapRisk, same_target: bool| -> CoreResult<()> {
             if flag_approves || (same_target && tap_risk.as_ref() == Some(&risk)) {
                 return Ok(());
@@ -1279,14 +1244,23 @@ impl AndroidClient {
             ))
         };
         // The first match of the selector or label on another read of the screen.
-        let found_again = |nodes: &[AxNode], label: Option<&str>| -> Option<usize> {
+        let found_again = |nodes: &[AxNode]| -> CoreResult<usize> {
             let query = match req.selector {
-                Some(ref selector) => SelectorQuery::parse_value(selector).ok()?,
-                None => SelectorQuery::parse_str(label?).ok()?,
+                Some(ref selector) => SelectorQuery::parse_value(selector)?,
+                None => SelectorQuery::parse_str(req.label.as_deref().unwrap_or_default())?,
             };
-            let first = query.find_matches(nodes).first().copied()?;
-            nodes.iter().position(|n| std::ptr::eq(n, first))
+            let first = query.find_matches(nodes).first().copied();
+            first
+                .and_then(|first| nodes.iter().position(|n| std::ptr::eq(n, first)))
+                .ok_or_else(|| {
+                    CoreError::coded(
+                        "ELEMENT_NOT_FOUND",
+                        "The target is not on the screen as it is read again before the press.",
+                    )
+                })
         };
+        // Why the screen behind a banner could not be read for a gesture or a key.
+        let mut unreadable_again: Option<String> = None;
         if req.banner_guard {
             let st_opt = match cached_status {
                 Some(st) => Some(st),
@@ -1404,16 +1378,27 @@ impl AndroidClient {
                 resolved_target_idx = if target_from_raw_coords {
                     resolve_node_at_point(&ax.nodes, x, y).0
                 } else {
-                    let idx = found_again(&ax.nodes, req.label.as_deref()).ok_or_else(|| {
-                        CoreError::coded(
-                            "ELEMENT_NOT_FOUND",
-                            "The target is not on the screen behind the banner.",
-                        )
-                    })?;
+                    let idx = found_again(&ax.nodes)?;
                     resolved_xy = Some(pick_unoccluded_tap_point(&ax.nodes, idx));
                     Some(idx)
                 };
                 resolved_ax_nodes = ax.nodes;
+                looked_again = true;
+            } else if !presses.is_empty() {
+                // So does a gesture or a key.
+                let display = req
+                    .touch_plan
+                    .as_ref()
+                    .and_then(|plan| plan.display_id)
+                    .or(req.display_id);
+                let screen = self
+                    .read_press_screen(serial_opt, display, path.is_some())
+                    .await;
+                resolved_ime_bounds = screen.ime_bounds;
+                unreadable_again = screen.unreadable;
+                resolved_target_idx =
+                    resolved_xy.and_then(|(x, y)| resolve_node_at_point(&screen.nodes, x, y).0);
+                resolved_ax_nodes = screen.nodes;
                 looked_again = true;
             }
         }
@@ -1470,10 +1455,15 @@ impl AndroidClient {
                             )
                             .map_err(|stale| gone_ref(raw_ref, stale))?,
                         )
+                    } else if matches!(act_name.as_str(), "multi_touch" | "uhid_mouse") {
+                        // These name a point, not a target.
+                        resolve_node_at_point(&ax2.nodes, tx, ty).0
                     } else {
-                        found_again(&ax2.nodes, resolved_label.as_deref())
+                        Some(found_again(&ax2.nodes)?)
                     };
-                    if let Some(idx) = re_idx {
+                    if let Some(idx) = re_idx
+                        .filter(|_| !matches!(act_name.as_str(), "multi_touch" | "uhid_mouse"))
+                    {
                         resolved_xy = Some(pick_unoccluded_tap_point(&ax2.nodes, idx));
                     }
                     // An index into the first read says nothing about this one.
@@ -1497,21 +1487,129 @@ impl AndroidClient {
         }
 
         // What is pressed is what that second read showed, so that has to pass the gates as well.
-        if looked_again && let Some((x, y)) = resolved_xy {
-            detect_hidden_secure_keypad(&resolved_ax_nodes)?;
-            let target = resolved_target_idx.and_then(|i| resolved_ax_nodes.get(i));
-            let presses = press_gate::presses_of(
-                &act_name,
-                req,
-                Resolved {
-                    point: resolved_xy,
-                    path: None,
-                    screen: None,
-                },
-            );
-            let (risk, mut packages) =
-                inspect_tap_risk_with_packages(&resolved_ax_nodes, x, y, target);
-            // A blocked app that the first read did not show is checked as if it had.
+        if looked_again {
+            let nodes = &resolved_ax_nodes;
+            // The acts the first read checks for a keypad.
+            if matches!(
+                act_name.as_str(),
+                "tap"
+                    | "double_tap"
+                    | "long_press"
+                    | "fill"
+                    | "type_text"
+                    | "set_slider"
+                    | "multi_touch"
+                    | "uhid_mouse"
+            ) {
+                detect_hidden_secure_keypad(nodes)?;
+            }
+            let target = resolved_target_idx.and_then(|i| nodes.get(i));
+            let points: &[(i32, i32)] = match act_name.as_str() {
+                "multi_touch" => &multi_touch_points,
+                "tap" | "double_tap" | "long_press" | "fill" | "set_slider" | "uhid_mouse" => {
+                    resolved_xy.as_slice()
+                }
+                _ => &[],
+            };
+            let presses = match path {
+                Some(path) if slid => vec![PressAt::tap(path.from.0, path.from.1)],
+                _ => press_gate::presses_of(
+                    &act_name,
+                    req,
+                    Resolved {
+                        point: pinch_center.or(resolved_xy),
+                        path: path.map(|path| (path.from, path.to)),
+                        screen: geometry,
+                    },
+                ),
+            };
+            let mut shown_now = press_gate::inspect(nodes, &presses);
+            if let Some(reason) = &unreadable_again {
+                shown_now.unseen(&presses, reason);
+            }
+            let mut risk = None;
+            let mut packages = Vec::new();
+            for &(x, y) in points {
+                let one = target.filter(|_| act_name != "multi_touch");
+                let (found, scope) = inspect_tap_risk_with_packages(nodes, x, y, one);
+                risk = first_risk(risk.into_iter().chain(found));
+                packages.extend(scope);
+            }
+            let risk = risk
+                .or_else(|| {
+                    clicks
+                        .then(|| inspect_untargeted_press_risk(nodes, false))
+                        .flatten()
+                })
+                .or_else(|| {
+                    points
+                        .iter()
+                        .any(|&(x, y)| is_on_silent_web_page(nodes, x, y))
+                        .then(|| TapRisk::screen_unreadable(SILENT_WEB_PAGE.to_string()))
+                })
+                .or_else(|| {
+                    req.touch_plan
+                        .as_ref()
+                        .filter(|_| act_name == "multi_touch")
+                        .and_then(|plan| touch_plan_slide_risk(plan, nodes))
+                })
+                .or_else(|| {
+                    let mut sliders = nodes
+                        .iter()
+                        .filter(|n| n.role == "slider" || n.range_max.is_some());
+                    match resolved_xy {
+                        _ if act_name != "set_slider" => None,
+                        Some(point) => inspect_slider_risk(nodes, point),
+                        None => sliders.find_map(|n| inspect_slider_risk(nodes, n.center())),
+                    }
+                })
+                .or_else(|| match path {
+                    Some(path) => path.risk(nodes, unreadable_again.clone()),
+                    None if presses_focused_control(&act_name, req) => {
+                        inspect_untargeted_press_risk(nodes, true)
+                    }
+                    None => None,
+                })
+                .or_else(|| shown_now.risk().cloned());
+            let same = first_shown
+                .as_ref()
+                .is_some_and(|first| *first == shown(nodes, resolved_target_idx));
+
+            // The label gates and the block lists, for what is named there now.
+            let mut label = if act_name == "press_button" {
+                req.button.clone()
+            } else {
+                req.label
+                    .clone()
+                    .or_else(|| target.map(|n| n.label.clone()))
+            };
+            if let Some(found) = &risk
+                && found.kind == "risky_label"
+                && (label.is_none()
+                    || match_irreversible_destructive_label(&found.matched).is_some()
+                    || match_financial_action_label(&found.matched).is_some())
+            {
+                label = Some(found.matched.clone());
+            }
+            if matches!(
+                act_name.as_str(),
+                "tap"
+                    | "double_tap"
+                    | "long_press"
+                    | "fill"
+                    | "set_slider"
+                    | "multi_touch"
+                    | "uhid_mouse"
+            ) {
+                self.launcher_tap_blocked(
+                    req,
+                    &fg_pkgs,
+                    nodes,
+                    resolved_target_idx,
+                    label.as_deref(),
+                    points.iter().copied(),
+                )?;
+            }
             let (screen_w, screen_h) = self
                 .last_obs
                 .lock()
@@ -1520,47 +1618,62 @@ impl AndroidClient {
                 .map(|o| (o.width, o.height))
                 .filter(|&(w, h)| w > 0 && h > 0)
                 .unwrap_or((1080, 2400));
-            let by_area = sensitive_packages_by_area(
-                &self.policy,
-                &resolved_ax_nodes,
-                screen_w,
-                screen_h,
-                0.15,
-            );
+            let by_area = sensitive_packages_by_area(&self.policy, nodes, screen_w, screen_h, 0.15);
             packages.extend(by_area.into_iter().map(|(package, _)| package));
-            let shown_before = |package: &String| {
-                effective_fg_pkgs
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(package))
-            };
-            if packages
-                .iter()
-                .any(|p| self.policy.is_sensitive_package(p) && !shown_before(p))
-            {
-                let mut all = effective_fg_pkgs.clone();
-                all.extend(packages);
-                self.policy.check_action_preflight(
-                    &act_name,
-                    target_package,
-                    &all,
-                    resolved_label.as_deref(),
-                    req.uri.as_deref(),
-                    flag_approves,
-                )?;
+            // A blocked app that the first read did not show is checked as if it had.
+            let new_app = packages.iter().any(|package| {
+                self.policy.is_sensitive_package(package)
+                    && !effective_fg_pkgs
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(package))
+            });
+            let mut all = effective_fg_pkgs.clone();
+            all.extend(packages);
+            match self.policy.check_action_preflight(
+                &act_name,
+                target_package,
+                &all,
+                label.as_deref(),
+                req.uri.as_deref(),
+                if new_app {
+                    flag_approves
+                } else {
+                    effective_confirm
+                },
+            ) {
+                // The receipt for the first read covers it if this is the same.
+                Err(err) if err.code() == "APPROVAL_RECEIPT_REQUIRED" && same => {}
+                checked => checked?,
             }
-            let risk = risk
-                .or_else(|| {
-                    press_gate::inspect(&resolved_ax_nodes, &presses)
-                        .risk()
-                        .cloned()
-                })
-                .or_else(|| {
-                    is_on_silent_web_page(&resolved_ax_nodes, x, y)
-                        .then(|| TapRisk::screen_unreadable(SILENT_WEB_PAGE.to_string()))
-                });
-            if let Some(risk) = risk {
-                judge_second(risk, target.map(|n| &n.label) == first_target.as_ref())?;
+            if let Some(risk) = &risk {
+                judge_second(risk.clone(), same)?;
             }
+
+            // The guards against pressing twice count what is pressed now.
+            let typing = tap_risk.is_none() && matches!(shown_now, ScreenPress::Typing(_));
+            sensitive_screen |= (presses_point || clicks) && is_sensitive_screen(nodes)
+                || risk.is_some() && !typing;
+            if let Some(risk) = risk.as_ref().filter(|_| !typing) {
+                if multi_press_call && act_name == "multi_touch" {
+                    return Err(CoreError::policy(
+                        "ACTION_GUARD_BLOCKED",
+                        "One call can press a sensitive control only once. Look at the screen, then press it again in a call of its own.",
+                    ));
+                }
+                single_press_only = multi_press_call;
+                press_target = self
+                    .press_target(
+                        req,
+                        &act_name,
+                        Some(risk),
+                        group.is_some(),
+                        control,
+                        multi_touch_points.first().copied().or(resolved_xy),
+                        nodes,
+                    )
+                    .await;
+            }
+            screen_press = shown_now;
         }
 
         let guard_serial = match req.serial.as_deref() {
@@ -2504,6 +2617,74 @@ impl AndroidClient {
         Ok(GesturePath::new((x1, y1), (x2, y2), geom))
     }
 
+    /// Refuse a tap on the home screen icon of a blocked app, by what is named there and by what
+    /// `nodes` show at each of `points`, so that a caller's label cannot hide it.
+    fn launcher_tap_blocked(
+        &self,
+        req: &AndroidAction,
+        foreground: &[String],
+        nodes: &[AxNode],
+        target_idx: Option<usize>,
+        label: Option<&str>,
+        points: impl Iterator<Item = (i32, i32)>,
+    ) -> CoreResult<()> {
+        let guard = BlockedAppTapGuard::from_policy(&self.policy);
+        let foreground = foreground.first().map(String::as_str);
+        let node_package = target_idx
+            .and_then(|i| nodes.get(i))
+            .map(|n| n.package.as_str())
+            .filter(|p| !p.is_empty());
+        guard.check_launcher_tap_blocked(
+            foreground,
+            label,
+            req.package.as_deref().or(node_package),
+        )?;
+        for (x, y) in points {
+            let (_, label, package) = resolve_node_at_point(nodes, x, y);
+            guard.check_launcher_tap_blocked(
+                foreground,
+                label.as_deref(),
+                req.package.as_deref().or(package.as_deref()),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What the guards against pressing twice count for a press with `risk`.
+    #[allow(clippy::too_many_arguments)]
+    async fn press_target(
+        &self,
+        req: &AndroidAction,
+        act_name: &str,
+        risk: Option<&TapRisk>,
+        grouped: bool,
+        control: Option<AxBounds>,
+        point: Option<(i32, i32)>,
+        nodes: &[AxNode],
+    ) -> PressTarget {
+        match risk {
+            None => PressTarget::Plain,
+            // Filling a field again presses nothing.
+            Some(risk) if risk.is_control() && act_name == "fill" && !req.submit => {
+                PressTarget::Plain
+            }
+            Some(risk) if risk.payment && grouped => {
+                let display = req.display_id.unwrap_or(0);
+                match (control, point) {
+                    (None, Some(point)) => {
+                        let screen = self
+                            .press_screen_size(req.serial.as_deref(), req.display_id)
+                            .await;
+                        PressTarget::payment_at(nodes, point, screen, display)
+                    }
+                    (Some(control), _) => PressTarget::Payment(display, control),
+                    (None, None) => PressTarget::Risky,
+                }
+            }
+            Some(_) => PressTarget::Risky,
+        }
+    }
+
     /// Risk of actions that press a control without naming it: a swipe or scroll that stays on one
     /// button or slides a control, and ENTER / SPACE / D-pad center on the focused control.
     async fn indirect_press(
@@ -3364,6 +3545,12 @@ fn touch_plan_slide_risk(
             }
         }
     })
+}
+
+/// What an approval of a press was given for: the target's name and the sums on the screen.
+fn shown(nodes: &[AxNode], target: Option<usize>) -> (Option<String>, Vec<String>) {
+    let label = target.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
+    (label, shown_sums(nodes))
 }
 
 fn pinch_center_of(req: &AndroidAction, geom: ScreenGeometry) -> CoreResult<(i32, i32)> {

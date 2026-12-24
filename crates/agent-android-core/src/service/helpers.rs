@@ -282,37 +282,92 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+(?:전|남음|남았\p{L}*|후)",
         r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+",
         r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+(?:前|後|后)",
-        // Countdowns to the second. A bare "59s" only where it stands by itself: "iPhone 5s".
-        r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\b",
-        r"|(?:\d+\s*(?:小时|小時|時間|分钟|分鐘|分)\s*)*\d+\s*秒",
-        r"|\b\d+\s*(?:secs?|seconds?)\b",
-        r"|(?:^|[·•|:(\[\-–—]\s*|\bin\s+)(?:\d+\s*[hm]\s*)*\d{1,2}s\b",
-        // Viewers and views. "조회" and "view" are also verbs before a sum, so they take "수",
-        // "회" or a colon here, and "views" after a number has to stand by itself.
-        r"|(?:조회\s*수|시청자(?:\s*수)?|보는\s*사람|\b(?:viewers|views)\s*:)\s*[:：]?\s*\d[\d.,]*\s*[천만억]?(?:\s*[회명])?",
-        r"|조회\s*\d[\d.,]*\s*[천만억]?\s*회",
-        r"|\d[\d.,]*(?:\s*[천만万萬])*\+?\s*[명人](?:이|が)?\s*(?:(?:실시간|함께|正在|同时)\s*)?",
-        r"(?:보는|보고|시청|관람|접속|在看|观看|觀看|視聴|閲覧|見て)\p{L}*(?:\s*중\b)?",
-        r"|\d[\d.,]*\s*[km]?\+?\s*(?:(?:people\s+(?:are\s+)?)(?:watching|viewing)|watching|viewers)\b",
-        r"|(?:^|[·•|(\-–—]\s*)\d[\d.,]*\s*[km]?\+?\s*(?:viewing|views)\b",
     ))
     .expect("ticking text regex")
 });
 
+/// Countdowns to the second. These and the viewer counts read like other things too ("30초 광고",
+/// "¥19秒杀", "2명 관람권"), so they tick only as `uncounted` says.
+static COUNTDOWN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // A bare "59s" only where it stands by itself: "iPhone 5s", "80s".
+        r"(?i)(?:\d+\s*(?:시간|분)\s*)*\d+\s*초",
+        r"|(?:\d+\s*(?:小时|小時|時間|分钟|分鐘|分)\s*)*\d+\s*秒",
+        r"|\b\d+\s*(?:secs?|seconds?)\b",
+        r"|(?:^|[·•|:(\[\-–—]\s*|\bin\s+)(?:\d+\s*[hm]\s*)*\b[0-5]?\d\s*s\b",
+    ))
+    .expect("countdown regex")
+});
+
+/// How many are watching or have watched. "조회" and "view" are also verbs before a sum, so they
+/// take "수", "회" or a colon here, and "views" after a number has to stand by itself.
+static VIEWERS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:조회\s*수|시청자(?:\s*수)?|보는\s*사람|\b(?:viewers|views)\s*:)\s*[:：]?\s*\d[\d.,]*\s*[천만억]?(?:\s*[회명])?",
+        r"|조회\s*\d[\d.,]*\s*[천만억]?\s*회",
+        r"|\d[\d.,]*(?:\s*[천만万萬])*\+?\s*[명人](?:이|が)?\s*(?:(?:실시간|함께|正在|同时)\s*)?",
+        r"(?:(?:보는|시청|관람|접속)\s*중|(?:보고|시청하고|관람하고)\s*있(?:어요|습니다|음|다)",
+        r"|在看|在观看|在觀看|观看中|觀看中|視聴中|閲覧中|見ています|見てます|見ている|見てる)",
+        r"|\d[\d.,]*\s*[km]?\+?\s*(?:(?:people\s+(?:are\s+)?)(?:watching|viewing)|watching|viewers)\b",
+        r"|(?:^|[·•|(\-–—]\s*)\d[\d.,]*\s*[km]?\+?\s*(?:viewing|views)\b",
+    ))
+    .expect("viewer count regex")
+});
+
+/// What may be written after a count without making it part of something else.
+static AFTER_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:남(?:음|았\p{L}*)|[후뒤](?:에)?\b|안(?:에)?\b|이내|내\b|간\b|동안|后|後|内|以内|剩|(?:left|remaining|now|this|live|in\s+stock)\b)",
+    )
+    .expect("after-count regex")
+});
+
+/// `text` with every count that `counts` finds in it replaced by `mark`, so that the number may
+/// change but the count not come, go or turn into another kind of count. One written like a sum
+/// stays written like one. A count that runs into a sum of money, or into a word that is not about
+/// it, is something else and stays as it is.
+fn uncounted<'a>(text: &'a str, counts: &Regex, mark: &str) -> Cow<'a, str> {
+    counts.replace_all(text, |found: &regex::Captures<'_>| {
+        let found = found.get(0).expect("the match");
+        let after = &text[found.start() + found.as_str().trim_end().len()..];
+        let next = after.trim_start();
+        let runs_on = next.starts_with(char::is_alphanumeric) && !AFTER_COUNT_RE.is_match(next);
+        let in_a_sum = SUM_RE
+            .find_iter(text)
+            .any(|sum| sum.start() < found.end() && found.start() < sum.end());
+        if runs_on || in_a_sum {
+            found.as_str().to_string()
+        } else if AMOUNT_RE.is_match(found.as_str()) {
+            format!("0,000{mark}")
+        } else {
+            mark.to_string()
+        }
+    })
+}
+
 /// A sum of money, or a number grouped like one, with all of its parts: sign, currency, digits
 /// grouped by spaces ("1 000 €") and Korean or Chinese units ("1억 5,000만원").
+static SUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){}", sum_pattern())).expect("sum regex"));
+
 static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i){}|[-−+]?\b\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?",
+        sum_pattern()
+    ))
+    .expect("amount regex")
+});
+
+/// A sum written with its currency.
+fn sum_pattern() -> String {
     let number = concat!(
         r"(?:\b\d{1,3}(?:[ \x{a0}\x{2009}\x{202f}]\d{3}\b)+(?:[.,]\d+)?|\d+(?:[.,'’]\d+)*)",
         r"(?:\s*[십백천만억조十百千万萬億兆]+(?:\s*\d+(?:,\d{3})*)?)*(?:[kmb]\b)?",
     );
-    let before = r"(?:[$€£¥₩₹₽₫₺฿₴₦₱₪]|\b(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|INR|Rp|Rs\.?))";
-    let after = r"(?:원|[$€£¥₩₹₽₫₺฿₴₦₱₪円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|zł|đ|руб|TL)\b)";
-    Regex::new(&format!(
-        r"(?i)[-−+]?{before}\s*[-−+]?{number}(?:\s*{after})?|[-−+]?{number}\s*{after}|[-−+]?\b\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
-    ))
-    .expect("amount regex")
-});
+    let before = r"(?:[$€£¥₩₹₽₫₺฿₴₦₱₪]|\b(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|INR|VND|Rp|Rs\.?))";
+    let after = r"(?:원|[$€£¥₩₹₽₫₺฿₴₦₱₪円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|CHF|VND|zł|đ|руб|TL)\b)";
+    format!(r"[-−+]?{before}\s*[-−+]?{number}(?:\s*{after})?|[-−+]?{number}\s*{after}")
+}
 
 /// The text, content description and hidden-text digest of each node beside an element.
 type Row<'a> = Vec<(&'a str, &'a str, u64)>;
@@ -348,6 +403,8 @@ fn row_context<'a>(
 fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
     let kept = |text: &str| {
         let rest = TICKING_RE.replace_all(text, "");
+        let rest = uncounted(&rest, &COUNTDOWN_RE, "⟨초⟩");
+        let rest = uncounted(&rest, &VIEWERS_RE, "⟨명⟩");
         if rest.chars().any(char::is_alphanumeric) {
             rest.trim()
                 .trim_end_matches(['.', '…', '‥'])
@@ -366,12 +423,15 @@ fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
     row
 }
 
-/// The sums of money on a row. Hidden text may be one, so its digest counts as one.
-fn amounts(row: &[(String, String, u64)]) -> (Vec<&str>, Vec<u64>) {
+/// The texts of a row that hold a sum of money, whole: what is written beside a sum says who is
+/// paid, into which account and how many times. Only a count of what is left in stock may change.
+/// Hidden text may be a sum, so its digest counts as one.
+fn amounts(row: &[(String, String, u64)]) -> (Vec<Cow<'_, str>>, Vec<u64>) {
     let mut sums: Vec<_> = row
         .iter()
         .flat_map(|(text, desc, _)| [text.as_str(), desc.as_str()])
-        .flat_map(|text| AMOUNT_RE.find_iter(text).map(|m| m.as_str()))
+        .filter(|text| AMOUNT_RE.is_match(text))
+        .map(|text| uncounted(text, &STOCK_RE, "⟨개⟩"))
         .collect();
     sums.sort_unstable();
     sums.dedup();
@@ -379,43 +439,78 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<&str>, Vec<u64>) {
     (sums, hidden)
 }
 
-/// How many are left in stock, which counts down by itself.
-static STOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\d+\s*개\s*남\p{L}*|\b\d+\s+left\b").expect("stock regex")
-});
-
-/// The words of a text that have to stay on the row. A text that holds a sum keeps its other
-/// numbers too: they say who is paid, into which account and how many times. Other texts with
-/// numbers may count on by themselves.
-fn words(text: &str) -> Cow<'_, str> {
-    if AMOUNT_RE.is_match(text) {
-        match STOCK_RE.replace_all(text, "") {
-            Cow::Borrowed(all) => Cow::Borrowed(all),
-            Cow::Owned(rest) => Cow::Owned(rest.trim_end_matches([' ', '·']).to_string()),
+/// The texts of the screen that hold a sum of money, ticks left out, and every number typed into a
+/// field. The banners and bars of the system are not the screen's.
+pub(super) fn shown_sums(nodes: &[AxNode]) -> Vec<String> {
+    let mut row: Row<'_> = Vec::new();
+    let mut typed = Vec::new();
+    for n in nodes {
+        if n.is_ime || n.package == "com.android.systemui" {
+            continue;
         }
-    } else if text.chars().any(char::is_numeric) {
-        Cow::Borrowed("")
-    } else {
-        Cow::Borrowed(text)
+        if is_text_input_node(n) && !n.password && n.text.chars().any(char::is_numeric) {
+            typed.push(ungrouped(&n.text));
+        }
+        row.push((&n.text, &n.content_desc, n.masked_identity));
     }
+    row.sort_unstable();
+    let lasting = lasting(&row);
+    let (sums, hidden) = amounts(&lasting);
+    let mut sums: Vec<String> = sums.into_iter().map(Cow::into_owned).collect();
+    sums.extend(hidden.into_iter().map(|h| h.to_string()));
+    typed.sort_unstable();
+    sums.append(&mut typed);
+    sums
 }
 
+/// How many are left in stock, which counts down by itself.
+static STOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\d+\s*개\s*남(?:음|았\p{L}*)|\b\d+\s+left\b(?:\s+in\s+stock\b)?")
+        .expect("stock regex")
+});
+
 /// Whether each name or sentence of `before` is still on the row, if need be with more words after
-/// it ("Mina is typing...").
+/// it ("Mina is typing..."). Texts with numbers may count on by themselves; those with a sum are
+/// compared by `amounts`.
 fn names_stay(before: &[(String, String, u64)], now: &[(String, String, u64)]) -> bool {
-    fn texts(row: &[(String, String, u64)]) -> impl Iterator<Item = &str> {
-        row.iter()
-            .flat_map(|(text, desc, _)| [text.as_str(), desc.as_str()])
-    }
-    let now: Vec<_> = texts(now)
-        .flat_map(|text| [Cow::Borrowed(text), words(text)])
-        .collect();
-    texts(before).map(words).all(|said| {
+    let stays = |said: &str| {
         said.is_empty()
-            || now.iter().any(|t| {
-                t.strip_prefix(&*said)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-            })
+            || said.chars().any(char::is_numeric)
+            || now
+                .iter()
+                .flat_map(|(text, desc, _)| [text, desc])
+                .any(|t| {
+                    t.strip_prefix(said).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(char::is_whitespace)
+                    })
+                })
+    };
+    before
+        .iter()
+        .all(|(text, desc, _)| stays(text) && stays(desc))
+}
+
+/// Of the input fields on a row only the one with the focus may read differently: it is the one
+/// typed into. Another that changed did so by itself.
+fn other_fields_stay(
+    (observed, seen): (&AxNode, &[AxNode]),
+    (node, live): (&AxNode, &[AxNode]),
+) -> Result<(), Stale> {
+    let mut before = lasting(&row_context(observed, seen, is_text_input_node));
+    let others = lasting(&row_context(node, live, |n| {
+        is_text_input_node(n) && !n.focused
+    }));
+    let focused = row_context(node, live, |n| is_text_input_node(n) && n.focused).len();
+    let all_there = others.iter().all(|field| {
+        let found = before.iter().position(|b| b == field);
+        found.map(|i| before.swap_remove(i)).is_some()
+    });
+    if all_there && before.len() <= focused {
+        return Ok(());
+    }
+    Err(Stale {
+        cause: "row_changed",
+        what: "an input field beside it that nothing was typed into changed".to_string(),
     })
 }
 
@@ -656,7 +751,10 @@ pub(super) fn find_matching_live_node(
                     cause: "row_changed",
                     what: format!(
                         "the amount beside {name} changed: {}",
-                        differences(&sums.0, &sums_now.0)
+                        differences(
+                            &sums.0.iter().map(|s| &**s).collect::<Vec<_>>(),
+                            &sums_now.0.iter().map(|s| &**s).collect::<Vec<_>>(),
+                        )
                     ),
                 });
             }
@@ -664,6 +762,7 @@ pub(super) fn find_matching_live_node(
                 return Err(row_changed(&name, owned_pairs(&before), owned_pairs(&now)));
             }
         }
+        other_fields_stay((observed, seen), (node, live))?;
         typed_sums_stay(&name, (observed, seen), (node, live))?;
         return Ok(found);
     }
@@ -705,6 +804,7 @@ pub(super) fn find_matching_live_node(
                 })
         });
     if let Some(i) = typed_into {
+        other_fields_stay((observed, seen), (&live[i], live))?;
         typed_sums_stay(&name, (observed, seen), (&live[i], live))?;
         return Ok(i);
     }
