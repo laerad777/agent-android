@@ -337,7 +337,12 @@ async fn cover_secret_fields<B: AndroidBackend>(
             (f64::from(v) * f64::from(to) / f64::from(from)).round() as i32
         }
     };
-    let (screen, width, height) = (&capture.geometry, capture.width, capture.height);
+    // Bounds are in display pixels; a video frame may be smaller.
+    let (width, height) = image::ImageReader::new(Cursor::new(&capture.png_bytes))
+        .with_guessed_format()?
+        .into_dimensions()
+        .map_err(|_| unread("the frame cannot be decoded"))?;
+    let screen = &capture.geometry;
     let boxes: Vec<BBox> = ax
         .nodes
         .iter()

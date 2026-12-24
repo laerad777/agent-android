@@ -1990,6 +1990,17 @@ async fn filled_secret(
     value: &str,
 ) -> (Arc<MockAndroidBackend>, AndroidClient, AndroidClient) {
     let (mock, filler) = rw_client(runtime_dir);
+    let filler = fill_shop_secret(&mock, filler, value).await;
+    let reader = shop_reader(&mock, runtime_dir);
+    (mock, filler, reader)
+}
+
+/// Fill `value`, bound to `com.example.shop`, into the focused password field of its screen.
+async fn fill_shop_secret(
+    mock: &MockAndroidBackend,
+    filler: AndroidClient,
+    value: &str,
+) -> AndroidClient {
     let provider = Arc::new(InMemorySecretProvider::new());
     provider.insert("shop", value).unwrap();
     provider.bind("shop", &["com.example.shop"]).unwrap();
@@ -2002,14 +2013,15 @@ async fn filled_secret(
         let mut st = mock.state.lock().unwrap();
         st.foreground_package = "com.example.shop".into();
         st.custom_ax_xml = Some(format!(
-            r#"<hierarchy rotation="0">{}</hierarchy>"#,
+            r#"<hierarchy rotation="0">{}{}</hierarchy>"#,
             ui_node(
                 "com.example.shop",
                 "EditText",
                 "",
                 r#"content-desc="Entry box" password="true" focused="true" clickable="true""#,
                 240,
-            )
+            ),
+            ui_node("com.example.shop", "TextView", "Welcome", "", 720),
         ));
     }
     let (observed, _) = filler.observe(&ObserveOptions::default()).await.unwrap();
@@ -2022,9 +2034,14 @@ async fn filled_secret(
         ..Default::default()
     };
     assert_eq!(filler.fill_secret(req).await.unwrap()["ok"], true);
+    filler
+}
+
+/// Another process on the same device and runtime directory, which never sees the value.
+fn shop_reader(mock: &MockAndroidBackend, runtime_dir: &Path) -> AndroidClient {
     let mut other = MockAndroidBackend::new();
     other.state = Arc::clone(&mock.state);
-    let reader = AndroidClient::with_backend(
+    AndroidClient::with_backend(
         Arc::new(other),
         None,
         true,
@@ -2032,8 +2049,141 @@ async fn filled_secret(
         false,
         None,
         runtime_dir.to_path_buf(),
-    );
-    (mock, filler, reader)
+    )
+}
+
+/// A screen of the app that no longer has the field the secret was typed into.
+fn next_screen(mock: &MockAndroidBackend, label: &str) {
+    let mut st = mock.state.lock().unwrap();
+    st.typed_text.clear();
+    st.custom_ax_xml = Some(format!(
+        r#"<hierarchy rotation="0">{}</hierarchy>"#,
+        ui_node("com.example.shop", "TextView", label, "", 720),
+    ));
+}
+
+#[tokio::test]
+async fn a_short_text_secret_is_masked_wherever_its_field_is_on_screen() {
+    const SHORT: &str = "ab!x9";
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, filler, reader) = filled_secret(tmp.path(), SHORT).await;
+    let (filler, reader) = (Arc::new(filler), Arc::new(reader));
+    for client in [&filler, &reader] {
+        // Echoed by the field, a note field, a label and a toast.
+        after_fill(&mock, SHORT, "", "Too weak: ab!x9");
+        mock.state.lock().unwrap().toasts = vec!["Wrong password ab!x9".into()];
+        let seen = read_every_way(client).await;
+        assert!(!seen.contains(SHORT), "{seen}");
+        let read = client.dispatch("read", json!({})).await.unwrap();
+        assert!(!read.to_string().contains(SHORT), "{read}");
+        mock.state.lock().unwrap().toasts.clear();
+
+        // Whether a guess is right does not show, and the app's unchanged label stays readable.
+        let mut answers = Vec::new();
+        for guesses in ["zz,ab!x9", "zz,qq"] {
+            after_fill(&mock, "", guesses, "Welcome");
+            let read = client.dispatch("read", json!({})).await.unwrap();
+            answers.push(read["elements"].to_string());
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert!(answers[0].contains("Welcome"), "{}", answers[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_three_digit_code_echoed_beside_its_field_is_masked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, _filler, reader) = filled_secret(tmp.path(), "739").await;
+    after_fill(&mock, "", "", "Card code 739");
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    assert!(!read.to_string().contains("739"), "{read}");
+}
+
+#[tokio::test]
+async fn a_one_shot_mask_applies_only_while_its_field_is_on_screen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, _filler, reader) = filled_secret(tmp.path(), "4821").await;
+    next_screen(&mock, "Order 90210 shipped");
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    assert!(read.to_string().contains("Order 90210 shipped"), "{read}");
+    // The field comes back, as after a dialog closes.
+    after_fill(&mock, "4821", "", "Welcome");
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    for element in read["elements"].as_array().unwrap() {
+        if element["package"] == "com.example.shop" {
+            assert!(!element.to_string().contains("4821"), "{read}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resident_servers_masks_end_with_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, mut filler) = rw_client(tmp.path());
+    let session = filler.start_resident_session().await.unwrap();
+    let filler = fill_shop_secret(&mock, filler, "ab!x9").await;
+    let reader = shop_reader(&mock, tmp.path());
+    after_fill(&mock, "", "a note", "Welcome");
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    assert!(!read.to_string().contains("a note"), "{read}");
+
+    filler.close_resident_session(session).await.unwrap();
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    assert!(read.to_string().contains("a note"), "{read}");
+}
+
+#[tokio::test]
+async fn device_log_lines_are_withheld_while_a_server_knows_a_short_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, mut filler) = rw_client(tmp.path());
+    let session = filler.start_resident_session().await.unwrap();
+    filler
+        .logcat("start", None, &Default::default(), None, false)
+        .await
+        .unwrap();
+    let filler = fill_shop_secret(&mock, filler, "ab!x9").await;
+    let read = filler
+        .logcat("read", None, &Default::default(), None, false)
+        .await
+        .unwrap();
+    assert!(read.to_string().contains("ActivityTaskManager"), "{read}");
+    assert!(!read.to_string().contains("Wi-Fi scan throttled"), "{read}");
+    // A pattern would tell which withheld lines hold a guess.
+    let probe = agent_android_protocol::LogcatFilter {
+        grep: Some("Wi-Fi".into()),
+        ..Default::default()
+    };
+    let err = filler
+        .logcat("read", None, &probe, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "SECRET_ON_SCREEN", "{err}");
+    filler.close_resident_session(session).await.unwrap();
+}
+
+#[tokio::test]
+async fn screenshots_cover_the_field_a_secret_was_typed_into() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, _filler, reader) = filled_secret(tmp.path(), "ab!x9").await;
+    after_fill(&mock, "ab!x9", "", "Welcome");
+    // The mock frame is half the display's size.
+    let pixel = |png: &[u8], y: u32| {
+        let image = image::load_from_memory(png).unwrap().to_rgb8();
+        image.get_pixel(270, y).0
+    };
+    let shot = || async { reader.backend.capture_screen(None, true, None, None).await };
+
+    let png = shot().await.unwrap().png_bytes;
+    let covered = [20, 24, 34];
+    assert_eq!(pixel(&png, 145), covered, "the revealed field");
+    assert_ne!(pixel(&png, 385), covered, "the app's own label");
+
+    // Where the field is cannot be read: no screenshot of that app.
+    mock.state.lock().unwrap().mock_ax_fail = true;
+    assert_eq!(shot().await.unwrap_err().code(), "SECRET_ON_SCREEN");
+    // Another app in front is not the one the secret went into.
+    mock.state.lock().unwrap().foreground_package = "com.example.other".into();
+    shot().await.unwrap();
 }
 
 /// Everything a caller can read of the screen: `read`, `observe` and `android_script`.
