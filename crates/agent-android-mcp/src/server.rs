@@ -10402,6 +10402,28 @@ mod tests {
         ]
     }
 
+    /// Platform IPC endpoint for a test daemon under `dir` (Unix socket or Windows named pipe).
+    fn test_ipc_endpoint(dir: &Path, label: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let _ = label;
+            dir.join("daemon.sock")
+        }
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+            let tag: String = label
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            PathBuf::from(format!(
+                r"\\.\pipe\agent-android-test-{}-{user}-{tag}",
+                std::process::id()
+            ))
+        }
+    }
+
     /// A resident daemon that allows control.
     async fn control_daemon(ep: &Path, dir: &Path) -> tokio::task::JoinHandle<CoreResult<()>> {
         let client = AndroidClient::mock(true, false, false, None, Some(dir));
@@ -10423,7 +10445,7 @@ mod tests {
     #[tokio::test]
     async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
         let tmp = tempfile::tempdir().unwrap();
-        let ep = tmp.path().join("daemon.sock");
+        let ep = test_ipc_endpoint(tmp.path(), "read-only");
         let daemon = control_daemon(&ep, tmp.path()).await;
 
         for srv in [
@@ -10659,7 +10681,8 @@ mod tests {
     #[tokio::test]
     async fn every_tool_refuses_arguments_that_are_not_an_object() {
         let tmp = tempfile::tempdir().unwrap();
-        let ep = tmp.path().join("daemon.sock");
+        let ep = test_ipc_endpoint(tmp.path(), "tool-refuses");
+        let missing = test_ipc_endpoint(tmp.path(), "tool-refuses-missing");
         let daemon = control_daemon(&ep, tmp.path()).await;
         let malformed = [
             json!([]),
@@ -10675,8 +10698,7 @@ mod tests {
             for srv in [
                 mock_server(allow_control, tmp.path()),
                 mock_server(allow_control, tmp.path()).with_daemon_endpoint(ep.clone()),
-                mock_server(allow_control, tmp.path())
-                    .with_daemon_endpoint(tmp.path().join("no_daemon.sock")),
+                mock_server(allow_control, tmp.path()).with_daemon_endpoint(missing.clone()),
             ] {
                 for def in srv.tools() {
                     let tool = def.name.strip_prefix("android_").unwrap();
@@ -10758,7 +10780,7 @@ mod tests {
     #[tokio::test]
     async fn diagnose_writes_nothing_outside_exports_under_another_name() {
         let tmp = tempfile::tempdir().unwrap();
-        let ep = tmp.path().join("daemon.sock");
+        let ep = test_ipc_endpoint(tmp.path(), "diagnose");
         let daemon = control_daemon(&ep, tmp.path()).await;
         for srv in [
             mock_server(false, tmp.path()),
