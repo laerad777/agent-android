@@ -18,7 +18,7 @@ use crate::journal::JournalRecordExtras;
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, TapRisk, detect_hidden_secure_keypad,
     inspect_tap_risk_with_packages, inspect_untargeted_press_risk, match_financial_action_label,
-    match_irreversible_destructive_label, sensitive_packages_by_area,
+    match_irreversible_destructive_label, sensitive_packages_by_area, sensitive_screen_risk,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
@@ -948,6 +948,34 @@ impl AndroidClient {
             }
         }
         if let Err(err) = policy_res {
+            self.policy.record_policy_refusal();
+            req_id_guard.commit(Outcome::NotSent);
+            self.policy.record_audit_with_risk(
+                &act_name,
+                &sanitized_audit_params(req),
+                Outcome::NotSent.as_str(),
+                false,
+                Some(err.code()),
+                risk_assessment.category,
+                risk_assessment.level,
+            );
+            return Err(err);
+        }
+
+        // One approved call may press a sensitive control only once, whatever the request shape.
+        let sensitive_call = tap_risk_triggered
+            || dangerous_key_triggered
+            || matches!(
+                risk_assessment.level,
+                crate::policy::RiskLevel::Confirm
+                    | crate::policy::RiskLevel::TakeOver
+                    | crate::policy::RiskLevel::Block
+            );
+        if sensitive_call && presses_sensitive_control_more_than_once(&act_name, req) {
+            let err = CoreError::policy(
+                "ACTION_GUARD_BLOCKED",
+                "One call can press a sensitive control only once. Look at the screen, then press it again in a call of its own.",
+            );
             self.policy.record_policy_refusal();
             req_id_guard.commit(Outcome::NotSent);
             self.policy.record_audit_with_risk(
@@ -2030,7 +2058,14 @@ impl AndroidClient {
                 .map(|o| o.ax_nodes.clone())?,
         };
         let Some((from, to)) = swipe else {
-            return inspect_untargeted_press_risk(&nodes, !by_mouse);
+            if let Some(risk) = inspect_untargeted_press_risk(&nodes, !by_mouse) {
+                return Some(risk);
+            }
+            // `fill` / `type_text` with submit presses the IME action even when focus is a field.
+            if matches!(act_name, "fill" | "type_text") && req.submit {
+                return sensitive_screen_risk(&nodes);
+            }
+            return None;
         };
         inspect_tap_risk_with_packages(&nodes, to.0, to.1, None).0?;
         inspect_tap_risk_with_packages(&nodes, from.0, from.1, None).0
@@ -2837,6 +2872,25 @@ fn resolve_node_at_point(
     (smallest_idx, label, package)
 }
 
+/// Whether one call would press a sensitive control more than once (double tap, repeated key,
+/// or a touch plan with more than one press).
+fn presses_sensitive_control_more_than_once(act_name: &str, req: &AndroidAction) -> bool {
+    match act_name {
+        "double_tap" => true,
+        "press_key" | "uhid_key" => {
+            req.count.unwrap_or(1) > 1 && presses_focused_control(act_name, req)
+        }
+        "multi_touch" => req.touch_plan.as_ref().is_some_and(|plan| {
+            plan.steps
+                .iter()
+                .filter(|step| matches!(step.action, agent_android_protocol::TouchAction::Down))
+                .count()
+                > 1
+        }),
+        _ => false,
+    }
+}
+
 fn action_kind_from_android_action(
     act_name: &str,
     req: &AndroidAction,
@@ -2913,20 +2967,26 @@ fn action_kind_from_android_action(
                 _ => ActionKind::KeyPress { key: btn },
             }
         }
-        "press_key" | "uhid_key" => ActionKind::KeyPress {
-            key: req
+        "press_key" | "uhid_key" => {
+            let raw = req
                 .key
                 .as_deref()
                 .or(req.button.as_deref())
                 .unwrap_or("")
-                .trim()
-                .to_string(),
-        },
+                .trim();
+            match resolve_key_spec(raw) {
+                Ok(stroke) => ActionKind::KeyPress {
+                    // Key aliases and casing press the same key; fingerprint only the effect.
+                    key: format!("key:{}:meta:{}", stroke.keycode, stroke.metastate),
+                },
+                Err(_) => ActionKind::KeyPress { key: raw.to_string() },
+            }
+        }
         "uhid_mouse" => {
             let (dx, dy) = (req.dx.unwrap_or(0), req.dy.unwrap_or(0));
             if mouse_buttons(req) != 0 {
                 ActionKind::KeyPress {
-                    key: format!("mouse_button:{dx}:{dy}"),
+                    key: format!("mouse_button:{}:{dx}:{dy}", mouse_buttons(req)),
                 }
             } else {
                 ActionKind::Scroll { dx, dy }

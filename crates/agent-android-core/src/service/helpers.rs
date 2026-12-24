@@ -89,7 +89,7 @@ pub(super) fn keys_press_focus(keys: &str) -> bool {
 pub(super) fn presses_focused_control(act_name: &str, req: &AndroidAction) -> bool {
     match act_name {
         "press_key" | "uhid_key" => req.key.as_deref().is_some_and(keys_press_focus),
-        "type_text" => {
+        "type_text" | "fill" => {
             req.submit
                 || req.text.as_deref().is_some_and(|t| {
                     t.contains(['\n', '\r']) || (!t.is_empty() && t.trim().is_empty())
