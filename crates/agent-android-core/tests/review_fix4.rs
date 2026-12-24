@@ -1048,6 +1048,15 @@ async fn a_ref_is_stale_once_any_part_of_a_sum_or_the_words_around_it_change() {
         ("Kim ₩12,000", "Park ₩12,000"),
         ("Send ₩12,000", "Receive ₩12,000"),
         ("₩12,000 · 59s", "₩13,000 · 57s"),
+        // A sum written against a word that reads like a viewer count.
+        ("성인 1명 관람료:15,000원", "성인 1명 관람료:50,000원"),
+        ("2명 관람(30,000원)", "2명 관람(90,000원)"),
+        ("128人在看，限时价¥99", "128人在看，限时价¥999"),
+        // The other numbers of a line with a sum.
+        ("₩50,000 · 110-234-567890", "₩50,000 · 999-888-777777"),
+        ("₩12,000 x 1", "₩12,000 x 10"),
+        ("50000 · fee ₩500", "90000 · fee ₩500"),
+        ("Fee ₩500 · Total ₩1,000", "Fee ₩1,000 · Total ₩500"),
     ] {
         let err = ref_across(&row(before), &row(after), "Accept", 0)
             .await
@@ -1078,6 +1087,7 @@ async fn a_ref_stays_good_while_seconds_viewers_and_dots_tick() {
         ("₩12,000 · 3개 남음", "₩12,000 · 2개 남음"),
         ("Searching.", "Searching.."),
         ("Searching...", "Searching"),
+        ("₩12,000 · Ends in 59s", "₩12,000 · Ends in 57s"),
     ] {
         for screen in [false, true] {
             let show = |said: &str| if screen { list(&row(said)) } else { row(said) };
@@ -1168,6 +1178,42 @@ async fn a_ref_stays_good_across_typing_into_the_field_beside_it() {
         let want = (!pressed).then_some("STALE_REF");
         assert_eq!(got.as_ref().err().map(String::as_str), want, "{case}");
     }
+}
+
+/// A sum typed beside a payment button keeps its decimal point, unit and currency.
+#[tokio::test]
+async fn a_typed_sum_is_not_compared_by_its_digits_alone() {
+    let pay = |typed: &str| composer(typed, "Pay");
+    for typed in [
+        ("$1.50", "$150"),
+        ("5만원", "5억원"),
+        ("$500", "€500"),
+        ("-500", "500"),
+    ] {
+        let got = type_then_press(pay, typed, "Pay").await;
+        assert_eq!(got, Err("STALE_REF".to_string()), "{typed:?}");
+    }
+}
+
+/// Entries told apart by what their fields read swap places: the ref does not press the other one.
+#[tokio::test]
+async fn a_ref_does_not_stay_at_its_place_once_the_entries_swapped() {
+    let line = |typed: &str, y: i32, focused: bool| {
+        node(
+            "EditText",
+            &format!(r#"text="{typed}" clickable="true" focused="{focused}""#),
+            [40, y, 740, y + 100],
+        ) + &button("Delete", [760, y, 1040, y + 100])
+    };
+    let screen = |top: &str, low: &str| list(&(line(top, 300, true) + &line(low, 900, false)));
+    let got = ref_across(
+        &screen("buy milk", "pay rent"),
+        &screen("pay rent", "buy milk"),
+        "Delete",
+        0,
+    )
+    .await;
+    assert_eq!(got.expect_err("another entry").code(), "STALE_REF");
 }
 
 /// Inline replies: of two buttons of one name, the ref still finds its own after typing beside it.

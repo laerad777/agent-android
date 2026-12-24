@@ -279,20 +279,20 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\b(?:ends|expires|resets|starts)\s+in\s+(?:\d+\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b\s*)+",
         r"|\b(?:hace|vor|il y a)\s+\d+\s*(?:s|seg|sek|min|h|std|segundos?|sekunden|secondes?|minutos?|minuten|minutes?|horas?|stunden?|heures?|días?|tagen?|jours?)\b",
         r"|\bjust now\b|방금(?:\s*전)?|たった今|刚刚",
-        r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+(?:전|남음|남았\S*|후)",
+        r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+(?:전|남음|남았\p{L}*|후)",
         r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+",
         r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+(?:前|後|后)",
         // Countdowns to the second. A bare "59s" only where it stands by itself: "iPhone 5s".
         r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\b",
         r"|(?:\d+\s*(?:小时|小時|時間|分钟|分鐘|分)\s*)*\d+\s*秒",
         r"|\b\d+\s*(?:secs?|seconds?)\b",
-        r"|(?:^|[·•|:(\[\-–—]\s*)(?:\d+\s*[hm]\s*)*\d{1,2}s\b",
+        r"|(?:^|[·•|:(\[\-–—]\s*|\bin\s+)(?:\d+\s*[hm]\s*)*\d{1,2}s\b",
         // Viewers and views. "조회" and "view" are also verbs before a sum, so they take "수",
         // "회" or a colon here, and "views" after a number has to stand by itself.
         r"|(?:조회\s*수|시청자(?:\s*수)?|보는\s*사람|\b(?:viewers|views)\s*:)\s*[:：]?\s*\d[\d.,]*\s*[천만억]?(?:\s*[회명])?",
         r"|조회\s*\d[\d.,]*\s*[천만억]?\s*회",
         r"|\d[\d.,]*(?:\s*[천만万萬])*\+?\s*[명人](?:이|が)?\s*(?:(?:실시간|함께|正在|同时)\s*)?",
-        r"(?:보는|보고|시청|관람|접속|在看|观看|觀看|視聴|閲覧|見て)\S*(?:\s*중\b)?",
+        r"(?:보는|보고|시청|관람|접속|在看|观看|觀看|視聴|閲覧|見て)\p{L}*(?:\s*중\b)?",
         r"|\d[\d.,]*\s*[km]?\+?\s*(?:(?:people\s+(?:are\s+)?)(?:watching|viewing)|watching|viewers)\b",
         r"|(?:^|[·•|(\-–—]\s*)\d[\d.,]*\s*[km]?\+?\s*(?:viewing|views)\b",
     ))
@@ -379,13 +379,20 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<&str>, Vec<u64>) {
     (sums, hidden)
 }
 
-/// The words of a text that have to stay on the row: all of it, or of a text that holds a sum what
-/// is written around the sums ("Kim ₩12,000"). Other texts with numbers may count on by themselves.
+/// How many are left in stock, which counts down by itself.
+static STOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\d+\s*개\s*남\p{L}*|\b\d+\s+left\b").expect("stock regex")
+});
+
+/// The words of a text that have to stay on the row. A text that holds a sum keeps its other
+/// numbers too: they say who is paid, into which account and how many times. Other texts with
+/// numbers may count on by themselves.
 fn words(text: &str) -> Cow<'_, str> {
     if AMOUNT_RE.is_match(text) {
-        let around = AMOUNT_RE.replace_all(text, "");
-        let around: String = around.chars().filter(|c| !c.is_numeric()).collect();
-        Cow::Owned(around.trim().to_string())
+        match STOCK_RE.replace_all(text, "") {
+            Cow::Borrowed(all) => Cow::Borrowed(all),
+            Cow::Owned(rest) => Cow::Owned(rest.trim_end_matches([' ', '·']).to_string()),
+        }
     } else if text.chars().any(char::is_numeric) {
         Cow::Borrowed("")
     } else {
@@ -410,6 +417,25 @@ fn names_stay(before: &[(String, String, u64)], now: &[(String, String, u64)]) -
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
             })
     })
+}
+
+/// A text without the separators that group thousands, so that "50000" reads as "50,000" does,
+/// while "1.50", "5억" and "€500" stay apart from "150", "5만" and "$500".
+fn ungrouped(text: &str) -> String {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            !((c == ',' || c.is_whitespace())
+                && i > 0
+                && digit(i - 1)
+                && (i + 1..i + 4).all(digit)
+                && !digit(i + 4))
+        })
+        .map(|(_, c)| c)
+        .collect()
 }
 
 /// What is typed into a field is left out of the row, but a button that moves money or does
@@ -437,12 +463,13 @@ fn typed_sums_stay(
         let mut sums = Vec::new();
         for text in row.iter().flat_map(|&(text, desc, _)| [text, desc]) {
             if money {
-                sums.push(text.chars().filter(|c| c.is_numeric()).collect::<String>());
+                if text.chars().any(char::is_numeric) {
+                    sums.push(ungrouped(text));
+                }
             } else {
                 sums.extend(AMOUNT_RE.find_iter(text).map(|m| m.as_str().to_string()));
             }
         }
-        sums.retain(|sum| !sum.is_empty());
         sums.sort_unstable();
         let hidden: Vec<_> = row.iter().map(|r| r.2).filter(|&h| h != 0).collect();
         (sums, hidden)
@@ -670,6 +697,12 @@ pub(super) fn find_matching_live_node(
                     != row_context(observed, seen, is_text_input_node)
                 && lasting(&row_context(node, live, not_typed))
                     == lasting(&row_context(observed, seen, not_typed))
+                // Typing changes one entry only: had another changed too, entries have moved.
+                && live.iter().filter(|n| alike(n) && at(n) != here).all(|n| {
+                    let now = lasting(&whole(n, live));
+                    seen.iter()
+                        .any(|m| alike(m) && at(m) == at(n) && lasting(&whole(m, seen)) == now)
+                })
         });
     if let Some(i) = typed_into {
         typed_sums_stay(&name, (observed, seen), (&live[i], live))?;
