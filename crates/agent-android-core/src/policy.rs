@@ -289,7 +289,7 @@ fn other_language_re(counts: impl Fn(Reach) -> bool) -> Regex {
         }
     }
     let forms = [
-        (words, r"(?:^|[^\p{L}0-9])(", r")(?:$|[^\p{L}0-9])"),
+        (words, r"(?:^|[^\p{L}])(", r")(?:$|[^\p{L}])"),
         (unspaced, "(", ")"),
         (labels, r"^[^\p{L}]*(", r")[^\p{L}]*$"),
     ];

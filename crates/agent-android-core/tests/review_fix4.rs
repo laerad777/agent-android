@@ -873,6 +873,7 @@ async fn a_pay_order_or_send_button_of_another_language_needs_approval() {
         "Virer",
         "Commander",
         "Finalizar compra",
+        "Pagar100€",
         "Ordina ora",
         "Перевести",
         "Перевести 500 ₽",
