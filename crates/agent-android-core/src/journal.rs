@@ -7,7 +7,7 @@
 //! `observe` clears taint.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -203,9 +203,59 @@ pub struct TaintState {
 /// suitable for QuickJS interrupt handlers, with optional `0600` disk persistence (`taint.json`).
 #[derive(Debug)]
 pub struct TaintTracker {
-    state: Mutex<TaintState>,
+    state: Mutex<Tracked>,
     abort: Arc<AtomicBool>,
     path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct Tracked {
+    taint: TaintState,
+    /// This process holds a taint that never reached the disk.
+    unsaved: bool,
+    /// The last save this process tried was written and read back.
+    disk_saves: bool,
+}
+
+impl Tracked {
+    fn save(&mut self, path: &Path, record: &TaintState) -> CoreResult<()> {
+        let saved = serde_json::to_vec_pretty(record)
+            .map_err(CoreError::from)
+            .and_then(|bytes| save_verified(path, &bytes));
+        self.disk_saves = saved.is_ok();
+        self.unsaved = saved.is_err() && (self.unsaved || record.tainted);
+        saved
+    }
+}
+
+fn save_verified(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    write_private_bytes(path, bytes)?;
+    if read_private_bytes(path)?.as_deref() != Some(bytes) {
+        return Err(std::io::Error::other("the file reads back differently").into());
+    }
+    Ok(())
+}
+
+/// Empty an existing record in place. That needs no free space, and an empty record reads as
+/// tainted, to other processes and after a restart.
+fn empty_record(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        // If this fails too, only this process knows: `assert_clean` then depends on its probe.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
+}
+
+fn not_saved(path: &Path, err: &CoreError) -> CoreError {
+    CoreError::session_tainted(
+        format!(
+            "Cannot save the taint record {}: {err}. Nothing is sent to the device until it can be saved.",
+            path.display()
+        ),
+        None,
+    )
 }
 
 impl Default for TaintTracker {
@@ -218,7 +268,11 @@ impl TaintTracker {
     /// Create a clean (untainted) in-memory [`TaintTracker`].
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(TaintState::default()),
+            state: Mutex::new(Tracked {
+                taint: TaintState::default(),
+                unsaved: false,
+                disk_saves: false,
+            }),
             abort: Arc::new(AtomicBool::new(false)),
             path: None,
         }
@@ -251,7 +305,11 @@ impl TaintTracker {
         };
         let tainted = initial.tainted;
         Self {
-            state: Mutex::new(initial),
+            state: Mutex::new(Tracked {
+                taint: initial,
+                unsaved: false,
+                disk_saves: false,
+            }),
             abort: Arc::new(AtomicBool::new(tainted)),
             path: Some(path),
         }
@@ -266,52 +324,64 @@ impl TaintTracker {
     /// to `true`, incrementing `generation`, and persisting `0600` `taint.json` when backed by disk.
     pub fn mark_tainted(&self, action: &str, reason: &str, seq: Option<u64>) -> TaintState {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.tainted = true;
-        st.action = Some(action.to_string());
-        st.reason = Some(reason.to_string());
-        st.since_seq = seq;
-        st.generation = st.generation.saturating_add(1);
+        st.taint.tainted = true;
+        st.taint.action = Some(action.to_string());
+        st.taint.reason = Some(reason.to_string());
+        st.taint.since_seq = seq;
+        st.taint.generation = st.taint.generation.saturating_add(1);
         self.abort.store(true, Ordering::SeqCst);
         if let Some(ref p) = self.path {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*st) {
-                let _ = write_private_bytes(p, &bytes);
+            let record = st.taint.clone();
+            if st.save(p, &record).is_err() {
+                empty_record(p);
             }
         }
-        st.clone()
+        st.taint.clone()
     }
 
-    /// Clear taint after a fresh device observation (`observation_id`), reset the abort flag,
-    /// and remove the persisted `taint.json` file when backed by disk.
+    /// Clear taint after a fresh device observation (`observation_id`) and reset the abort flag.
+    /// When backed by disk the session stays tainted unless the clean record is saved.
     pub fn clear_on_observe(&self, observation_id: &str) -> TaintState {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !observation_id.trim().is_empty() {
-            st.tainted = false;
-            st.reason = None;
-            st.action = None;
-            st.since_seq = None;
-            self.abort.store(false, Ordering::SeqCst);
-            if let Some(ref p) = self.path {
-                if std::fs::symlink_metadata(p)
-                    .map(|m| !m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(p);
+        if observation_id.trim().is_empty() {
+            return st.taint.clone();
+        }
+        let clean = TaintState {
+            generation: st.taint.generation,
+            ..Default::default()
+        };
+        if let Some(ref p) = self.path {
+            let record_tainted = match read_private_bytes(p) {
+                Ok(Some(bytes)) => {
+                    serde_json::from_slice::<TaintState>(&bytes).map_or(true, |t| t.tainted)
                 }
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if (st.taint.tainted || record_tainted) && st.save(p, &clean).is_err() {
+                return st.taint.clone();
             }
         }
-        st.clone()
+        st.taint = clean;
+        self.abort.store(false, Ordering::SeqCst);
+        st.taint.clone()
     }
 
     /// Fail closed with `SESSION_TAINTED` (`EXIT_POLICY`) whenever the session is tainted
-    /// (re-checking the backing `taint.json` file when configured).
+    /// (re-checking the backing `taint.json` file when configured), or the disk does not take a
+    /// record that could hold a taint.
     pub fn assert_clean(&self) -> CoreResult<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref p) = self.path {
+            if st.unsaved {
+                let record = st.taint.clone();
+                st.save(p, &record).map_err(|e| not_saved(p, &e))?;
+            }
             match read_private_bytes(p) {
                 Ok(Some(bytes)) => match serde_json::from_slice::<TaintState>(&bytes) {
                     Ok(loaded) => {
                         self.abort.store(loaded.tainted, Ordering::SeqCst);
-                        *st = loaded;
+                        st.taint = loaded;
                     }
                     Err(e) => {
                         self.abort.store(true, Ordering::SeqCst);
@@ -321,14 +391,10 @@ impl TaintTracker {
                         ));
                     }
                 },
+                // Saved before anything is sent, so that there is a record to empty.
                 Ok(None) => {
-                    if st.tainted {
-                        st.tainted = false;
-                        st.reason = None;
-                        st.action = None;
-                        st.since_seq = None;
-                        self.abort.store(false, Ordering::SeqCst);
-                    }
+                    let record = st.taint.clone();
+                    st.save(p, &record).map_err(|e| not_saved(p, &e))?;
                 }
                 Err(e) => {
                     self.abort.store(true, Ordering::SeqCst);
@@ -339,9 +405,10 @@ impl TaintTracker {
                 }
             }
         }
-        if st.tainted {
-            let act = st.action.as_deref().unwrap_or("unknown");
+        if st.taint.tainted {
+            let act = st.taint.action.as_deref().unwrap_or("unknown");
             let reason = st
+                .taint
                 .reason
                 .as_deref()
                 .unwrap_or("uncertain outcome on device");
@@ -350,16 +417,25 @@ impl TaintTracker {
                     "Session is tainted after `{act}` ({reason}); run a fresh `observe` before further mutations."
                 ),
                 Some(json!({
-                    "taint": *st,
+                    "taint": st.taint,
                 })),
             ));
+        }
+        // A clean record left by an earlier process may be one a failed save could not empty:
+        // trust it only once this process has saved something here.
+        if let Some(ref p) = self.path {
+            if !st.disk_saves {
+                save_verified(&p.with_extension("probe"), b"ok\n").map_err(|e| not_saved(p, &e))?;
+                st.disk_saves = true;
+            }
         }
         Ok(())
     }
 
     /// Return a snapshot of the current taint state.
     pub fn state(&self) -> TaintState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.taint.clone()
     }
 }
 
@@ -479,9 +555,8 @@ mod tests {
         let err = t2.assert_clean().unwrap_err();
         assert_eq!(err.code(), "SESSION_TAINTED");
 
-        // Clearing via t2 removes taint.json and t1 re-checking assert_clean() sees clean state
+        // Clearing via t2 saves a clean record and t1 re-checking assert_clean() sees clean state
         t2.clear_on_observe("obs_fresh_1");
-        assert!(!taint_path.exists());
         t2.assert_clean().unwrap();
         t1.assert_clean().unwrap();
     }

@@ -183,6 +183,7 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "audit.jsonl",
     "audit.jsonl.1",
     "taint.json",
+    "taint.probe",
     "state_journal.json",
     "request_ids.json",
     "steering.jsonl",

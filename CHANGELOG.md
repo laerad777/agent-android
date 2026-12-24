@@ -16,4 +16,5 @@
 - At most 20 screenshots and 20 audio captures (64 MiB each) are kept in the runtime directory, and the daemon and MCP server delete the ones they wrote on exit. Pass an output path to keep one.
 - Files in the runtime directory that agent-android did not record writing are never pruned or deleted, including captures from earlier versions. An existing directory keeps its mode; a world-writable one is refused.
 - After `fill_secret`, screen reads blank the text of the target app's input and password fields for every process sharing the runtime directory (and after a short PIN, any of the app's text with four digits in a row). The `fill_secret` result no longer has `length`.
+- A session taint that cannot be saved (full disk, read-only mount) stays blocked, also after a restart, until a record is saved and read back. While `taint.json` cannot be saved nothing is sent to the device. A clean `taint.json` now stays in the runtime directory after `observe`.
 - A full OAuth client table now evicts an unused registration instead of refusing new ones.
