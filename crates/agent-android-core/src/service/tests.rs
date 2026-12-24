@@ -2485,6 +2485,8 @@ async fn wave2_ax_slider_multi_touch_uhid_and_webview_cdp() {
             x: Some(500.0),
             y: Some(430.0),
             text: Some("65".into()),
+            // The page offers "Checkout Now".
+            confirm_risky: true,
             ..Default::default()
         })
         .await
@@ -2500,6 +2502,7 @@ async fn wave2_ax_slider_multi_touch_uhid_and_webview_cdp() {
             action: "slider".into(),
             selector: Some(Value::String("Volume".into())),
             text: Some("80".into()),
+            confirm_risky: true,
             ..Default::default()
         })
         .await
@@ -2555,6 +2558,11 @@ async fn wave2_ax_slider_multi_touch_uhid_and_webview_cdp() {
     assert_eq!(mt["pointers"], 2);
 
     // 5. uhid_key & uhid_mouse happy path + UHID_UNAVAILABLE fallback
+    // A new page: the two sensitive presses of the last one are spent on the slider.
+    mock.state.lock().unwrap().custom_ax_xml = Some(
+        r#"<hierarchy><node text="" resource-id="com.app:id/wv" class="android.webkit.WebView" package="com.android.settings" scrollable="true" bounds="[0,600][1080,1800]" /></hierarchy>"#
+            .into(),
+    );
     tokio::time::sleep(Duration::from_millis(60)).await;
     let enter = AndroidAction {
         action: "uhid_key".into(),
@@ -4974,6 +4982,11 @@ async fn v081_end_to_end_wiring_approval_mode_visual_ground_reactive_dag_otg_liv
     assert_ne!(replay_err.code(), "OK");
 
     // 2. visual_ground (aiAct): read-only planning & control-gated execution over mock VLM HTTP server
+    // The same Wi-Fi row without "Confirm purchase", beside which any tap would need approval.
+    mock.state.lock().unwrap().custom_ax_xml = Some(
+        r#"<hierarchy><node text="Wi-Fi" resource-id="com.android.settings:id/wifi" class="android.widget.TextView" package="com.android.settings" clickable="true" bounds="[40,120][400,220]" /></hierarchy>"#
+            .into(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let vlm_srv = tokio::spawn(async move {

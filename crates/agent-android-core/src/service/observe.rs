@@ -1114,6 +1114,33 @@ impl AndroidClient {
         control_epoch: Option<u64>,
         approval_receipt: Option<crate::approval::ApprovalReceipt>,
     ) -> CoreResult<Value> {
+        crate::press_gate::one_request(self.vision_dag_request(
+            dag_json,
+            entry_node,
+            max_steps,
+            execute,
+            serial,
+            session_key,
+            confirm_risky,
+            control_epoch,
+            approval_receipt,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn vision_dag_request(
+        &self,
+        dag_json: &str,
+        entry_node: Option<&str>,
+        max_steps: usize,
+        execute: bool,
+        serial: Option<&str>,
+        session_key: Option<&str>,
+        confirm_risky: bool,
+        control_epoch: Option<u64>,
+        approval_receipt: Option<crate::approval::ApprovalReceipt>,
+    ) -> CoreResult<Value> {
         if execute {
             self.enforce_control_enabled_and_not_paused("vision_dag_execute")?;
         }

@@ -671,6 +671,10 @@ async fn an_amount_typed_in_one_batch_arrives_whole() {
                     ("type_text", |d| json!({ "action": "type_text", "text": d.to_string() })),
                     ("keypad", |d| tap_step(keypad_at(d), false)),
                 ] {
+                    // Keypad taps press the screen; only an ordinary one takes many per call.
+                    if way == "keypad" && *texts != "메모" {
+                        continue;
+                    }
                     // Numpad 5 presses the focused control unless NumLock is on.
                     if way == "numpad" && amount.contains('5') {
                         continue;
@@ -743,10 +747,22 @@ async fn one_input_fast_call_may_press_the_same_spot_or_key_many_times() {
     ];
     for texts in AMOUNT_SCREENS {
         for (name, events) in &calls {
+            let presses_screen = name.starts_with("keypad") && *texts != "메모";
             for confirm_risky in [false, true] {
                 let device = device_with_keypad(texts, |d| format!(r#"text="{d}""#));
                 let run = device.client.send_input_fast(events, None, None, None, confirm_risky);
                 let result = run.await;
+                if presses_screen {
+                    let code = result.map(drop).map_err(|err| err.code().to_string());
+                    let refusal = if confirm_risky {
+                        "ACTION_GUARD_BLOCKED"
+                    } else {
+                        "APPROVAL_REQUIRED"
+                    };
+                    assert_eq!(code, Err(refusal.to_string()), "{texts} / {name}");
+                    assert!(device.delivered().is_empty(), "{texts} / {name}");
+                    continue;
+                }
                 assert!(result.is_ok(), "{texts} / {name} / {confirm_risky}: {result:?}");
                 assert_eq!(device.delivered().len(), events.len(), "{texts} / {name}");
             }
@@ -754,13 +770,13 @@ async fn one_input_fast_call_may_press_the_same_spot_or_key_many_times() {
     }
     // A key that needs approval is a risky control first and a digit second.
     let ids = |d: u32| format!(r#"text="{d}" resource-id="com.example.notes:id/pin_key_{d}""#);
-    for (digits, code) in [(&[0, 0, 1, 0][..], None), (&[0, 0, 0, 1], Some("ACTION_GUARD_BLOCKED"))] {
+    for digits in [&[0, 0, 1, 0][..], &[0, 0, 0, 1]] {
         let device = device_with_keypad("송금 비밀번호", ids);
         let events = keypad_taps(digits);
         let err = device.client.send_input_fast(&events, None, None, None, false).await.unwrap_err();
         assert_eq!(err.code(), "APPROVAL_REQUIRED");
         let result = device.client.send_input_fast(&events, None, None, None, true).await;
-        assert_eq!(result.err().map(|err| err.code().to_string()).as_deref(), code, "{digits:?}");
+        assert_eq!(result.unwrap_err().code(), "ACTION_GUARD_BLOCKED", "{digits:?}");
     }
 }
 
@@ -899,19 +915,18 @@ async fn one_batch_sends_several_messages() {
     }
 }
 
-/// Where the pointer is nobody knows, so two clicks need not be on the same button.
 #[tokio::test]
-async fn a_batch_may_click_twice_on_a_payment_screen_but_not_three_times() {
+async fn a_batch_clicks_once_on_a_payment_screen() {
     let device = device_showing("주문서", "결제하기");
     let click = json!({ "action": "uhid_mouse", "buttons": 1, "confirm_risky": true });
-    let res = batch(&device, &[click.clone(), click.clone(), click], false).await;
+    let res = batch(&device, &[click.clone(), click], false).await;
     assert_eq!(res["error"], "ACTION_GUARD_BLOCKED", "{res}");
-    assert_eq!(device.backend.state.lock().unwrap().action_log.len(), 2, "{res}");
+    assert_eq!(device.backend.state.lock().unwrap().action_log.len(), 1, "{res}");
 }
 
 #[tokio::test]
 async fn the_same_three_digits_can_be_sent_in_two_calls() {
-    let device = device_with_keypad("송금 금액", |d| format!(r#"text="{d}""#));
+    let device = device_with_keypad("메모", |d| format!(r#"text="{d}""#));
     for _ in 0..2 {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let zeros = keypad_taps(&[0, 0, 0]);

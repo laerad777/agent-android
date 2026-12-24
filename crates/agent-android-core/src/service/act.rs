@@ -17,13 +17,14 @@ use super::*;
 use crate::backend::{is_valid_android_component, resolve_app_alias};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
+use crate::press_gate::{self, PressAt};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
     detect_hidden_secure_keypad, first_risk, inspect_slide_risk, inspect_slider_risk,
     inspect_tap_risk_with_packages, is_on_silent_web_page, may_press_silent_web_page, screen_content,
     inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
     match_irreversible_destructive_label, focused_control, pressed_control,
-    sensitive_packages_by_area, sensitive_screen_risk,
+    sensitive_packages_by_area,
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
@@ -767,6 +768,36 @@ impl AndroidClient {
             }
             Some(_) => PressTarget::Risky,
         };
+        // A slide that the checks above call a press is one, however far it goes.
+        let slid = matches!(act_name.as_str(), "swipe" | "drag")
+            && tap_risk.as_ref().is_some_and(TapRisk::is_control);
+        let path = gesture.as_ref().and_then(|g| g.as_ref().ok());
+        let presses = match path {
+            Some(path) if slid => vec![PressAt::tap(path.from.0, path.from.1)],
+            _ => presses_of(&act_name, req, resolved_xy, path),
+        };
+        // Keys and text name no target, so the screen has not been read for them yet.
+        let unread_nodes = if resolved_ax_nodes.is_empty() && !presses.is_empty() {
+            Some(
+                self.read_press_screen(serial_opt, req.display_id, path.is_some())
+                    .await
+                    .nodes,
+            )
+        } else {
+            None
+        };
+        let mut screen_press = press_gate::inspect(
+            unread_nodes.as_deref().unwrap_or(&resolved_ax_nodes),
+            &presses,
+        );
+        // Only an unreadable screen has a risk without a label here.
+        if tap_risk.as_ref().is_some_and(|risk| risk.label().is_none()) {
+            screen_press.unseen(&presses);
+        }
+        if tap_risk.is_none() {
+            tap_risk = screen_press.risk().cloned();
+        }
+        sensitive_screen |= screen_press.risk().is_some();
         // P0-CO-05: Merge ALL unique packages from `inspect_tap_risk`'s scope into `effective_fg_pkgs`
         for pkg in scope_packages {
             if !effective_fg_pkgs
@@ -925,10 +956,7 @@ impl AndroidClient {
         ) || tap_risk_triggered
             || dangerous_key_triggered;
         if policy_res.is_ok() && (action_is_risky || req.approval_receipt.is_some()) {
-            let mut args_req = req.clone();
-            args_req.approval_token = None;
-            args_req.approval_receipt = None;
-            let args_val = serde_json::to_value(&args_req).unwrap_or(Value::Null);
+            let args_val = approval_args(req);
             let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
             let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
             let sess_id = req.session_key.as_deref().unwrap_or("");
@@ -1000,10 +1028,7 @@ impl AndroidClient {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
             {
-                let mut args_req = req.clone();
-                args_req.approval_token = None;
-                args_req.approval_receipt = None;
-                let args_val = serde_json::to_value(&args_req).unwrap_or(Value::Null);
+                let args_val = approval_args(req);
                 let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
                 let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
                 let sess_id = req.session_key.as_deref().unwrap_or("");
@@ -1302,6 +1327,7 @@ impl AndroidClient {
             asked_again,
             &guard_screen,
         )?;
+        self.admit_press(&guard_serial, &screen_press)?;
 
         let exec_res: CoreResult<Value> = match act_name.as_str() {
             "tap" | "double_tap" | "long_press" => {
@@ -2221,12 +2247,6 @@ impl AndroidClient {
                                 .then(|| SILENT_WEB_PAGE.to_string())
                         })
                         .map(TapRisk::screen_unreadable)
-                })
-                // `fill` / `type_text` with submit presses the IME action even when focus is a field.
-                .or_else(|| {
-                    (matches!(act_name, "fill" | "type_text") && req.submit)
-                        .then(|| sensitive_screen_risk(&nodes))
-                        .flatten()
                 }),
             Some(path) => path.risk(&nodes, unreadable),
         };
@@ -2470,6 +2490,9 @@ impl AndroidClient {
             session_key: req.session_key.clone(),
             control_epoch: req.control_epoch,
             no_clipboard_no_argv: true,
+            secret_alias: Some(alias.clone()),
+            confirm_risky: req.confirm_risky,
+            approval_receipt: req.approval_receipt.clone(),
             ..Default::default()
         };
         let outcome = self.act_inner(&fill, None).await;
@@ -2557,6 +2580,33 @@ impl AndroidClient {
     /// propagated to every `observe` and mutating step.
     #[allow(clippy::too_many_arguments)]
     pub async fn batch_with_full_options(
+        &self,
+        steps: &[Value],
+        args: Option<&Map<String, Value>>,
+        stop_on_error: bool,
+        observe_after: bool,
+        som: bool,
+        serial: Option<&str>,
+        session_key: Option<&str>,
+        control_epoch: Option<u64>,
+        restrict_output_to_runtime: bool,
+    ) -> CoreResult<Value> {
+        press_gate::one_request(self.batch_steps(
+            steps,
+            args,
+            stop_on_error,
+            observe_after,
+            som,
+            serial,
+            session_key,
+            control_epoch,
+            restrict_output_to_runtime,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn batch_steps(
         &self,
         steps: &[Value],
         args: Option<&Map<String, Value>>,
@@ -2840,6 +2890,77 @@ impl AndroidClient {
         }
         true
     }
+}
+
+/// What the request would press, for the press gate. Double taps and key counts are one entry:
+/// on a sensitive screen they run as one press.
+fn presses_of(
+    act_name: &str,
+    req: &AndroidAction,
+    xy: Option<(i32, i32)>,
+    swipe: Option<&GesturePath>,
+) -> Vec<PressAt> {
+    let mut presses = Vec::new();
+    match act_name {
+        "tap" | "double_tap" | "long_press" => {
+            presses.extend(xy.map(|(x, y)| PressAt::tap(x, y)));
+        }
+        // Without a target some slider on the screen moves.
+        "set_slider" => presses.push(xy.map_or(PressAt::Pointer, |(x, y)| PressAt::tap(x, y))),
+        "fill" => {
+            if let Some((x, y)) = xy {
+                presses.push(PressAt::tap(x, y));
+                let text = req.text.as_deref().unwrap_or("");
+                press_gate::text_presses(&mut presses, text, Some((x, y)));
+                if req.submit {
+                    presses.push(PressAt::Submit(x, y));
+                }
+            }
+        }
+        "type_text" => {
+            press_gate::text_presses(&mut presses, req.text.as_deref().unwrap_or(""), None);
+            if req.submit {
+                presses.push(PressAt::Focus);
+            }
+        }
+        "press_key" | "uhid_key" => {
+            if presses_focused_control(act_name, req) {
+                presses.push(PressAt::Focus);
+            }
+        }
+        "uhid_mouse" => {
+            if mouse_buttons(req) & (HID_MOUSE_BTN_LEFT | HID_MOUSE_BTN_RIGHT | HID_MOUSE_BTN_MIDDLE)
+                != 0
+            {
+                presses.push(PressAt::Pointer);
+            }
+        }
+        "multi_touch" => {
+            if let Some(ref plan) = req.touch_plan {
+                presses = press_gate::touch_plan_presses(plan);
+            }
+        }
+        "swipe" | "drag" => {
+            presses.extend(swipe.map(|path| PressAt::Touch {
+                from: path.from,
+                to: path.to,
+            }));
+        }
+        _ => {}
+    }
+    presses
+}
+
+/// The request as an approval binds to it. A secret is named by its alias, never by its text,
+/// because the arguments are kept on the approval card.
+fn approval_args(req: &AndroidAction) -> Value {
+    let mut args = req.clone();
+    args.approval_token = None;
+    args.approval_receipt = None;
+    if args.secret_alias.is_some() {
+        args.text = None;
+    }
+    serde_json::to_value(&args).unwrap_or(Value::Null)
 }
 
 /// See [`AndroidClient::indirect_press`].

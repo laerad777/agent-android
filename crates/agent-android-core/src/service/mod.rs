@@ -243,6 +243,10 @@ pub struct AndroidAction {
     /// Internal flag for `fill_secret`: forbid clipboard/argv transports and skip pseudonym substitution.
     #[serde(default)]
     pub no_clipboard_no_argv: bool,
+    /// Set by `fill_secret` only, never read from a caller: an approval binds to this alias
+    /// instead of the secret text.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub secret_alias: Option<String>,
 }
 
 impl Default for AndroidAction {
@@ -309,6 +313,7 @@ impl Default for AndroidAction {
             approval_token: None,
             approval_receipt: None,
             no_clipboard_no_argv: false,
+            secret_alias: None,
         }
     }
 }
@@ -347,6 +352,12 @@ pub struct FillSecretRequest {
     pub session_key: Option<String>,
     #[serde(default)]
     pub control_epoch: Option<u64>,
+    /// Approves the press that `submit` makes on a payment or sign-in screen.
+    #[serde(default)]
+    pub confirm_risky: bool,
+    /// Receipt for the same under `broker_required`.
+    #[serde(default)]
+    pub approval_receipt: Option<crate::approval::ApprovalReceipt>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1236,6 +1247,7 @@ pub(super) struct DeviceActionGuardState {
     pub(super) next_seq: u64,
     pub(super) last_ts_ms: u64,
     fingers: Vec<Finger>,
+    pub(super) presses: crate::press_gate::ScreenPresses,
 }
 
 /// Presses that one `batch` or one `send_input_fast` call has made so far.
@@ -1243,6 +1255,7 @@ pub(super) struct DeviceActionGuardState {
 /// Such a call spells out everything it presses, so pressing one spot several times in it is meant
 /// (`1000` on a keypad) and is no stuck loop. The exception is a control that needs approval: one
 /// call presses a payment or transfer button once, and any other as often as separate calls may.
+/// On a payment, transfer, sign-in or destructive screen the press gate allows one press per call.
 #[derive(Debug, Default)]
 pub(super) struct PressGroup {
     seen: Vec<(android_execution_kernel::replay::ActionKind, u64)>,
@@ -1327,6 +1340,7 @@ impl DeviceActionGuardState {
             next_seq: 1,
             last_ts_ms: 0,
             fingers: Vec::new(),
+            presses: Default::default(),
         }
     }
 

@@ -522,7 +522,6 @@ const MOCK_SETTINGS_XML: &str = r#"<?xml version='1.0' encoding='UTF-8' standalo
     <node index="3" text="Wi-Fi" resource-id="com.android.settings:id/wifi_switch" class="android.widget.Switch" package="com.android.settings" content-desc="Wi-Fi toggle" clickable="true" enabled="true" checked="true" bounds="[860,420][1020,520]" />
     <node index="4" text="Bluetooth" resource-id="com.android.settings:id/bluetooth_row" class="android.widget.TextView" package="com.android.settings" content-desc="Bluetooth" clickable="true" enabled="true" bounds="[48,580][800,680]" />
     <node index="5" text="System" resource-id="com.android.settings:id/system_row" class="android.widget.TextView" package="com.android.settings" content-desc="System" clickable="true" enabled="true" bounds="[48,740][800,840]" />
-    <node index="6" text="HiddenSecretPin" resource-id="com.android.settings:id/pin_input" class="android.widget.EditText" package="com.android.settings" content-desc="PIN field" password="true" clickable="true" enabled="true" bounds="[48,900][800,1000]" />
   </node>
 </hierarchy>"#;
 

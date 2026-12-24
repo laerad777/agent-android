@@ -217,7 +217,10 @@ pub async fn run_script(
     opts: ScriptRunOptions,
 ) -> CoreResult<ScriptRunResult> {
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || run_script_blocking(client, &code, opts, handle))
+    let script = crate::press_gate::one_blocking_request(move || {
+        run_script_blocking(client, &code, opts, handle)
+    });
+    tokio::task::spawn_blocking(script)
         .await
         .map_err(|e| CoreError::coded("SCRIPT_PANIC", format!("script task failed: {e}")))?
 }

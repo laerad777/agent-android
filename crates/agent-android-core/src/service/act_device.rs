@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN,
-    INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
+    AoaControlTransport, AoaHidSession, AxNode, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE,
+    HID_MOUSE_BTN_RIGHT, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN, INPUT_FAST_ACTION_MOVE,
+    INPUT_FAST_ACTION_UP, INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
     InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult,
     ScreenGeometry, android_key_to_hid_usage, ascii_to_hid_chord, discover_usb_aoa_devices,
     encode_aoa_keyboard_report, encode_aoa_mouse_report, resolve_key_spec,
@@ -19,6 +20,7 @@ use super::act::{GesturePath, PressScreen, SILENT_WEB_PAGE};
 use super::*;
 use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLockOptions};
 use crate::error::{CoreError, CoreResult, Outcome};
+use crate::press_gate::{self, PressAt, ScreenPress};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
     first_risk, focused_control, inspect_slide_start, inspect_tap_risk_with_packages,
@@ -1832,6 +1834,14 @@ impl AndroidClient {
                         .map(TapRisk::screen_unreadable);
                 }
             }
+            let presses = input_fast_presses(events);
+            let mut screen_press = press_gate::inspect(&nodes, &presses);
+            if tap_risk.as_ref().is_some_and(|risk| risk.label().is_none()) {
+                screen_press.unseen(&presses);
+            }
+            if tap_risk.is_none() {
+                tap_risk = screen_press.risk().cloned();
+            }
             sensitive_screen |= tap_risk.is_some()
                 || fg_pkgs
                     .iter()
@@ -1895,6 +1905,7 @@ impl AndroidClient {
             // finger comes up.
             let slop = (geom.density_dpi / 20).max(8) as i32;
             // The whole call is judged before any of it is counted.
+            screen_press.single()?;
             let mut group = PressGroup::default();
             let mut presses = Vec::new();
             for (i, ev) in events.iter().enumerate().filter(|(_, ev)| is_input_down(ev)) {
@@ -1942,6 +1953,7 @@ impl AndroidClient {
                     }
                 }
             }
+            self.admit_press(&guard_serial, &screen_press)?;
             let send_res = self
                 .backend
                 .send_input_fast_events(events, target_opt)
@@ -2213,6 +2225,8 @@ impl AndroidClient {
             };
 
             let mut tap_risk: Option<TapRisk> = None;
+            let mut screen_press = ScreenPress::Nothing;
+            let mut presses = Vec::new();
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
             let mut sensitive_screen = false;
@@ -2244,6 +2258,7 @@ impl AndroidClient {
                         .round() as i32;
                     let py = ((f64::from(ay) / 32_767.0) * f64::from(eff_h.saturating_sub(1)))
                         .round() as i32;
+                    presses.push(PressAt::tap(px, py));
                     let primary_fg = fg_pkgs.first().map(String::as_str);
                     if let Some(node) = find_deepest_node_at(&nodes, px, py) {
                         let lbl = (!node.label.trim().is_empty()).then_some(node.label.as_str());
@@ -2278,6 +2293,23 @@ impl AndroidClient {
                     unreadable = None;
                 }
                 tap_risk = tap_risk.or_else(|| unreadable.map(TapRisk::screen_unreadable));
+                if act == "mouse"
+                    && buttons & (HID_MOUSE_BTN_LEFT | HID_MOUSE_BTN_RIGHT | HID_MOUSE_BTN_MIDDLE)
+                        != 0
+                {
+                    presses.push(PressAt::Pointer);
+                } else if act == "key"
+                    && let Some(text) = text_or_key.map(str::trim)
+                {
+                    presses = otg_key_presses(text);
+                }
+                screen_press = press_gate::inspect(&nodes, &presses);
+                if tap_risk.as_ref().is_some_and(|risk| risk.label().is_none()) {
+                    screen_press.unseen(&presses);
+                }
+            }
+            if tap_risk.is_none() {
+                tap_risk = screen_press.risk().cloned();
             }
 
             sensitive_screen |= tap_risk.is_some()
@@ -2485,6 +2517,7 @@ impl AndroidClient {
                 false,
                 &guard_screen,
             )?;
+            self.admit_press(&guard_serial, &screen_press)?;
 
             let act_owned = act.clone();
             let pool_arc = Arc::clone(&self.aoa_pool);
@@ -2830,6 +2863,13 @@ impl AndroidClient {
         }
     }
 
+    /// Count a press that is about to be injected. Call after `fence_device_action_auto`.
+    pub(super) fn admit_press(&self, serial: &str, press: &ScreenPress) -> CoreResult<()> {
+        crate::error::lock_recover(self.device_action_guards.lock())
+            .get_mut(serial.trim())
+            .map_or(Ok(()), |state| state.presses.admit(press))
+    }
+
     /// Fence an authorized route action using per-device monotonic sequence/timestamp state
     /// and live-observed `ScreenContext` (never caller-owned screen/identity).
     pub(super) fn fence_device_action_auto(
@@ -2969,6 +3009,56 @@ fn input_press_target(
     }
 }
 
+/// Presses in one `input_fast` batch: each finger that goes down and each press key.
+fn input_fast_presses(events: &[InputFastEvent]) -> Vec<PressAt> {
+    let is_down = |e: &InputFastEvent| {
+        !matches!(
+            e.action,
+            INPUT_FAST_ACTION_MOVE | INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL
+        )
+    };
+    let at = |e: &InputFastEvent| (e.x.round() as i32, e.y.round() as i32);
+    events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| is_down(e))
+        .filter_map(|(i, down)| match down.kind {
+            INPUT_FAST_KIND_KEY => is_press_keycode(down.pointer_id).then_some(PressAt::Focus),
+            INPUT_FAST_KIND_TOUCH => {
+                let same_finger = |e: &&InputFastEvent| {
+                    (e.kind, e.display_id, e.pointer_id)
+                        == (down.kind, down.display_id, down.pointer_id)
+                };
+                let end = events[i + 1..]
+                    .iter()
+                    .take_while(|e| e.kind != INPUT_FAST_KIND_RELEASE_ALL)
+                    .filter(same_finger)
+                    .take_while(|e| !is_down(e))
+                    .last()
+                    .unwrap_or(down);
+                Some(PressAt::Touch {
+                    from: at(down),
+                    to: at(end),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Presses in OTG key text: one key name, or characters typed one by one.
+fn otg_key_presses(text: &str) -> Vec<PressAt> {
+    let mut presses = Vec::new();
+    if resolve_key_spec(text).is_ok() {
+        if keys_press_focus(text) {
+            presses.push(PressAt::Focus);
+        }
+    } else {
+        press_gate::text_presses(&mut presses, text, None);
+    }
+    presses
+}
+
 fn execute_aoa_hid_action<T: AoaControlTransport>(
     transport: T,
     act: &str,
@@ -3064,7 +3154,11 @@ mod tests {
         assert_eq!(key_res["ok"], true);
         assert_eq!(key_res["pool_reused"], true);
 
-        // The default mock page has a PIN field the pointer could be resting on.
+        // The pointer could be resting on the PIN field of this page.
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy><node class="android.widget.EditText" password="true" bounds="[48,900][800,1000]"/></hierarchy>"#
+                .into(),
+        );
         tokio::time::sleep(Duration::from_millis(60)).await;
         let blind_click = client.otg_op("mouse", None, 4, -2, 1, None).await;
         assert_eq!(blind_click.unwrap_err().code(), "APPROVAL_REQUIRED");

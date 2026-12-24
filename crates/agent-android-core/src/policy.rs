@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
@@ -137,7 +137,7 @@ pub fn is_safe_label(raw: &str) -> bool {
 
 /// Area below which a node counts as a control rather than a page section. Dumps often leave out
 /// the empty root containers, so the screen size is taken from how far the nodes reach.
-fn small_control_limit(nodes: &[AxNode]) -> f64 {
+pub(crate) fn small_control_limit(nodes: &[AxNode]) -> f64 {
     page_area(nodes) * TAP_SCOPE_MAX_AREA_RATIO
 }
 
@@ -310,9 +310,11 @@ impl TapRisk {
         }
     }
 
-    /// The label to judge the press by. A reason for not reading the screen is not a label.
+    /// The label to judge the press by. A reason for not reading the screen is not a label, and
+    /// neither is what the screen as a whole is for.
     pub(crate) fn label(&self) -> Option<&str> {
-        (self.kind != SCREEN_UNREADABLE).then_some(self.matched.as_str())
+        (self.kind != SCREEN_UNREADABLE && self.kind != crate::press_gate::SENSITIVE_SCREEN)
+            .then_some(self.matched.as_str())
     }
 
     /// Whether the press lands on a payment, transfer, sign-in or destructive control. A settings
@@ -463,7 +465,7 @@ fn node_contains_point_with_margin(node: &AxNode, x: i32, y: i32, margin: i32) -
         && y <= b.y.saturating_add(b.height).saturating_add(margin)
 }
 
-fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
+pub(crate) fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
     match_irreversible_destructive_label(raw)
         .or_else(|| match_any_reading(raw, match_payment_button_reading))
 }
@@ -524,7 +526,7 @@ fn node_inside(child: &AxNode, parent: &AxNode) -> bool {
         && a.y.saturating_add(a.height) <= b.y.saturating_add(b.height)
 }
 
-fn split_resource_id_tokens(resource_id: &str) -> Vec<String> {
+pub(crate) fn split_resource_id_tokens(resource_id: &str) -> Vec<String> {
     let tail = resource_id.rsplit('/').next().unwrap_or(resource_id);
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -811,20 +813,6 @@ pub fn inspect_tap_risk_with_packages(
         }
     }
 
-    // A generic control ("확인", "다음") on a screen that names a payment, transfer or sign-in
-    // takes its meaning from that screen.
-    let generic_control = clickable_box
-        .filter(|c| is_button_like_node(c) && is_generic_confirm_control(c))
-        .is_some()
-        || target
-            .filter(|t| is_button_like_node(t) && is_generic_confirm_control(t))
-            .is_some();
-    if generic_control
-        && let Some(risk) = sensitive_screen_risk(nodes)
-    {
-        return (Some(risk), scope_packages);
-    }
-
     (None, scope_packages)
 }
 
@@ -852,25 +840,16 @@ pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option
         }
     }
     let split = std::iter::once_with(|| split_labels(nodes)).flatten();
-    let generic_screen = std::iter::once_with(|| {
-        nodes
-            .iter()
-            .any(is_generic_confirm_control)
-            .then(|| sensitive_screen_risk(nodes))
-            .flatten()
-    })
-    .flatten();
     first_risk(
         nodes
             .iter()
             .filter_map(sensitive_node_risk)
-            .chain(split.map(|label| split_label_risk(nodes, &label)))
-            .chain(generic_screen),
+            .chain(split.map(|label| split_label_risk(nodes, &label))),
     )
 }
 
 /// Payment, transfer and authentication words that several nodes spell together.
-fn split_labels(nodes: &[AxNode]) -> Vec<SplitLabel> {
+pub(crate) fn split_labels(nodes: &[AxNode]) -> Vec<SplitLabel> {
     let pieces: Vec<TextPiece<'_>> = nodes
         .iter()
         .map(|n| TextPiece {
@@ -900,7 +879,7 @@ fn split_label_risk(nodes: &[AxNode], label: &SplitLabel) -> TapRisk {
 }
 
 /// Whether the node is a text input or search field rather than a pressable control.
-fn is_text_input_node(node: &AxNode) -> bool {
+pub(crate) fn is_text_input_node(node: &AxNode) -> bool {
     let class = node.class_name.to_ascii_lowercase();
     node.password
         || node.role == "input"
@@ -910,7 +889,7 @@ fn is_text_input_node(node: &AxNode) -> bool {
 }
 
 /// Whether pressing at this node presses a button-like control rather than a field or blank area.
-fn is_button_like_node(node: &AxNode) -> bool {
+pub(crate) fn is_button_like_node(node: &AxNode) -> bool {
     if is_text_input_node(node) {
         return false;
     }
@@ -921,18 +900,6 @@ fn is_button_like_node(node: &AxNode) -> bool {
             node.role.as_str(),
             "button" | "tab" | "switch" | "checkbox" | "radio" | "link"
         )
-}
-
-/// Generic confirmation / navigation controls that take their meaning from the screen around them.
-fn is_generic_confirm_control(node: &AxNode) -> bool {
-    static CONFIRM_RE: LazyLock<Regex> = LazyLock::new(|| {
-        crate::error::static_regex(
-            r"(?i)^\s*(?:확인|확인하기|다음|예|계속|진행|제출|완료|ok|okay|yes|confirm|next|continue|proceed|submit|done|accept)\s*$",
-        )
-    });
-    [&node.text, &node.content_desc, &node.label]
-        .into_iter()
-        .any(|s| CONFIRM_RE.is_match(&normalize_for_matching(s)))
 }
 
 /// Payment, transfer or authentication wording in a control's resource-id.
@@ -974,45 +941,11 @@ fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
     })
 }
 
-/// Screen-level context: payment, transfer, authentication or order wording on the page,
-/// including a title or static label beside a generic "확인"/"다음" control.
-pub(crate) fn sensitive_screen_risk(nodes: &[AxNode]) -> Option<TapRisk> {
-    for node in nodes {
-        for s in [&node.text, &node.content_desc, &node.label] {
-            let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
-            if let Some(kw) = is_high_severity_payment_or_irreversible(s).or_else(|| {
-                short
-                    .then(|| match_sensitive_text(s))
-                    .flatten()
-                    .map(|keyword| keyword.name.to_string())
-            }) {
-                return Some(TapRisk {
-                    kind: "sensitive_screen",
-                    matched: kw,
-                    package: (!node.package.is_empty()).then(|| node.package.clone()),
-                    payment: names_payment(node),
-                });
-            }
-            if !node.clickable
-                && short
-                && let Some(kw) = match_financial_action_label(s)
-            {
-                return Some(TapRisk {
-                    kind: "sensitive_screen",
-                    matched: kw,
-                    package: (!node.package.is_empty()).then(|| node.package.clone()),
-                    payment: false,
-                });
-            }
-        }
-    }
-    None
-}
-
 /// Whether the screen shows a payment, a transfer or authentication, so that pressing the same
 /// thing over and over may cost money or try a secret.
 pub(crate) fn is_sensitive_screen(nodes: &[AxNode]) -> bool {
-    nodes.iter().any(|n| n.password) || inspect_untargeted_press_risk(nodes, false).is_some()
+    crate::press_gate::is_sensitive_screen(nodes)
+        || inspect_untargeted_press_risk(nodes, false).is_some()
 }
 
 /// Bounds of the button at the point. A finger that stays on them presses it.
