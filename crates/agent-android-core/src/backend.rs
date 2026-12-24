@@ -42,6 +42,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{CoreError, CoreResult};
 use crate::eval::{DeviceFileProbe, validate_content_provider_uri, validate_device_eval_path};
+use crate::policy::{
+    match_financial_action_label, match_irreversible_destructive_label, match_risky_label,
+};
 use crate::secrets::ZeroizingSecret;
 use crate::service::recorded_secret_fields;
 
@@ -107,6 +110,26 @@ fn node_texts(node: &mut AxNode) -> [(&'static str, &mut String); 9] {
         ("labeled_by", &mut node.labeled_by),
         ("target_url", &mut node.target_url),
     ]
+}
+
+/// The action words of a hidden label, so that hiding it does not hide from the press gates what
+/// the control does. They are words of the gates' own lists, taken after `values` are cut out.
+fn action_words(text: &str, values: &[ZeroizingSecret]) -> String {
+    let mut rest = text.to_string();
+    for value in values {
+        rest = rest.replace(value.expose(), " ");
+    }
+    // Each list has words the others lack, so every match is kept.
+    let mut words: Vec<String> = [
+        match_irreversible_destructive_label(&rest),
+        match_risky_label(&rest),
+        match_financial_action_label(&rest),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    words.dedup();
+    words.join(" ")
 }
 
 /// The strings that show what is in an entry field, as opposed to the app's name for it.
@@ -187,6 +210,7 @@ impl TypedSecrets {
     /// every input and password field of its app is blanked; after a PIN, any text of the app with
     /// three digits in a row; after another short value, any text of the app that was not there
     /// before the value was typed. Elsewhere only text that repeats a long value is blanked. A
+    /// blanked label outside an entry field keeps its action words, see [`action_words`]. A
     /// resident server's records also cover toasts and, for a PIN, digits on other screens of the
     /// app, until that server ends. A blanked node is marked as a password field, which also
     /// blacks it out in screenshots.
@@ -243,9 +267,11 @@ impl TypedSecrets {
                             before.iter().any(|b| !b.contains(&digest))
                         }));
                 echo |= hidden;
-                relabel |= hidden && name == "label";
-                if hidden || (field && is_value_text(name)) {
+                if field && (hidden || is_value_text(name)) {
                     text.clear();
+                } else if hidden {
+                    *text = action_words(text, &values);
+                    relabel |= name == "label" && text.is_empty();
                 }
             }
             if !field && !echo {

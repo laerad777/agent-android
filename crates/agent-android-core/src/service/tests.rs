@@ -2090,6 +2090,50 @@ async fn a_short_text_secret_is_masked_wherever_its_field_is_on_screen() {
     }
 }
 
+/// A button that shows up only after the value was typed is new text, so it is masked.
+#[tokio::test]
+async fn masking_a_button_does_not_hide_from_the_press_gate_what_it_does() {
+    for (secret, label, rest) in [
+        ("ab!x9", "Confirm payment for order", "for order"),
+        ("4821", "10000원 결제", "10000"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, filler, _) = filled_secret(tmp.path(), secret).await;
+        mock.state.lock().unwrap().typed_text.clear();
+        mock.state.lock().unwrap().custom_ax_xml = Some(format!(
+            r#"<hierarchy rotation="0">{}{}</hierarchy>"#,
+            ui_node(
+                "com.example.shop",
+                "EditText",
+                "",
+                r#"content-desc="Entry box" password="true" clickable="true""#,
+                240,
+            ),
+            ui_node(
+                "com.example.shop",
+                "Button",
+                label,
+                r#"clickable="true""#,
+                960
+            ),
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let read = filler.dispatch("read", json!({})).await.unwrap();
+        assert!(!read.to_string().contains(rest), "{read}");
+        let err = filler
+            .act(&AndroidAction {
+                action: "tap".into(),
+                x: Some(540.0),
+                y: Some(1010.0),
+                session_key: Some("sess".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_REQUIRED", "{label}: {err}");
+    }
+}
+
 #[tokio::test]
 async fn a_three_digit_code_echoed_beside_its_field_is_masked() {
     let tmp = tempfile::tempdir().unwrap();
