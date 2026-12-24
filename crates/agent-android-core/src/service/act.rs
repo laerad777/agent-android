@@ -13,6 +13,7 @@ use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
 
 use super::*;
+use crate::backend::{MASKED_STATE, SecretField, is_pin, record_secret_fields};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
@@ -1202,7 +1203,7 @@ impl AndroidClient {
                     .await?;
                 tokio::time::sleep(Duration::from_millis(180)).await;
                 if let Some(binding) = secret_binding {
-                    self.require_secret_field(binding, serial_opt, req.display_id)
+                    self.require_secret_field(binding, &text, serial_opt, req.display_id)
                         .await?;
                 }
                 let method = req.type_method.as_deref().unwrap_or("auto");
@@ -2003,9 +2004,11 @@ impl AndroidClient {
 
     /// A secret goes only into a password field that holds input focus after the tap, in a
     /// package bound to its alias: the tap can miss the field or bring another app forward.
+    /// The field is recorded for masking before anything is typed into it.
     async fn require_secret_field(
         &self,
         binding: &SecretAccessScope,
+        secret: &str,
         serial_opt: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<()> {
@@ -2019,15 +2022,27 @@ impl AndroidClient {
                 Some(Duration::from_secs(5)),
             )
             .await?;
-        let mut focused = ax
+        let focused: Vec<&AxNode> = ax
             .nodes
             .iter()
             .filter(|n| n.focused && (n.password || n.role == "input"))
-            .peekable();
-        if focused.peek().is_some()
-            && focused.all(|n| n.password && binding.is_explicitly_allowlisted(&n.package))
+            .collect();
+        if !focused.is_empty()
+            && focused.iter().all(|n| {
+                // A field only masked as a password one is not one.
+                n.password
+                    && n.state_desc != MASKED_STATE
+                    && binding.is_explicitly_allowlisted(&n.package)
+            })
         {
-            return Ok(());
+            return record_secret_fields(
+                &self.runtime_dir,
+                focused.iter().map(|n| SecretField {
+                    package: n.package.clone(),
+                    resource_id: n.resource_id.clone(),
+                    pin: is_pin(secret),
+                }),
+            );
         }
         self.policy.record_policy_refusal();
         Err(CoreError::policy(
@@ -2250,7 +2265,7 @@ impl AndroidClient {
             return Err(CoreError::policy_with_details(
                 "SECRET_SCOPE_DENIED",
                 format!(
-                    "Secret alias '{alias}' is not bound to package '{fg_pkg}'. On the host running agent-android set {setting}=com.example.app (comma-separated names of the apps this secret belongs to), then restart it."
+                    "Secret alias '{alias}' is not bound to package '{fg_pkg}'. On the host running agent-android set {setting}=com.example.app (comma-separated names of the apps this secret belongs to), then restart it. With a daemon set it for the daemon; an MCP client passes it in the server's `env` block."
                 ),
                 json!({ "foreground_package": fg_pkg, "setting": setting }),
             ));
@@ -2261,8 +2276,6 @@ impl AndroidClient {
             .map(str::trim)
             .filter(|n| !n.is_empty())
             .map_or_else(|| self.secret_provider.name().to_string(), str::to_string);
-        let secret_len = secret.expose().chars().count();
-
         let mut fill = AndroidAction {
             action: "fill".into(),
             serial: req.serial.clone(),
@@ -2303,7 +2316,6 @@ impl AndroidClient {
                     "alias": alias,
                     "provider": provider_name,
                     "redacted": true,
-                    "length": secret_len,
                     "package": fg_pkg,
                 }))
             }

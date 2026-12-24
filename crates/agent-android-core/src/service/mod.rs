@@ -45,7 +45,7 @@ use crate::journal::{ExecutionJournal, TaintTracker};
 use crate::policy::ControlPolicy;
 use crate::privacy::PseudonymStore;
 use crate::quarantine::HIDInputQuarantine;
-use crate::runtime_paths::resolve_runtime_dir;
+use crate::runtime_paths::{create_missing_private_dirs, resolve_runtime_dir};
 use crate::secrets::{CompositeSecretProvider, SecretProvider};
 use crate::state_journal::SettingsJournal;
 use crate::steering::SteeringQueue;
@@ -672,6 +672,10 @@ impl AndroidClient {
         lock_package: Option<String>,
         runtime_dir: PathBuf,
     ) -> Self {
+        // Created here so that no later writer leaves it with a shared default mode; a failure
+        // shows up at the first write.
+        let _ = create_missing_private_dirs(&runtime_dir);
+        backend.bind_runtime_dir(&runtime_dir);
         let is_mock = backend.is_mock();
         let policy = ControlPolicy::from_flags(
             allow_control,

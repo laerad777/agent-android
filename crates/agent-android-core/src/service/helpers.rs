@@ -835,7 +835,9 @@ pub fn format_human(command: &str, payload: &Value, lang: &str) -> String {
 /// Strip any occurrence of the raw secret (any >=4-char chunk thereof, or its base64 form)
 /// from an error before it can reach logs or responses.
 pub(super) fn scrub_secret_from_error(err: CoreError, secret: &str) -> CoreError {
-    if secret.is_empty() {
+    // `require_secret_field` words its refusal without the value, so a password that shares a few
+    // letters with it, such as "password", must not hide what to do instead.
+    if secret.is_empty() || err.code() == "SECRET_FIELD_REQUIRED" {
         return err;
     }
     let debug_str = format!("{err:?}");

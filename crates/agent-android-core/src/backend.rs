@@ -35,12 +35,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{CoreError, CoreResult};
 use crate::eval::{DeviceFileProbe, validate_content_provider_uri, validate_device_eval_path};
+use crate::runtime_paths::{SECRET_FIELDS_FILENAME, read_private_bytes, write_private_bytes};
 use crate::secrets::ZeroizingSecret;
 
 const DISABLE_SCRCPY_ENV: &str = "AGENT_ANDROID_DISABLE_SCRCPY";
@@ -51,52 +53,160 @@ const KEYCODE_MOVE_END: i32 = 123;
 const KEYCODE_FORWARD_DEL: i32 = 112;
 const KEYCODE_UNKNOWN: i32 = 0;
 
-/// Values typed with `no_clipboard_no_argv` (`fill_secret`) through a backend. Its later AX dumps
-/// are masked against them, so that a "show password" toggle or a field that echoes its input
-/// does not hand one back.
+/// `state_desc` of a node that was masked although the app does not mark it as a password field.
+pub(crate) const MASKED_STATE: &str = "masked";
+
+/// A value shorter than this is never compared with screen text: whether a node gets blanked
+/// would tell a caller, who can put guesses on the screen, that one of them was right.
+const MIN_MATCHED_SECRET_CHARS: usize = 8;
+
+/// A field a secret was typed into. Holds nothing about the value but `pin`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SecretField {
+    pub(crate) package: String,
+    pub(crate) resource_id: String,
+    /// The value was all digits and too short to be compared.
+    pub(crate) pin: bool,
+}
+
+pub(crate) fn is_pin(value: &str) -> bool {
+    value.len() < MIN_MATCHED_SECRET_CHARS && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn read_secret_fields(path: &Path) -> CoreResult<Vec<SecretField>> {
+    Ok(match read_private_bytes(path)? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => Vec::new(),
+    })
+}
+
+/// Record, before a secret is typed, the fields it goes into, so that every process reading the
+/// device through this runtime directory masks them, whichever process typed it.
+pub(crate) fn record_secret_fields(
+    runtime_dir: &Path,
+    fields: impl IntoIterator<Item = SecretField>,
+) -> CoreResult<()> {
+    let path = runtime_dir.join(SECRET_FIELDS_FILENAME);
+    let mut recorded = read_secret_fields(&path)?;
+    for field in fields {
+        if !recorded.contains(&field) {
+            recorded.push(field);
+        }
+    }
+    write_private_bytes(&path, &serde_json::to_vec(&recorded)?)
+}
+
+/// Keeps a filled secret out of a backend's AX dumps.
 #[derive(Debug, Clone, Default)]
-struct TypedSecrets(Arc<Mutex<Vec<ZeroizingSecret>>>);
+struct TypedSecrets {
+    /// Values long enough to be looked for in other nodes; only in the process that typed them.
+    values: Arc<Mutex<Vec<ZeroizingSecret>>>,
+    /// The [`SecretField`] list in the runtime directory.
+    fields: Arc<OnceLock<PathBuf>>,
+}
 
 impl TypedSecrets {
+    fn bind(&self, runtime_dir: &Path) {
+        let _ = self.fields.set(runtime_dir.join(SECRET_FIELDS_FILENAME));
+    }
+
     fn remember(&self, value: &str) {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !value.is_empty() && !held.iter().any(|s| s.expose() == value) {
-            held.push(ZeroizingSecret::new(value));
+        if value.chars().count() < MIN_MATCHED_SECRET_CHARS {
+            return;
+        }
+        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        if !values.iter().any(|s| s.expose() == value) {
+            values.push(ZeroizingSecret::new(value));
         }
     }
 
-    /// Blank every node showing a remembered value and mark it as a password field, which also
-    /// blacks it out in `observe` screenshots.
+    /// Blank the text of every input and password field of an app a secret was typed into,
+    /// whatever it shows, so that neither the text nor its length nor whether it was blanked says
+    /// anything about the value. Elsewhere blank what repeats a long value, and in an app given a
+    /// PIN any run of four digits. A blanked node is marked as a password field, which also
+    /// blacks it out in redacted screenshots.
     fn masked(
         &self,
         mut dump: AxDumpResult,
         mut toasts: Vec<String>,
-    ) -> (AxDumpResult, Vec<String>) {
-        let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_empty() {
-            return (dump, toasts);
+    ) -> CoreResult<(AxDumpResult, Vec<String>)> {
+        let fields = match self.fields.get() {
+            Some(path) => read_secret_fields(path)?,
+            None => Vec::new(),
+        };
+        let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        if fields.is_empty() && values.is_empty() {
+            return Ok((dump, toasts));
         }
-        let shows = |text: &str| held.iter().any(|s| text.contains(s.expose()));
+        let shows = |text: &str, pin: bool| {
+            (pin && has_four_digit_run(text)) || values.iter().any(|s| text.contains(s.expose()))
+        };
+        let any_pin = fields.iter().any(|f| f.pin);
         for node in &mut dump.nodes {
-            let texts = [
-                &mut node.text,
+            let in_app = fields.iter().any(|f| f.package == node.package);
+            // A keyboard may offer what was typed as a suggestion.
+            let pin = (node.is_ime && any_pin)
+                || fields.iter().any(|f| f.pin && f.package == node.package);
+            let field = in_app
+                && (node.role == "input"
+                    || node.password
+                    || fields.iter().any(|f| {
+                        !f.resource_id.is_empty()
+                            && f.package == node.package
+                            && f.resource_id == node.resource_id
+                    }));
+            let echo = [
+                &node.text,
+                &node.content_desc,
+                &node.label,
+                &node.hint,
+                &node.state_desc,
+                &node.role_desc,
+                &node.error,
+                &node.labeled_by,
+                &node.target_url,
+            ]
+            .into_iter()
+            .any(|t| shows(t, pin));
+            if !field && !echo {
+                continue;
+            }
+            for text in [
                 &mut node.content_desc,
-                &mut node.label,
                 &mut node.hint,
-                &mut node.state_desc,
                 &mut node.role_desc,
                 &mut node.error,
-            ];
-            if texts.iter().any(|t| shows(t)) {
-                texts.into_iter().for_each(String::clear);
+                &mut node.labeled_by,
+                &mut node.target_url,
+            ] {
+                if shows(text, pin) {
+                    text.clear();
+                }
+            }
+            node.text.clear();
+            node.state_desc.clear();
+            // The app's own name for the field still selects it.
+            node.label = if node.content_desc.is_empty() {
+                node.hint.clone()
+            } else {
+                node.content_desc.clone()
+            };
+            if !node.password {
+                node.state_desc.push_str(MASKED_STATE);
                 node.password = true;
             }
         }
-        toasts.retain(|t| !shows(t));
+        toasts.retain(|t| !shows(t, any_pin));
         // The XML carries the same text entity-escaped, so it cannot be matched reliably.
         dump.raw_xml = None;
-        (dump, toasts)
+        Ok((dump, toasts))
     }
+}
+
+fn has_four_digit_run(text: &str) -> bool {
+    text.as_bytes()
+        .windows(4)
+        .any(|w| w.iter().all(u8::is_ascii_digit))
 }
 
 fn scrcpy_disabled_by_env() -> bool {
@@ -1155,6 +1265,8 @@ pub trait AndroidBackend: Send + Sync {
     }
     fn capabilities(&self) -> Value;
     async fn close(&self);
+    /// Told once which runtime directory holds the list of fields to mask in AX dumps.
+    fn bind_runtime_dir(&self, _runtime_dir: &Path) {}
 }
 
 type RotationSnapshots = AsyncMutex<HashMap<String, (Option<String>, Option<String>)>>;
@@ -3440,6 +3552,9 @@ pub(crate) fn reconcile_scaled_stream_geometry(
 
 #[async_trait]
 impl AndroidBackend for AdbBackend {
+    fn bind_runtime_dir(&self, runtime_dir: &Path) {
+        self.typed_secrets.bind(runtime_dir);
+    }
     fn backend_name(&self) -> &'static str {
         "adb"
     }
@@ -4111,7 +4226,7 @@ impl AndroidBackend for AdbBackend {
                             dump.nodes.extend(cdp_nodes);
                         }
                     }
-                    return Ok(self.typed_secrets.masked(
+                    return self.typed_secrets.masked(
                         AxDumpResult {
                             nodes: dump.nodes,
                             source: "helper_dex".into(),
@@ -4122,7 +4237,7 @@ impl AndroidBackend for AdbBackend {
                             truncated: dump.truncated,
                         },
                         toasts,
-                    ));
+                    );
                 }
                 Err(err) if err.code() == "UIAUTOMATION_CONFLICT" => {
                     self.teardown_helper_session(&target).await;
@@ -4291,7 +4406,7 @@ impl AndroidBackend for AdbBackend {
                 parsed.nodes.extend(cdp_nodes);
             }
         }
-        Ok(self.typed_secrets.masked(
+        self.typed_secrets.masked(
             AxDumpResult {
                 nodes: parsed.nodes,
                 source: "uiautomator".into(),
@@ -4302,7 +4417,7 @@ impl AndroidBackend for AdbBackend {
                 truncated: parsed.truncated,
             },
             Vec::new(),
-        ))
+        )
     }
 
     async fn pull_file(
@@ -6816,6 +6931,9 @@ impl MockAndroidBackend {
 
 #[async_trait]
 impl AndroidBackend for MockAndroidBackend {
+    fn bind_runtime_dir(&self, runtime_dir: &Path) {
+        self.typed_secrets.bind(runtime_dir);
+    }
     fn backend_name(&self) -> &'static str {
         "mock"
     }
@@ -7119,7 +7237,7 @@ impl AndroidBackend for MockAndroidBackend {
                 }
             }
         }
-        Ok(self.typed_secrets.masked(
+        self.typed_secrets.masked(
             AxDumpResult {
                 nodes,
                 source: "mock".into(),
@@ -7130,7 +7248,7 @@ impl AndroidBackend for MockAndroidBackend {
                 truncated: parsed.truncated,
             },
             st.toasts,
-        ))
+        )
     }
 
     async fn pull_file(

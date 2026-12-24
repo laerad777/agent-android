@@ -1975,6 +1975,219 @@ async fn fill_secret_needs_a_bound_package_and_a_focused_password_field() {
     assert!(!read.to_string().contains(TEST_SECRET), "{read}");
 }
 
+/// One node of an app's screen.
+fn ui_node(package: &str, class: &str, text: &str, extra: &str, top: u32) -> String {
+    format!(
+        r#"<node text="{text}" class="android.widget.{class}" package="{package}" {extra} enabled="true" bounds="[48,{top}][1032,{}]" />"#,
+        top + 100
+    )
+}
+
+/// The process that types a secret (the daemon), bound to `com.example.shop`, and another one on
+/// the same device and runtime directory that never sees the value (an MCP server).
+async fn filled_secret(
+    runtime_dir: &Path,
+    value: &str,
+) -> (Arc<MockAndroidBackend>, AndroidClient, AndroidClient) {
+    let (mock, filler) = rw_client(runtime_dir);
+    let provider = Arc::new(InMemorySecretProvider::new());
+    provider.insert("shop", value).unwrap();
+    provider.bind("shop", &["com.example.shop"]).unwrap();
+    let filler = filler.with_secret_provider(provider);
+    filler
+        .control_lock_op("acquire", Some("sess"), Some("qa"), None, Some(60), false)
+        .await
+        .unwrap();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.foreground_package = "com.example.shop".into();
+        st.custom_ax_xml = Some(format!(
+            r#"<hierarchy rotation="0">{}</hierarchy>"#,
+            ui_node(
+                "com.example.shop",
+                "EditText",
+                "",
+                r#"content-desc="Passcode" password="true" focused="true" clickable="true""#,
+                240,
+            )
+        ));
+    }
+    let (observed, _) = filler.observe(&ObserveOptions::default()).await.unwrap();
+    let req = FillSecretRequest {
+        alias: "shop".into(),
+        allow_any_non_sensitive: true,
+        selector: Some("Passcode".into()),
+        observation_id: observed["observation_id"].as_str().map(str::to_string),
+        session_key: Some("sess".into()),
+        ..Default::default()
+    };
+    assert_eq!(filler.fill_secret(req).await.unwrap()["ok"], true);
+    let mut other = MockAndroidBackend::new();
+    other.state = Arc::clone(&mock.state);
+    let reader = AndroidClient::with_backend(
+        Arc::new(other),
+        None,
+        true,
+        false,
+        false,
+        None,
+        runtime_dir.to_path_buf(),
+    );
+    (mock, filler, reader)
+}
+
+/// Everything a caller can read of the screen: `read`, `observe` and `android_script`.
+async fn read_every_way(client: &Arc<AndroidClient>) -> String {
+    let read = client
+        .dispatch("read", json!({ "include_xml": true }))
+        .await
+        .unwrap();
+    let (observed, _) = client.observe(&ObserveOptions::default()).await.unwrap();
+    let script = crate::scripting::run_script(
+        Arc::clone(client),
+        "({ read: android.read(), observed: android.observe() });".into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    format!(
+        "{}{}{}",
+        read["elements"],
+        observed["elements"],
+        serde_json::to_value(script).unwrap()["result"]
+    )
+}
+
+/// A revealed password field, a note field, a label and another app's label.
+fn after_fill(mock: &MockAndroidBackend, revealed: &str, note: &str, label: &str) {
+    let mut st = mock.state.lock().unwrap();
+    st.typed_text.clear();
+    st.custom_ax_xml = Some(format!(
+        r#"<hierarchy rotation="0">{}{}{}{}</hierarchy>"#,
+        ui_node(
+            "com.example.shop",
+            "EditText",
+            revealed,
+            r#"content-desc="Passcode" clickable="true""#,
+            240,
+        ),
+        ui_node(
+            "com.example.shop",
+            "EditText",
+            note,
+            r#"content-desc="Note" clickable="true""#,
+            480,
+        ),
+        ui_node("com.example.shop", "TextView", label, "", 720),
+        ui_node("com.example.other", "TextView", "Order 4821-XZ", "", 960),
+    ));
+}
+
+#[tokio::test]
+async fn a_pin_filled_by_another_process_cannot_be_read_guessed_or_measured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, filler, reader) = filled_secret(tmp.path(), "4821").await;
+    let (filler, reader) = (Arc::new(filler), Arc::new(reader));
+    for client in [&filler, &reader] {
+        // Echoed by the field itself and by a label.
+        after_fill(&mock, "4821", "", "Your code is 4821");
+        let seen = read_every_way(client).await;
+        assert!(!seen.contains("your code is 4821"), "{seen}");
+        assert!(!seen.contains("Your code is 4821"), "{seen}");
+        assert_eq!(
+            seen.matches("4821").count(),
+            seen.matches("Order 4821-XZ").count()
+        );
+        // Another app's text is not the secret's echo.
+        assert!(seen.contains("Order 4821-XZ"), "{seen}");
+
+        // Guesses typed into a plain field read the same whether one is right or not.
+        let mut answers = Vec::new();
+        for guesses in ["1111,2222,4821", "1111,2222,3333", "7"] {
+            after_fill(&mock, "", guesses, "Welcome");
+            let read = client.dispatch("read", json!({})).await.unwrap();
+            answers.push(read["elements"].to_string());
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], answers[2]);
+        assert!(answers[0].contains("Welcome"), "{}", answers[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_password_echoed_by_its_field_is_masked_for_every_reader() {
+    const PASSWORD: &str = "Zq9-SYNTHETIC-pw!42";
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, filler, reader) = filled_secret(tmp.path(), PASSWORD).await;
+    let (filler, reader) = (Arc::new(filler), Arc::new(reader));
+    after_fill(&mock, PASSWORD, "", "Signed in");
+    for client in [&filler, &reader] {
+        let seen = read_every_way(client).await;
+        assert!(!seen.contains(PASSWORD), "{seen}");
+        assert!(seen.contains("Signed in"), "{seen}");
+    }
+    // The process that knows the value also finds it outside the fields.
+    after_fill(&mock, "", "", PASSWORD);
+    let seen = read_every_way(&filler).await;
+    assert!(!seen.contains(PASSWORD), "{seen}");
+}
+
+#[tokio::test]
+async fn a_plain_field_masked_after_a_fill_does_not_pass_for_a_password_field() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, filler, _) = filled_secret(tmp.path(), "4821").await;
+    mock.state.lock().unwrap().typed_text.clear();
+    mock.state.lock().unwrap().custom_ax_xml = Some(secret_screen("com.example.shop", false));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (observed, _) = filler.observe(&ObserveOptions::default()).await.unwrap();
+    let err = filler
+        .fill_secret(FillSecretRequest {
+            alias: "shop".into(),
+            allow_any_non_sensitive: true,
+            selector: Some("Search settings".into()),
+            observation_id: observed["observation_id"].as_str().map(str::to_string),
+            session_key: Some("sess".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "SECRET_FIELD_REQUIRED", "{err}");
+    assert!(mock.state.lock().unwrap().typed_text.is_empty());
+}
+
+#[tokio::test]
+async fn the_plain_field_refusal_is_readable_for_a_password_that_shares_its_words() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, client) = rw_client(tmp.path());
+    let provider = Arc::new(InMemorySecretProvider::new());
+    provider.insert("login_pw", "MyPassword-SYNTH-1").unwrap();
+    provider
+        .bind("login_pw", &["com.android.settings"])
+        .unwrap();
+    let client = client.with_secret_provider(provider);
+    client
+        .control_lock_op("acquire", Some("sess"), Some("qa"), None, Some(60), false)
+        .await
+        .unwrap();
+    mock.state.lock().unwrap().custom_ax_xml = Some(secret_screen("com.android.settings", false));
+    let (target_ref, _) = observe_search_ref(&client).await;
+    let err = client
+        .fill_secret(FillSecretRequest {
+            alias: "login_pw".into(),
+            allow_any_non_sensitive: true,
+            target_ref: Some(target_ref),
+            session_key: Some("sess".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "SECRET_FIELD_REQUIRED");
+    assert!(
+        err.to_string().contains("password field of a package"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2063,7 +2276,7 @@ async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
     assert_eq!(res["alias"], "login_pw");
     assert_eq!(res["provider"], client.secret_provider.name());
     assert_eq!(res["redacted"], true);
-    assert_eq!(res["length"], TEST_SECRET.chars().count());
+    assert!(res.get("length").is_none(), "{res}");
     assert_eq!(res["package"], "com.android.settings");
     assert!(!res.to_string().contains(TEST_SECRET));
     assert_eq!(mock.state.lock().unwrap().typed_text, TEST_SECRET);

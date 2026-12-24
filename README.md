@@ -48,6 +48,8 @@ agent-android --allow-control fill-secret --alias demo --selector 'Password' --a
 - Every alias needs the package binding, whichever provider holds the value. Separate packages with commas; an entry ending in `.` matches a prefix. In the variable name the alias is upper case, with `.` and `-` as `_`.
 - The field that holds focus after the tap must be a password field of a bound app. Any other field, such as a one-time code box, is refused.
 - `--allowed-package` or `--allow-any-non-sensitive` is still required and can only narrow the binding.
+- With a running daemon, `fill_secret` is typed by the daemon, so set both variables there. An MCP client without a daemon (the `add-mcp` setup) passes them in the server's `env` block.
+- Once a secret has been typed into an app, screen reads blank the text of all that app's input and password fields, and after a short numeric PIN also any of its text with four digits in a row. The list of those apps is `secret_fields.json` in the runtime directory; delete it to lift the blanking. Screenshots are not blanked outside privacy mode.
 
 ---
 

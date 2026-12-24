@@ -1773,7 +1773,7 @@ mod tests {
         assert_eq!(res.value["mine"], true);
         assert_eq!(res.value["sec_ok"], true);
         assert_eq!(res.value["sec_redacted"], true);
-        assert_eq!(res.value["sec_len"], 6);
+        assert_eq!(res.value["sec_len"], Value::Null);
         assert_eq!(res.value["rel_ok"], true);
     }
 
