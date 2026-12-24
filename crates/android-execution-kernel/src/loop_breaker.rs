@@ -104,7 +104,8 @@ impl LoopBreach {
     }
 
     /// Deterministic human-readable description that never contains raw action
-    /// text.
+    /// text. Fingerprints stay out too: they are unkeyed, so trying every short
+    /// secret (a PIN) against one gives the secret back.
     pub fn describe(&self) -> String {
         match self {
             Self::MaxStepsExceeded {
@@ -113,16 +114,8 @@ impl LoopBreach {
             } => {
                 format!("max_steps_exceeded max_steps={max_steps} attempted_step={attempted_step}")
             }
-            Self::ExactRepeat { fingerprint, count } => {
-                format!("exact_repeat fingerprint={fingerprint:016x} count={count}")
-            }
-            Self::AlternatingLoop {
-                first,
-                second,
-                cycles,
-            } => {
-                format!("alternating_loop first={first:016x} second={second:016x} cycles={cycles}")
-            }
+            Self::ExactRepeat { count, .. } => format!("exact_repeat count={count}"),
+            Self::AlternatingLoop { cycles, .. } => format!("alternating_loop cycles={cycles}"),
             Self::BackwardTimestamp {
                 previous_ms,
                 current_ms,

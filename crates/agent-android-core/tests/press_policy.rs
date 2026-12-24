@@ -631,3 +631,29 @@ async fn digits_on_a_code_screen_need_approval_and_amounts_do_not() {
     )
     .await;
 }
+
+/// Sends `request` until the repeat guard refuses it, and returns the whole refusal.
+async fn repeat_refusal(device: &Device, request: Value) -> String {
+    let action: AndroidAction = serde_json::from_value(request).unwrap();
+    for _ in 0..5 {
+        tick().await;
+        if let Err(err) = device.client.act(&action).await {
+            assert_eq!(err.code(), "ACTION_GUARD_BLOCKED", "{err}");
+            return format!("{err} {}", err.to_json_envelope());
+        }
+    }
+    panic!("the repeat guard never refused");
+}
+
+/// A short secret comes back from any unkeyed hash or length of it, so a refusal must not depend
+/// on what was typed at all.
+#[tokio::test]
+async fn a_repeat_refusal_says_nothing_about_the_typed_text() {
+    let mut refusals = Vec::new();
+    for typed in ["1234", "98765432"] {
+        let screen = device(&(title("안내") + &field(r#"text="""#)));
+        refusals.push(repeat_refusal(&screen, json!({"action": "type_text", "text": typed})).await);
+    }
+    assert!(refusals[0].contains("exact_repeat"), "{}", refusals[0]);
+    assert_eq!(refusals[0], refusals[1]);
+}
