@@ -10,6 +10,8 @@ use agent_android_vision::{
     BBox, CoordinateSpace, ScreenDimensions, UiElement, logical_to_physical_point,
     physical_to_logical_point,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -904,14 +906,18 @@ pub fn format_human(command: &str, payload: &Value, lang: &str) -> String {
     }
 }
 
-/// Strip any occurrence of the raw secret (or any >=4-char chunk thereof) from an error
-/// before it can reach logs or responses.
+/// Strip any occurrence of the raw secret (any >=4-char chunk thereof, or its base64 form)
+/// from an error before it can reach logs or responses.
 pub(super) fn scrub_secret_from_error(err: CoreError, secret: &str) -> CoreError {
-    if secret.is_empty() {
+    // `require_secret_field` words its refusal without the value, so a password that shares a few
+    // letters with it, such as "password", must not hide what to do instead.
+    if secret.is_empty() || err.code() == "SECRET_FIELD_REQUIRED" {
         return err;
     }
     let debug_str = format!("{err:?}");
-    let mut leaked = debug_str.contains(secret);
+    // Unpadded, so the helper's argv form matches with or without its `=` tail.
+    let mut leaked =
+        debug_str.contains(secret) || debug_str.contains(&STANDARD_NO_PAD.encode(secret));
     if !leaked {
         let chars: Vec<char> = secret.chars().collect();
         if chars.len() >= 4 {
@@ -938,6 +944,21 @@ pub(super) fn scrub_secret_from_error(err: CoreError, secret: &str) -> CoreError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_secret_from_error_catches_the_base64_form() {
+        // What the helper's `--once` argv would have carried for this synthetic value.
+        let err = CoreError::coded(
+            "ADB_ERROR",
+            "shell failed: --once set_text WnE5LVNZTlRIRVRJQy1wdyE0Mg==",
+        );
+        let scrubbed = scrub_secret_from_error(err, "Zq9-SYNTHETIC-pw!42");
+        assert!(
+            !format!("{scrubbed:?}").contains("WnE5LVNZ"),
+            "{scrubbed:?}"
+        );
+        assert_eq!(scrubbed.code(), "ADB_ERROR");
+    }
 
     #[test]
     fn normalize_action_name_aliases_force_stop() {

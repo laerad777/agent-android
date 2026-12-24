@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_android_core::service::ResidentSession;
 use agent_android_core::{
     AndroidAction, AndroidClient, ApprovalPolicyMode, BenchCategory, CoreError, CoreResult,
     FillSecretRequest, FindVisualOptions, FlowRunOptions, InlineImageBlock, JunitFailure,
@@ -16,8 +17,9 @@ use agent_android_core::{
     PurchaseProofInput, RegionCrop, ScriptRunOptions, TaskEvalSpec, WaitAuthOptions,
     WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc, check_latency_regression,
     compute_latency_stats, ensure_private_dir, escape_html, find_script, format_latency_gate_json,
-    is_daemon_unreachable, list_scripts, parse_flow_str_with_env, render_junit_xml, run_script,
-    validate_mcp_output_path, write_private_bytes,
+    is_daemon_unreachable, list_scripts, parse_flow_str_with_env,
+    register_active_agent_pids_in_dir, render_junit_xml, run_script,
+    unregister_active_agent_pids_in_dir, validate_mcp_output_path, write_private_bytes,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -637,6 +639,46 @@ impl McpServer {
     /// `android_capabilities`, `android_control_lock(status/release)`, or `notifications/cancelled`.
     pub async fn run_stdio(self: Arc<Self>) -> std::io::Result<()> {
         self.run_io(tokio::io::stdin(), tokio::io::stdout()).await
+    }
+
+    /// Serve over stdio, or loopback HTTP on `(host, port, enable_oauth)`, until end of input,
+    /// SIGINT, SIGTERM or SIGHUP, then undo what this process changed on the device and the host.
+    /// Both MCP programs end here.
+    pub async fn serve_until_shutdown(
+        self: Arc<Self>,
+        session: ResidentSession,
+        http: Option<(&str, u16, bool)>,
+    ) -> CoreResult<()> {
+        let client = Arc::clone(&self.client);
+        let pid = std::process::id();
+        if let Err(err) = register_active_agent_pids_in_dir(client.runtime_dir(), pid) {
+            eprintln!("agent-android mcp: failed to register active agent PID: {err}");
+        }
+        // Installed before serving, so that no signal can skip the cleanup.
+        let served = match shutdown_signal() {
+            Err(err) => Err(CoreError::Io(err)),
+            Ok(shutdown) => {
+                let server = Arc::clone(&self);
+                tokio::select! {
+                    res = async move {
+                        match http {
+                            Some((host, port, enable_oauth)) => {
+                                serve_http_mcp_with_options(server, host, port, enable_oauth).await
+                            }
+                            None => server.run_stdio().await.map_err(CoreError::Io),
+                        }
+                    } => res,
+                    () = shutdown => Ok(()),
+                }
+            }
+        };
+        // A call still running after a signal must not change the device again behind the cleanup.
+        self.abort_all_in_flight();
+        if let Err(err) = client.close_resident_session(session).await {
+            eprintln!("agent-android mcp: cleanup on exit failed: {err}");
+        }
+        let _ = unregister_active_agent_pids_in_dir(client.runtime_dir(), &[pid]);
+        served
     }
 
     /// Run the concurrent JSON-RPC 2.0 MCP loop over arbitrary async streams.
@@ -4502,6 +4544,32 @@ impl BoundedSessionManager {
     }
 }
 
+/// Resolves on SIGINT, SIGTERM or SIGHUP. The handlers are installed by the call, not by the
+/// first poll.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
 /// Run the hardened loopback-only Streamable HTTP `2025-11-25` `/mcp` server with static
 /// `0600` Bearer token authentication (`enable_oauth = false`).
 pub async fn serve_http_mcp(server: Arc<McpServer>, host: &str, port: u16) -> CoreResult<()> {
@@ -7001,6 +7069,13 @@ mod tests {
         let mock = Arc::new(agent_android_core::MockAndroidBackend::new());
         let provider = agent_android_core::InMemorySecretProvider::new();
         provider.insert("login_pw", MCP_TEST_SECRET).unwrap();
+        provider
+            .bind("login_pw", &["com.android.settings"])
+            .unwrap();
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy rotation="0"><node class="android.widget.EditText" package="com.android.settings" content-desc="Search settings" password="true" focused="true" clickable="true" enabled="true" bounds="[48,240][1032,360]" /></hierarchy>"#
+                .into(),
+        );
         let client = Arc::new(
             AndroidClient::with_backend(
                 mock.clone(),

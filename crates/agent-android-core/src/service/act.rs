@@ -13,9 +13,11 @@ use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::backend::{is_valid_android_component, resolve_app_alias};
+use crate::backend::{
+    MASKED_STATE, SecretField, is_valid_android_component, resolve_app_alias, short_secret_shape,
+};
 use crate::error::{CoreError, CoreResult, Outcome};
-use crate::journal::JournalRecordExtras;
+use crate::journal::{Dispatch, JournalRecordExtras};
 use crate::press_gate::{self, PressAt, Resolved, ScreenPress, mouse_buttons};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
@@ -27,7 +29,9 @@ use crate::policy::{
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
-use crate::secrets::{SecretAccessScope, ZeroizingSecret, validate_secret_alias};
+use crate::secrets::{
+    SecretAccessScope, ZeroizingSecret, alias_packages_env_name, validate_secret_alias,
+};
 use crate::selector::SelectorQuery;
 use crate::state_journal::zen_mode_to_dnd_name;
 use agent_android_protocol::DeviceStatus;
@@ -93,12 +97,19 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
+        let mut dispatch = None;
         let mut res = match self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req, group).await,
+            Ok(recorded) => {
+                dispatch = recorded;
+                match self.owe_quarantine(&mut dispatch, &act_name, req.serial.as_deref()) {
+                    Ok(()) => self.act_inner(req, None, group).await,
+                    Err(err) => Err(err),
+                }
+            }
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {
@@ -152,13 +163,16 @@ impl AndroidClient {
             &res,
             extras,
         );
+        self.end_dispatch(dispatch);
         res
     }
 
     /// Inner `act` pipeline (policy gates + backend dispatch) without taint/journal bookkeeping.
+    /// `secret_binding` is set when `text` is a secret: the packages its alias is bound to.
     pub(super) async fn act_inner(
         &self,
         req: &AndroidAction,
+        secret_binding: Option<&SecretAccessScope>,
         group: Option<&mut PressGroup>,
     ) -> CoreResult<Value> {
         let act_name = normalize_action_name(&req.action);
@@ -1407,6 +1421,10 @@ impl AndroidClient {
                     .tap(x, y, serial_opt, false, 0.04, req.display_id)
                     .await?;
                 tokio::time::sleep(Duration::from_millis(180)).await;
+                if let Some(binding) = secret_binding {
+                    self.require_secret_field(binding, &text, serial_opt, req.display_id)
+                        .await?;
+                }
                 let method = req.type_method.as_deref().unwrap_or("auto");
                 if req.display_id.is_some()
                     || req.no_clipboard_no_argv
@@ -2311,6 +2329,60 @@ impl AndroidClient {
         }
     }
 
+    /// A secret goes only into a password field that holds input focus after the tap, in a
+    /// package bound to its alias: the tap can miss the field or bring another app forward.
+    /// The field is recorded for masking before anything is typed into it.
+    async fn require_secret_field(
+        &self,
+        binding: &SecretAccessScope,
+        secret: &str,
+        serial_opt: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<()> {
+        let (mut ax, _) = self
+            .backend
+            .dump_ax_tree(
+                serial_opt,
+                false,
+                true,
+                display_id,
+                Some(Duration::from_secs(5)),
+            )
+            .await?;
+        let focused: Vec<&AxNode> = ax
+            .nodes
+            .iter()
+            .filter(|n| n.focused && (n.password || n.role == "input"))
+            .collect();
+        if !focused.is_empty()
+            && focused.iter().all(|n| {
+                // A field only masked as a password one is not one.
+                n.password
+                    && n.state_desc != MASKED_STATE
+                    && binding.is_explicitly_allowlisted(&n.package)
+            })
+        {
+            let targets: Vec<(String, String)> = focused
+                .iter()
+                .map(|n| (n.package.clone(), n.resource_id.clone()))
+                .collect();
+            let (pin, before) = short_secret_shape(secret, &mut ax.nodes);
+            return self.record_secret_fields(targets.into_iter().map(|(package, resource_id)| {
+                SecretField {
+                    package,
+                    resource_id,
+                    pin,
+                    before: before.clone(),
+                }
+            }));
+        }
+        self.policy.record_policy_refusal();
+        Err(CoreError::policy(
+            "SECRET_FIELD_REQUIRED",
+            "Refusing secret injection: the focused field is not a password field of a package bound to this alias. Hand other fields, such as a one-time code box, to the human.",
+        ))
+    }
+
     /// Zero-touch secret injection: resolve `req.alias` host-side and type it into the targeted
     /// field without ever exposing the raw value in responses, audit logs, journal entries or
     /// error strings.
@@ -2322,7 +2394,10 @@ impl AndroidClient {
     pub async fn fill_secret(&self, req: FillSecretRequest) -> CoreResult<Value> {
         let started = Instant::now();
         let mut package: Option<String> = None;
-        let res = self.fill_secret_inner(&req, &mut package).await;
+        let mut dispatch = None;
+        let res = self
+            .fill_secret_inner(&req, &mut package, &mut dispatch)
+            .await;
         let target = Some(format!("secret:{}", req.alias.trim()));
         self.finish_mutation_for_serial(
             "fill_secret",
@@ -2333,6 +2408,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -2340,8 +2416,9 @@ impl AndroidClient {
         &self,
         req: &FillSecretRequest,
         package_out: &mut Option<String>,
+        dispatch: &mut Option<Dispatch>,
     ) -> CoreResult<Value> {
-        self.preflight_mutation_for_serial(
+        *dispatch = self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
@@ -2514,14 +2591,28 @@ impl AndroidClient {
                 "Host secret resolution task failed to complete.",
             )
         })??;
+        // The request scope above can only narrow what the host has bound to this alias.
+        let binding = SecretAccessScope {
+            allowed_packages: self.secret_provider.allowed_packages(&alias),
+            allow_any_non_sensitive: false,
+        };
+        if !binding.is_explicitly_allowlisted(&fg_pkg) {
+            self.policy.record_policy_refusal();
+            let setting = alias_packages_env_name(&alias);
+            return Err(CoreError::policy_with_details(
+                "SECRET_SCOPE_DENIED",
+                format!(
+                    "Secret alias '{alias}' is not bound to package '{fg_pkg}'. On the host running agent-android set {setting}=com.example.app (comma-separated names of the apps this secret belongs to), then restart it. With a daemon set it for the daemon; an MCP client passes it in the server's `env` block."
+                ),
+                json!({ "foreground_package": fg_pkg, "setting": setting }),
+            ));
+        }
         let provider_name = req
             .provider
             .as_deref()
             .map(str::trim)
             .filter(|n| !n.is_empty())
             .map_or_else(|| self.secret_provider.name().to_string(), str::to_string);
-        let secret_len = secret.expose().chars().count();
-
         let mut fill = AndroidAction {
             action: "fill".into(),
             serial: req.serial.clone(),
@@ -2546,7 +2637,7 @@ impl AndroidClient {
             approval_receipt: req.approval_receipt.clone(),
             ..Default::default()
         };
-        let outcome = self.act_inner(&fill, None).await;
+        let outcome = self.act_inner(&fill, Some(&binding), None).await;
         if let Some(raw) = fill.text.take() {
             // Zeroize the transient plaintext copy handed to the typing path.
             drop(ZeroizingSecret::new(raw));
@@ -2565,7 +2656,6 @@ impl AndroidClient {
                     "alias": alias,
                     "provider": provider_name,
                     "redacted": true,
-                    "length": secret_len,
                     "package": fg_pkg,
                 }))
             }

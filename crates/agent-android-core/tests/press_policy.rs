@@ -743,6 +743,7 @@ async fn filling_a_secret_again_is_not_a_repeat() {
     let mut screen = device(&(title("Enter your password") + &field(r#"password="true""#)));
     let secrets = InMemorySecretProvider::new();
     secrets.insert("pw", "s3cr3t-value").unwrap();
+    secrets.bind("pw", &["com.example.shop"]).unwrap();
     screen.client = screen.client.with_secret_provider(Arc::new(secrets));
     screen
         .client
@@ -1417,6 +1418,9 @@ async fn a_password_secret_with_digits_goes_into_its_field() {
     let secrets = InMemorySecretProvider::new();
     secrets.insert("password", "s3cr3t-value").unwrap();
     secrets.insert("pin", "4821").unwrap();
+    for alias in ["password", "pin"] {
+        secrets.bind(alias, &["com.example.shop"]).unwrap();
+    }
     screen.client = screen.client.with_secret_provider(Arc::new(secrets));
     screen
         .client

@@ -906,8 +906,9 @@ impl AndroidClient {
         }
 
         let started = Instant::now();
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("vdisplay")?;
             let mut fg_pkgs = self
@@ -957,6 +958,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -1053,7 +1055,9 @@ impl AndroidClient {
         let act = action.trim().to_ascii_lowercase();
         match act.as_str() {
             "start" => {
-                self.preflight_mutation_for_serial(serial, None, None)?;
+                let dispatch = self.preflight_mutation_for_serial(serial, None, None)?;
+                // A host-side capture: nothing on the device is left unknown.
+                self.taint.end_dispatch(dispatch);
                 self.enforce_control_enabled_and_not_paused("logcat_start")?;
                 self.effective_check_admitted(None)?;
                 let target = self.backend.resolve_serial(self.eff_serial(serial)).await?;
@@ -1072,6 +1076,23 @@ impl AndroidClient {
             }
             "read" => {
                 let mut out = self.logcat.read(filter)?;
+                let messages = out
+                    .get_mut("entries")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| match entry.get_mut("message") {
+                        Some(Value::String(message)) => Some(message),
+                        _ => None,
+                    })
+                    .collect();
+                // Which lines a pattern matches would say what a withheld line holds.
+                if self.backend.withhold_secrets(messages)? && filter.grep.is_some() {
+                    return Err(CoreError::policy(
+                        "SECRET_ON_SCREEN",
+                        "Logcat `grep` is refused while a filled secret is known; filter by tag, level or pid.",
+                    ));
+                }
                 if crate::privacy::privacy_mode_env_enabled() {
                     if let Some(entries) = out.get_mut("entries").and_then(Value::as_array_mut) {
                         for entry in entries {
@@ -1143,8 +1164,9 @@ impl AndroidClient {
         match act.as_str() {
             "start" => {
                 let started = Instant::now();
+                let mut dispatch = None;
                 let res = async {
-                    self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+                    dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
                     self.effective_check_admitted(session_key)?;
                     // P0-CO-03: `record start` enforces allow_control, !is_paused(), and non-bypassable
                     // live foreground + overlay sensitive-app gating (`stop`/`status` remain read-only).
@@ -1237,6 +1259,7 @@ impl AndroidClient {
                     started,
                     &res,
                 );
+                self.taint.end_dispatch(dispatch);
                 res
             }
             "stop" => Ok(self.recorder.stop(false).await?),
@@ -1262,8 +1285,9 @@ impl AndroidClient {
         control_epoch: Option<u64>,
     ) -> CoreResult<Value> {
         let started = Instant::now();
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation(control_epoch, session_key)?;
+            dispatch = self.preflight_mutation(control_epoch, session_key)?;
             self.enforce_control_enabled_and_not_paused("pair_wifi")?;
             self.effective_check_admitted(session_key)?;
             if self.is_mock() {
@@ -1297,6 +1321,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -1354,8 +1379,9 @@ impl AndroidClient {
         }
 
         let started = Instant::now();
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation(control_epoch, session_key)?;
+            dispatch = self.preflight_mutation(control_epoch, session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("connect:{op}"))?;
             self.effective_check_admitted(session_key)?;
 
@@ -1684,6 +1710,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -1706,6 +1733,14 @@ impl AndroidClient {
         };
         if !events.is_empty() && events.iter().all(InputFastEvent::is_release) {
             self.follow_fingers(&guard_serial, events);
+            // Lifting fingers is not refused for a taint or a quarantine, so there is no preflight;
+            // a lost release still owes a quarantine that has to outlive a failed save.
+            let mut dispatch = None;
+            if self.policy.allow_control {
+                // A release goes out even when it cannot be written ahead.
+                dispatch = self.taint.begin_dispatch().ok().flatten();
+                let _ = self.owe_quarantine(&mut dispatch, "send_input_fast", serial);
+            }
             let res = self.release_input_fast(events, target_opt).await;
             self.finish_mutation_for_serial(
                 "send_input_fast",
@@ -1716,10 +1751,13 @@ impl AndroidClient {
                 started,
                 &res,
             );
+            self.end_dispatch(dispatch);
             return res;
         }
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.owe_quarantine(&mut dispatch, "send_input_fast", serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("send_input_fast")?;
             let mut fg_pkgs = self
@@ -2019,6 +2057,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.end_dispatch(dispatch);
         res
     }
 
@@ -2180,8 +2219,10 @@ impl AndroidClient {
 
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.owe_quarantine(&mut dispatch, &format!("otg_{act}"), serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("otg:{act}"))?;
             let mut fg_pkgs = self
@@ -2745,6 +2786,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.end_dispatch(dispatch);
         res
     }
 

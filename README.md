@@ -34,6 +34,23 @@ agent-android --allow-control type "안녕하세요 Wi-Fi 123"
 agent-android add-mcp claude --allow-control
 ```
 
+### Stored secrets (`fill-secret`)
+
+`fill-secret` (MCP `android_fill_secret`) types a value the agent only knows by alias. Both settings live in the environment of the process that runs `agent-android` (the daemon or MCP server):
+
+```bash
+export AGENT_ANDROID_SECRET_DEMO='...'                     # the value (or keychain / vault CLI)
+export AGENT_ANDROID_ALIAS_PACKAGES_DEMO=com.example.app   # apps it may be typed into
+
+agent-android --allow-control fill-secret --alias demo --selector 'Password' --allowed-package com.example.app
+```
+
+- Every alias needs the package binding, whichever provider holds the value. Separate packages with commas; an entry ending in `.` matches a prefix. In the variable name the alias is upper case, with `.` and `-` as `_`.
+- The field that holds focus after the tap must be a password field of a bound app. Any other field, such as a one-time code box, is refused.
+- `--allowed-package` or `--allow-any-non-sensitive` is still required and can only narrow the binding.
+- With a running daemon, `fill_secret` is typed by the daemon, so set both variables there. An MCP client without a daemon (the `add-mcp` setup) passes them in the server's `env` block.
+- While the field a secret was typed into is on the screen, screen reads and screenshots blank all input and password fields of that app. After a value under 8 characters they also blank, after a number, any of its text with three digits in a row and, after other short values, any of its text that was not on the screen before typing, so little but the app's unchanged labels can be read there. A blanked label outside an input field keeps its action words (pay, delete, 결제, …), so a risky press still needs approval. Records made by a daemon or MCP server end with it (and until then also blank toasts and device log messages); records made by one-shot commands apply only while their field is on the screen. Nothing has to be deleted by hand. A screenshot of such an app is refused (`SECRET_ON_SCREEN`) when its field cannot be located. Video streams and screen recordings are not covered, and neither is a short value the app repeats on a screen without the field.
+
 ---
 
 > **Status:** `v0.9.4` live on [crates.io](https://crates.io/crates/agent-android) (`cargo install agent-android`).  

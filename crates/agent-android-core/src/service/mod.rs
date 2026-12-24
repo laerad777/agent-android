@@ -6,6 +6,7 @@ mod act_device;
 mod helpers;
 pub(crate) use helpers::is_press_keycode;
 mod observe;
+mod resident;
 mod rpc;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,8 @@ pub use self::helpers::{
     WifiDeviceRecord, adaptive_swipe_duration, evict_stale_wifi_records_by_boot_count,
     format_human, parse_adb_tls_port, pick_unoccluded_tap_point,
 };
+pub use self::resident::ResidentSession;
+pub(crate) use self::resident::{SESSIONS_DIR, recorded_secret_fields};
 
 pub(crate) fn parse_generation_pinned_ref(raw: &str) -> (&str, Option<u64>) {
     self::helpers::parse_generation_pinned_ref(raw)
@@ -43,11 +46,11 @@ use crate::control_lock::{ControlLock, KeepAwakeManager};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::estop::EstopController;
 use crate::eval::Postcondition;
-use crate::journal::{ExecutionJournal, TaintTracker};
+use crate::journal::{Dispatch, ExecutionJournal, TaintTracker};
 use crate::policy::ControlPolicy;
 use crate::privacy::PseudonymStore;
 use crate::quarantine::HIDInputQuarantine;
-use crate::runtime_paths::resolve_runtime_dir;
+use crate::runtime_paths::{create_missing_private_dirs, resolve_runtime_dir};
 use crate::secrets::{CompositeSecretProvider, SecretProvider};
 use crate::state_journal::SettingsJournal;
 use crate::steering::SteeringQueue;
@@ -686,6 +689,10 @@ impl AndroidClient {
         lock_package: Option<String>,
         runtime_dir: PathBuf,
     ) -> Self {
+        // Created here so that no later writer leaves it with a shared default mode; a failure
+        // shows up at the first write.
+        let _ = create_missing_private_dirs(&runtime_dir);
+        backend.bind_runtime_dir(&runtime_dir);
         let is_mock = backend.is_mock();
         let policy = ControlPolicy::from_flags(
             allow_control,
@@ -1081,20 +1088,25 @@ impl AndroidClient {
     /// Fail-closed preflight shared by every mutating entry point: refuses on E-STOP
     /// (`ESTOP_ACTIVE`), quarantined HID input (`INPUT_QUARANTINED`), tainted session
     /// (`SESSION_TAINTED`), and stale `control_epoch` tokens (`EPOCH_MISMATCH`).
+    ///
+    /// The returned write-ahead record goes to [`TaintTracker::end_dispatch`] once the outcome
+    /// has been through `finish_mutation`; left behind, it taints the session.
+    #[must_use = "end the dispatch after recording its outcome"]
     pub(super) fn preflight_mutation(
         &self,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<Dispatch>> {
         self.preflight_mutation_for_serial(None, control_epoch, session_key)
     }
 
+    #[must_use = "end the dispatch after recording its outcome"]
     pub(super) fn preflight_mutation_for_serial(
         &self,
         serial: Option<&str>,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<Dispatch>> {
         self.estop.check_fast()?;
         let eff_serial = self.effective_quarantine_serial(serial);
         self.quarantine.assert_not_quarantined(&eff_serial)?;
@@ -1142,8 +1154,48 @@ impl AndroidClient {
                     self.record_observed_epoch(session_key, lease.epoch);
                 }
             }
+            return self.taint.begin_dispatch();
+        }
+        // A read-only session sends nothing.
+        Ok(None)
+    }
+
+    /// Before HID input is sent, note on the write-ahead record the quarantine that losing its
+    /// outcome owes: the record is then what keeps it, should saving the quarantine fail.
+    pub(super) fn owe_quarantine(
+        &self,
+        dispatch: &mut Option<Dispatch>,
+        action: &str,
+        serial: Option<&str>,
+    ) -> CoreResult<()> {
+        if let Some(dispatch) = dispatch
+            && is_hid_input_action(action)
+        {
+            let serial = self.effective_quarantine_serial(serial);
+            let serial_hash = HIDInputQuarantine::serial_hash_prefix(&serial);
+            dispatch
+                .owe_quarantine(&serial_hash, action)
+                .map_err(|err| {
+                    CoreError::session_tainted(
+                        format!("Nothing was sent: the action could not be recorded first: {err}"),
+                        None,
+                    )
+                })?;
         }
         Ok(())
+    }
+
+    /// Drop the write-ahead record of an action whose outcome is recorded. One that owes a
+    /// quarantine which could not be saved stays.
+    pub(super) fn end_dispatch(&self, dispatch: Option<Dispatch>) {
+        if dispatch
+            .as_ref()
+            .and_then(Dispatch::owes_quarantine)
+            .is_some_and(|hash| self.quarantine.is_unsaved(hash))
+        {
+            return;
+        }
+        self.taint.end_dispatch(dispatch);
     }
 
     /// Record a redacted journal entry for `action` and taint the session on `Outcome::Unknown`.

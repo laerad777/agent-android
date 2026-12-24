@@ -7,16 +7,20 @@
 //! `observe` clears taint.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult, Outcome};
-use crate::runtime_paths::{read_private_bytes, write_private_bytes};
+use crate::runtime_paths::{ensure_private_dir, read_private_bytes, write_private_bytes};
 
 /// Default ring-buffer capacity for [`ExecutionJournal`].
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 256;
@@ -199,6 +203,115 @@ pub struct TaintState {
     pub generation: u64,
 }
 
+/// Directory beside `taint.json` with one locked, empty file per mutation in flight.
+pub(crate) const PENDING_DIR: &str = "agent-android-pending";
+
+/// Written before a mutation is sent: its outcome is still owed. Unless
+/// [`TaintTracker::end_dispatch`] removes it, it outlives this value unlocked and every process
+/// using the runtime directory is tainted, however the sender went away.
+#[derive(Debug)]
+pub struct Dispatch {
+    path: PathBuf,
+    /// Locked for as long as the sender is at work.
+    file: File,
+    /// Serial hash of the quarantine that losing this outcome owes.
+    quarantine: Option<String>,
+}
+
+impl Dispatch {
+    /// Note on the record, before HID input is sent, that losing its outcome owes a quarantine:
+    /// see [`crate::quarantine::HIDInputQuarantine::settle`].
+    pub(crate) fn owe_quarantine(
+        &mut self,
+        serial_hash: &str,
+        action: &str,
+    ) -> std::io::Result<()> {
+        self.file
+            .write_all(format!("{serial_hash}\n{action}").as_bytes())?;
+        self.file.sync_all()?;
+        self.quarantine = Some(serial_hash.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn owes_quarantine(&self) -> Option<&str> {
+        self.quarantine.as_deref()
+    }
+}
+
+fn create_dispatch(dir: &Path) -> CoreResult<Dispatch> {
+    ensure_private_dir(dir)?;
+    let id = Uuid::new_v4().simple().to_string();
+    let path = dir.join(&id);
+    // Locked before it gets the name that others look at.
+    let unnamed = dir.join(format!(".{id}"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&unnamed)?;
+    let named = file
+        .lock_exclusive()
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&unnamed, &path));
+    if let Err(err) = named {
+        let _ = std::fs::remove_file(&unnamed);
+        return Err(err.into());
+    }
+    // Not every platform can sync a directory.
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(Dispatch {
+        path,
+        file,
+        quarantine: None,
+    })
+}
+
+/// The dispatch records beside `taint` that nobody holds: their sender died, was cancelled or
+/// could not save the taint.
+pub(crate) fn orphaned_dispatches(taint: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let gone = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(taint.with_file_name(PENDING_DIR)) {
+        Ok(entries) => entries,
+        Err(err) if gone(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut orphaned = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        // Only names this program gives: not one still being created, nor a file of the user's.
+        let ours = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| Uuid::try_parse(name).is_ok() && name.len() == 32);
+        if !ours {
+            continue;
+        }
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if gone(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        // The second look is for a sender that removed it and let go since it was listed.
+        if FileExt::try_lock_shared(&file).is_ok() && path.try_exists()? {
+            orphaned.push(path);
+        }
+    }
+    Ok(orphaned)
+}
+
+/// Whether `state` is on disk, read back, so that it will outlive this process.
+fn saved(path: &Path, state: &TaintState) -> bool {
+    serde_json::to_vec_pretty(state).is_ok_and(|bytes| {
+        write_private_bytes(path, &bytes).is_ok()
+            && matches!(read_private_bytes(path), Ok(Some(read)) if read == bytes)
+    })
+}
+
 /// Session-wide taint tracker paired with a lock-free `Arc<AtomicBool>` abort signal
 /// suitable for QuickJS interrupt handlers, with optional `0600` disk persistence (`taint.json`).
 #[derive(Debug)]
@@ -206,6 +319,8 @@ pub struct TaintTracker {
     state: Mutex<TaintState>,
     abort: Arc<AtomicBool>,
     path: Option<PathBuf>,
+    /// The taint in memory never reached the disk, so what the disk says does not count.
+    unsaved: AtomicBool,
 }
 
 impl Default for TaintTracker {
@@ -221,6 +336,7 @@ impl TaintTracker {
             state: Mutex::new(TaintState::default()),
             abort: Arc::new(AtomicBool::new(false)),
             path: None,
+            unsaved: AtomicBool::new(false),
         }
     }
 
@@ -249,12 +365,49 @@ impl TaintTracker {
                 generation: 1,
             },
         };
-        let tainted = initial.tainted;
-        Self {
+        let tracker = Self {
+            abort: Arc::new(AtomicBool::new(initial.tainted)),
             state: Mutex::new(initial),
-            abort: Arc::new(AtomicBool::new(tainted)),
             path: Some(path),
+            unsaved: AtomicBool::new(false),
+        };
+        // Sets the flags if a mutation was left without an outcome; `assert_clean` reports it.
+        let _ = tracker.assert_clean();
+        tracker
+    }
+
+    /// Write ahead that a mutation is about to be sent. Refused when that cannot be written: an
+    /// unknown outcome could then be forgotten with the process. `None` without a disk.
+    pub fn begin_dispatch(&self) -> CoreResult<Option<Dispatch>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        create_dispatch(&path.with_file_name(PENDING_DIR))
+            .map(Some)
+            .map_err(|err| {
+                CoreError::session_tainted(
+                    format!("Nothing was sent: the action could not be recorded first: {err}"),
+                    None,
+                )
+            })
+    }
+
+    /// The outcome is known, and recorded if it was unknown: drop the write-ahead record. It stays
+    /// if the taint could not be saved, and blocks every process.
+    pub fn end_dispatch(&self, dispatch: Option<Dispatch>) {
+        if let Some(dispatch) = dispatch
+            && !self.unsaved.load(Ordering::SeqCst)
+        {
+            // A record that cannot be removed only blocks until the next observation.
+            let _ = std::fs::remove_file(&dispatch.path);
         }
+    }
+
+    fn taint_for_orphan(&self, state: &mut TaintState) {
+        state.tainted = true;
+        state.action = Some("dispatch".into());
+        state.reason = Some("an action was sent and its outcome was never recorded".into());
+        self.abort.store(true, Ordering::SeqCst);
     }
 
     /// Return a clone of the lock-free `Arc<AtomicBool>` abort flag (true while tainted).
@@ -272,70 +425,113 @@ impl TaintTracker {
         st.since_seq = seq;
         st.generation = st.generation.saturating_add(1);
         self.abort.store(true, Ordering::SeqCst);
-        if let Some(ref p) = self.path {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*st) {
-                let _ = write_private_bytes(p, &bytes);
-            }
+        if let Some(p) = &self.path {
+            self.unsaved.store(!saved(p, &st), Ordering::SeqCst);
         }
         st.clone()
     }
 
     /// Clear taint after a fresh device observation (`observation_id`), reset the abort flag,
-    /// and remove the persisted `taint.json` file when backed by disk.
+    /// and remove the persisted `taint.json` file when backed by disk. A taint that never reached
+    /// the disk is first saved and read back; while that fails, or the file cannot be removed, the
+    /// session stays tainted.
     pub fn clear_on_observe(&self, observation_id: &str) -> TaintState {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !observation_id.trim().is_empty() {
-            st.tainted = false;
-            st.reason = None;
-            st.action = None;
-            st.since_seq = None;
-            self.abort.store(false, Ordering::SeqCst);
-            if let Some(ref p) = self.path {
-                if std::fs::symlink_metadata(p)
-                    .map(|m| !m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(p);
-                }
+        if observation_id.trim().is_empty() {
+            return st.clone();
+        }
+        if let Some(p) = &self.path {
+            let Ok(orphaned) = orphaned_dispatches(p) else {
+                return st.clone();
+            };
+            if !orphaned.is_empty() && !st.tainted {
+                self.taint_for_orphan(&mut st);
+            }
+            // A record with a note still owes a quarantine and must not be removed here.
+            if orphaned
+                .iter()
+                .any(|record| !std::fs::metadata(record).is_ok_and(|meta| meta.len() == 0))
+            {
+                return st.clone();
+            }
+            if (self.unsaved.load(Ordering::SeqCst) || !orphaned.is_empty()) && !saved(p, &st) {
+                return st.clone();
+            }
+            self.unsaved.store(false, Ordering::SeqCst);
+            // A symlink is not ours to remove.
+            let removed = match std::fs::symlink_metadata(p) {
+                Ok(meta) => !meta.file_type().is_symlink() && std::fs::remove_file(p).is_ok(),
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            };
+            if !removed {
+                return st.clone();
+            }
+            for record in orphaned {
+                // One that stays taints the session again at the next check.
+                let _ = std::fs::remove_file(record);
             }
         }
+        st.tainted = false;
+        st.reason = None;
+        st.action = None;
+        st.since_seq = None;
+        self.abort.store(false, Ordering::SeqCst);
         st.clone()
     }
 
     /// Fail closed with `SESSION_TAINTED` (`EXIT_POLICY`) whenever the session is tainted
-    /// (re-checking the backing `taint.json` file when configured).
+    /// (re-checking the backing `taint.json` file and dispatch records when configured).
     pub fn assert_clean(&self) -> CoreResult<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref p) = self.path {
-            match read_private_bytes(p) {
-                Ok(Some(bytes)) => match serde_json::from_slice::<TaintState>(&bytes) {
-                    Ok(loaded) => {
-                        self.abort.store(loaded.tainted, Ordering::SeqCst);
-                        *st = loaded;
+            if self.unsaved.load(Ordering::SeqCst) {
+                // Memory is ahead of the disk: try again, and take nothing from it meanwhile.
+                self.unsaved.store(!saved(p, &st), Ordering::SeqCst);
+            } else {
+                match read_private_bytes(p) {
+                    Ok(Some(bytes)) => match serde_json::from_slice::<TaintState>(&bytes) {
+                        Ok(loaded) => {
+                            self.abort.store(loaded.tainted, Ordering::SeqCst);
+                            *st = loaded;
+                        }
+                        Err(e) => {
+                            self.abort.store(true, Ordering::SeqCst);
+                            return Err(CoreError::session_tainted(
+                                format!("Corrupt taint state file {}: {e}", p.display()),
+                                None,
+                            ));
+                        }
+                    },
+                    // Another process lifted it.
+                    Ok(None) => {
+                        if st.tainted {
+                            st.tainted = false;
+                            st.reason = None;
+                            st.action = None;
+                            st.since_seq = None;
+                            self.abort.store(false, Ordering::SeqCst);
+                        }
                     }
                     Err(e) => {
                         self.abort.store(true, Ordering::SeqCst);
                         return Err(CoreError::session_tainted(
-                            format!("Corrupt taint state file {}: {e}", p.display()),
+                            format!("Unsafe or unreadable taint state file {}: {e}", p.display()),
                             None,
                         ));
                     }
-                },
-                Ok(None) => {
-                    if st.tainted {
-                        st.tainted = false;
-                        st.reason = None;
-                        st.action = None;
-                        st.since_seq = None;
-                        self.abort.store(false, Ordering::SeqCst);
-                    }
                 }
-                Err(e) => {
-                    self.abort.store(true, Ordering::SeqCst);
-                    return Err(CoreError::session_tainted(
-                        format!("Unsafe or unreadable taint state file {}: {e}", p.display()),
-                        None,
-                    ));
+            }
+            if !st.tainted {
+                match orphaned_dispatches(p) {
+                    Ok(orphaned) if orphaned.is_empty() => {}
+                    Ok(_) => self.taint_for_orphan(&mut st),
+                    Err(e) => {
+                        self.abort.store(true, Ordering::SeqCst);
+                        return Err(CoreError::session_tainted(
+                            format!("Unreadable dispatch records beside {}: {e}", p.display()),
+                            None,
+                        ));
+                    }
                 }
             }
         }

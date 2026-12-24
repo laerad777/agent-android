@@ -29,8 +29,51 @@ pub fn resolve_runtime_dir(explicit: Option<&Path>) -> PathBuf {
         .join("agent-android")
 }
 
-/// Ensure `dir` exists as a non-symlink `0700` directory.
-pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
+/// The file that says agent-android made the state files of a user's runtime directory.
+const OWNER_MARK: &str = ".agent-android-owner";
+
+/// Claim a runtime directory the user picked (`--runtime-dir`, else [`RUNTIME_DIR_ENV`]) before
+/// anything is written to it: one that has no owner mark and already holds something under a name
+/// of ours is refused. The default directory is the program's own and is not checked.
+pub fn claim_user_runtime_dir(explicit: Option<&Path>) -> CoreResult<()> {
+    if explicit.is_none() && std::env::var(RUNTIME_DIR_ENV).map_or(true, |v| v.trim().is_empty()) {
+        return Ok(());
+    }
+    let dir = resolve_runtime_dir(explicit);
+    create_missing_private_dirs(&dir)?;
+    let mark = dir.join(OWNER_MARK);
+    let marked = || std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file());
+    if marked() {
+        return Ok(());
+    }
+    let taken = CONTROL_PLANE_DENYLIST_NAMES
+        .iter()
+        .chain(OTHER_STATE_NAMES)
+        .find(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
+    // Looked at again: another process may have claimed the directory and written meanwhile.
+    if let Some(name) = taken
+        && !marked()
+    {
+        return Err(CoreError::coded(
+            "UNSAFE_RUNTIME_DIR",
+            format!(
+                "Refusing runtime directory {}: it holds `{name}` but no `{OWNER_MARK}` saying agent-android made it. Use an empty directory, or, if these files are agent-android's, create an empty {}.",
+                dir.display(),
+                mark.display()
+            ),
+        ));
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&mark)
+    {
+        Err(err) if !marked() => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+fn refuse_symlink_dir(dir: &Path) -> CoreResult<()> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(CoreError::coded(
@@ -39,11 +82,46 @@ pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
             ));
         }
     }
-    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// Create whatever is missing of `dir` as `0700`, leaving the mode of existing directories alone.
+/// For directories that hold a caller-chosen output file or socket. An empty `dir` (the parent of
+/// a bare file name) is the current directory.
+pub(crate) fn create_missing_private_dirs(dir: &Path) -> CoreResult<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    refuse_symlink_dir(dir)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+/// Ensure `dir` exists as a non-symlink directory to keep private files in. What is missing is
+/// created `0700`; a directory the user already has keeps its mode, and is refused if anyone on
+/// the host may write to it.
+pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
+    create_missing_private_dirs(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        if !dir.as_os_str().is_empty() && std::fs::metadata(dir)?.permissions().mode() & 0o002 != 0
+        {
+            return Err(CoreError::coded(
+                "UNSAFE_RUNTIME_DIR",
+                format!(
+                    "Refusing world-writable runtime directory: {}",
+                    dir.display()
+                ),
+            ));
+        }
     }
     Ok(dir.to_path_buf())
 }
@@ -55,7 +133,7 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+        create_missing_private_dirs(parent)?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -100,6 +178,11 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     }
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         if let Ok(dir_file) = std::fs::File::open(parent) {
             let _ = dir_file.sync_all();
         }
@@ -186,6 +269,17 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "wifi_devices.json",
 ];
 
+/// What else [`claim_user_runtime_dir`] looks for: state the MCP path check covers otherwise.
+const OTHER_STATE_NAMES: &[&str] = &[
+    crate::service::SESSIONS_DIR,
+    crate::journal::PENDING_DIR,
+    "quarantine",
+    "device-control",
+    "mock-control",
+    "observe-delta-cache.json",
+    "agent-android-helper.dex",
+];
+
 fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
     let Some(name) = canonical_path.file_name().and_then(|s| s.to_str()) else {
         return true;
@@ -209,7 +303,10 @@ fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
         for comp in rel.components() {
             if let Component::Normal(seg) = comp {
                 let seg_l = seg.to_string_lossy().to_ascii_lowercase();
-                if matches!(seg_l.as_str(), "quarantine" | "control_lock") {
+                if matches!(seg_l.as_str(), "quarantine" | "control_lock")
+                    || seg_l == crate::service::SESSIONS_DIR
+                    || seg_l == crate::journal::PENDING_DIR
+                {
                     return true;
                 }
             }
@@ -380,6 +477,8 @@ mod tests {
             "audit.jsonl.1",
             "taint.json",
             "state_journal.json",
+            "agent-android-sessions/one-shot/secret_fields.json",
+            "agent-android-sessions/a/captures",
             "request_ids.json",
             "steering.jsonl",
             "steering.lock",

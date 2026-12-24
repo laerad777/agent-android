@@ -62,7 +62,8 @@ use crate::privacy::{
 };
 use crate::quarantine::HIDInputQuarantine;
 use crate::runtime_paths::{
-    ensure_private_dir, read_private_bytes, validate_mcp_output_path, write_private_bytes,
+    create_missing_private_dirs, ensure_private_dir, read_private_bytes, validate_mcp_output_path,
+    write_private_bytes,
 };
 use crate::selector::SelectorQuery;
 use crate::vlm::{
@@ -75,6 +76,39 @@ use agent_android_vision::{
 };
 
 impl AndroidClient {
+    /// Write a capture the caller did not name into its runtime subdirectory and drop the oldest
+    /// ones beyond the retention limits. A file there that no process recorded writing is the
+    /// user's: it is neither overwritten nor pruned.
+    fn write_capture(&self, kind: &CaptureKind, name: &str, bytes: &[u8]) -> CoreResult<PathBuf> {
+        // Keeps a concurrent call from dropping a name recorded here before its file exists.
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ensure_private_dir(&self.runtime_dir.join(kind.dir))?;
+        let mut listed = self.listed_captures()?;
+        let stem = name.strip_suffix(kind.suffix).unwrap_or(name);
+        let mut file = name.to_string();
+        let mut taken = 0u32;
+        let mut entry = format!("{}/{file}", kind.dir);
+        while dir.join(&file).symlink_metadata().is_ok() && !listed.contains(&entry) {
+            taken += 1;
+            file = format!("{stem}-{taken}{}", kind.suffix);
+            entry = format!("{}/{file}", kind.dir);
+        }
+        self.record_capture(&entry)?;
+        listed.insert(entry);
+        let path = dir.join(file);
+        write_private_bytes(&path, bytes)?;
+        prune_captures(
+            &dir,
+            kind,
+            &path,
+            |file| listed.contains(&format!("{}/{file}", kind.dir)),
+            MAX_CAPTURE_FILES,
+            MAX_CAPTURE_BYTES,
+        )?;
+        Ok(path)
+    }
+
     pub async fn devices(&self, include_mdns: bool) -> CoreResult<Value> {
         let devs = self.backend.list_devices().await?;
         let mut payload = json!({
@@ -1637,7 +1671,7 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let mut downloaded_ids: Vec<&'static str> = Vec::new();
         if allow_download {
-            ensure_private_dir(model_dir)?;
+            create_missing_private_dirs(model_dir)?;
             for spec in VISION_MODEL_MANIFEST {
                 if spec.url.is_empty() || spec.sha256.is_empty() {
                     continue;
@@ -2604,13 +2638,12 @@ impl AndroidClient {
 
         let saved_path = if !final_png.is_empty() {
             let path = match validated_out {
-                Some(p) => p,
-                None => {
-                    let dir = ensure_private_dir(&self.runtime_dir.join("observations"))?;
-                    dir.join(format!("{obs_id}.png"))
+                Some(p) => {
+                    write_private_bytes(&p, &final_png)?;
+                    p
                 }
+                None => self.write_capture(&OBSERVATIONS, &format!("{obs_id}.png"), &final_png)?,
             };
-            write_private_bytes(&path, &final_png)?;
             Some(path)
         } else {
             None
@@ -2688,7 +2721,9 @@ impl AndroidClient {
             ax_nodes: raw_ax_nodes,
             ime_bounds,
         });
-        // A fresh successful observation clears any `Outcome::Unknown` session taint.
+        // A fresh successful observation clears any `Outcome::Unknown` session taint. A HID
+        // quarantine still owed is saved first; while it cannot be, the taint stays too.
+        let _ = self.quarantine.settle();
         self.taint.clear_on_observe(&obs_id);
         self.journal.record_with_extras(
             "observe",
@@ -3572,9 +3607,8 @@ impl AndroidClient {
         let api_level = captured.api_level;
         let levels = analyze_pcm16(&pcm, fmt, DEFAULT_SILENCE_GATE_DB);
         let wav = encode_wav_pcm16(&pcm, fmt);
-        let dir = ensure_private_dir(&self.runtime_dir.join("audio"))?;
-        let wav_path = dir.join(format!("audio_{}.wav", Utc::now().timestamp_millis()));
-        write_private_bytes(&wav_path, &wav)?;
+        let wav_name = format!("audio_{}.wav", Utc::now().timestamp_millis());
+        let wav_path = self.write_capture(&AUDIO, &wav_name, &wav)?;
 
         let transcript = if transcribe {
             Some(transcribe_wav_file(
@@ -3887,6 +3921,67 @@ pub(super) fn is_sensitive_wireframe_element(el: &UiElement, raw_ax_nodes: &[AxN
     })
 }
 
+/// A runtime subdirectory of captures and the file names the tool gives them.
+struct CaptureKind {
+    dir: &'static str,
+    prefix: &'static str,
+    suffix: &'static str,
+}
+
+const OBSERVATIONS: CaptureKind = CaptureKind {
+    dir: "observations",
+    prefix: "obs_",
+    suffix: ".png",
+};
+const AUDIO: CaptureKind = CaptureKind {
+    dir: "audio",
+    prefix: "audio_",
+    suffix: ".wav",
+};
+const MAX_CAPTURE_FILES: usize = 20;
+const MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Delete the oldest `kind` files in `dir` that the program `wrote` beyond `max_files` /
+/// `max_bytes`. `newest` counts against both limits but is never deleted. Other files are left
+/// alone.
+fn prune_captures(
+    dir: &Path,
+    kind: &CaptureKind,
+    newest: &Path,
+    wrote: impl Fn(&str) -> bool,
+    max_files: usize,
+    max_bytes: u64,
+) -> CoreResult<()> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(kind.prefix) || !name.ends_with(kind.suffix) || !wrote(&name) {
+            continue;
+        }
+        // Another process sharing the runtime directory may prune the same file.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let path = entry.path();
+        let older = newest != path;
+        found.push((older, std::cmp::Reverse(meta.modified()?), path, meta.len()));
+    }
+    found.sort();
+    let mut bytes = 0u64;
+    for (index, (older, _, path, len)) in found.into_iter().enumerate() {
+        bytes = bytes.saturating_add(len);
+        if older && (index >= max_files || bytes > max_bytes) {
+            match std::fs::remove_file(&path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 const VISION_DOWNLOAD_MAX_REDIRECTS: usize = 5;
 
 async fn download_https_verified_to_file(
@@ -3933,7 +4028,7 @@ pub(super) async fn download_https_to_file_with_roots(
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if let Some(parent) = dest_path.parent() {
-        ensure_private_dir(parent)?;
+        create_missing_private_dirs(parent)?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(dest_path)
         && meta.file_type().is_symlink()
@@ -5088,5 +5183,53 @@ mod thumbnail_tests {
         let spec: crate::eval::TaskEvalSpec =
             serde_json::from_value(json!({ "assertions": [] })).unwrap();
         assert_eq!(spec.task_id, "inline");
+    }
+}
+
+#[cfg(test)]
+mod capture_file_tests {
+    use super::*;
+
+    #[test]
+    fn pruning_respects_the_byte_limit_and_only_touches_captures() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["obs_1_a.png", "obs_2_b.png", "obs_3_c.png", "notes.txt"] {
+            std::fs::write(tmp.path().join(name), [0u8; 100]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let newest = tmp.path().join("obs_3_c.png");
+        let exists = |name: &str| tmp.path().join(name).exists();
+
+        prune_captures(tmp.path(), &OBSERVATIONS, &newest, |_| true, 20, 250).unwrap();
+        assert!(!exists("obs_1_a.png"));
+        assert!(exists("obs_2_b.png") && exists("obs_3_c.png") && exists("notes.txt"));
+
+        // A capture larger than the byte limit is still returned to its caller.
+        prune_captures(tmp.path(), &OBSERVATIONS, &newest, |_| true, 20, 50).unwrap();
+        assert!(!exists("obs_2_b.png"));
+        assert!(exists("obs_3_c.png") && exists("notes.txt"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_download_keeps_the_mode_of_an_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("models");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        // Nothing listens on port 1: only what happens before the connect is exercised.
+        download_https_to_file_with_roots(
+            "https://127.0.0.1:1/model.onnx",
+            &dir.join("model.onnx"),
+            &"0".repeat(64),
+            RootCertStore::empty(),
+            1024,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o775);
     }
 }

@@ -6,7 +6,9 @@
 //! invocations and restarted daemons fail closed with `INPUT_QUARANTINED` (`EXIT_POLICY` = 3)
 //! until a human operator clears it from a non-agent terminal via [`HIDInputQuarantine::clear_operator_only`].
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::anti_self_approval::verify_current_process_not_agent_descendant_in_dir;
 use crate::error::{CoreError, CoreResult};
+use crate::journal::orphaned_dispatches;
 use crate::runtime_paths::{ensure_private_dir, read_private_bytes, write_private_bytes};
 
 const QUARANTINE_DIR_NAME: &str = "quarantine";
@@ -36,6 +39,8 @@ pub struct QuarantineRecord {
 #[derive(Debug, Clone)]
 pub struct HIDInputQuarantine {
     runtime_dir: PathBuf,
+    /// Serial hashes whose quarantine this process tried and failed to save.
+    unsaved: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     skip_lineage_check_for_test: bool,
 }
@@ -45,6 +50,7 @@ impl HIDInputQuarantine {
     pub fn new(runtime_dir: PathBuf) -> Self {
         Self {
             runtime_dir,
+            unsaved: Arc::default(),
             #[cfg(test)]
             skip_lineage_check_for_test: false,
         }
@@ -70,7 +76,10 @@ impl HIDInputQuarantine {
 
     /// Return the quarantine record file path for `serial`.
     pub fn record_path(&self, serial: &str) -> PathBuf {
-        let prefix = Self::serial_hash_prefix(serial);
+        self.path_for_hash(&Self::serial_hash_prefix(serial))
+    }
+
+    fn path_for_hash(&self, prefix: &str) -> PathBuf {
         self.runtime_dir
             .join(QUARANTINE_DIR_NAME)
             .join(format!("{prefix}.quarantine.json"))
@@ -89,8 +98,6 @@ impl HIDInputQuarantine {
         reason: &str,
         epoch: Option<u64>,
     ) -> CoreResult<QuarantineRecord> {
-        ensure_private_dir(&self.runtime_dir)?;
-        ensure_private_dir(&self.quarantine_dir())?;
         let record = QuarantineRecord {
             quarantined: true,
             serial_hash: Self::serial_hash_prefix(serial),
@@ -99,9 +106,82 @@ impl HIDInputQuarantine {
             tripped_at: Utc::now().to_rfc3339(),
             tripped_epoch: epoch,
         };
-        let bytes = serde_json::to_vec_pretty(&record)?;
-        write_private_bytes(&self.record_path(serial), &bytes)?;
-        Ok(record)
+        let saved = self.save(&record);
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+        match saved {
+            Ok(()) => {
+                unsaved.remove(&record.serial_hash);
+                Ok(record)
+            }
+            Err(err) => {
+                unsaved.insert(record.serial_hash);
+                Err(err)
+            }
+        }
+    }
+
+    /// Write `record` and read it back.
+    fn save(&self, record: &QuarantineRecord) -> CoreResult<()> {
+        ensure_private_dir(&self.runtime_dir)?;
+        ensure_private_dir(&self.quarantine_dir())?;
+        let path = self.path_for_hash(&record.serial_hash);
+        let bytes = serde_json::to_vec_pretty(record)?;
+        write_private_bytes(&path, &bytes)?;
+        if read_private_bytes(&path)? != Some(bytes) {
+            return Err(
+                std::io::Error::other("the quarantine record reads back differently").into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether this process failed to save the quarantine of `serial_hash`.
+    pub(crate) fn is_unsaved(&self, serial_hash: &str) -> bool {
+        let unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+        unsaved.contains(serial_hash)
+    }
+
+    /// Save the quarantine owed by each HID input whose outcome was never recorded, because it
+    /// could not be saved then or its sender went away, and mark the write-ahead record paid.
+    /// Returns what still cannot be saved.
+    pub(crate) fn settle(&self) -> CoreResult<Vec<QuarantineRecord>> {
+        let mut owed = Vec::new();
+        for path in orphaned_dispatches(&self.runtime_dir.join("taint.json"))? {
+            let note = match std::fs::read_to_string(&path) {
+                Ok(note) => note,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            // Empty: not a HID input, or paid.
+            if note.is_empty() {
+                continue;
+            }
+            // A torn note is from a sender that died before it sent anything.
+            if let Some((serial_hash, action)) = note
+                .split_once('\n')
+                .filter(|(hash, _)| hash.len() == SERIAL_HASH_PREFIX_HEX_LEN)
+            {
+                let record = QuarantineRecord {
+                    quarantined: true,
+                    serial_hash: serial_hash.to_string(),
+                    action: action.to_string(),
+                    reason: "HID input was sent and its outcome was never recorded".into(),
+                    tripped_at: Utc::now().to_rfc3339(),
+                    tripped_epoch: None,
+                };
+                if self.save(&record).is_err() {
+                    owed.push(record);
+                    continue;
+                }
+                let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+                unsaved.remove(serial_hash);
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)?;
+        }
+        Ok(owed)
     }
 
     /// Inspect persisted quarantine state for `serial`.
@@ -111,6 +191,14 @@ impl HIDInputQuarantine {
     pub fn status(&self, serial: &str) -> CoreResult<Option<QuarantineRecord>> {
         let path = self.record_path(serial);
         let serial_hash = Self::serial_hash_prefix(serial);
+        // What cannot be saved yet quarantines all the same.
+        if let Some(record) = self
+            .settle()?
+            .into_iter()
+            .find(|r| r.serial_hash == serial_hash)
+        {
+            return Ok(Some(record));
+        }
         match read_private_bytes(&path) {
             Ok(None) => Ok(None),
             Ok(Some(bytes)) => match serde_json::from_slice::<QuarantineRecord>(&bytes) {
@@ -177,6 +265,13 @@ impl HIDInputQuarantine {
             verify_current_process_not_agent_descendant_in_dir(None, Some(&self.runtime_dir))?;
         }
 
+        // Paid first, or it would quarantine the device again right after this.
+        if !self.settle()?.is_empty() {
+            return Err(CoreError::policy(
+                "INPUT_QUARANTINED",
+                "A quarantine cannot be saved yet; free disk space or fix the runtime directory, then clear it.",
+            ));
+        }
         let path = self.record_path(serial);
         remove_private_file(&path)
     }

@@ -1715,17 +1715,39 @@ mod tests {
         assert_eq!(stack_err.code(), "SCRIPT_ERROR");
     }
 
-    #[tokio::test]
-    async fn quickjs_exposes_fill_secret_and_control_lock() {
+    /// A device whose focused field is a password box bound to the `app_pin` alias (`948271`).
+    fn pin_screen_client(
+        runtime_dir: &std::path::Path,
+    ) -> (Arc<crate::MockAndroidBackend>, Arc<AndroidClient>) {
         use crate::secrets::InMemorySecretProvider;
 
-        let tmp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(InMemorySecretProvider::new());
         secrets.insert("app_pin", "948271").unwrap();
-        let client = Arc::new(
-            AndroidClient::mock(true, false, false, None, Some(tmp.path()))
-                .with_secret_provider(secrets),
+        secrets.bind("app_pin", &["com.android.settings"]).unwrap();
+        let mock = Arc::new(crate::MockAndroidBackend::new());
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy rotation="0"><node class="android.widget.EditText" package="com.android.settings" content-desc="Search settings" password="true" focused="true" clickable="true" enabled="true" bounds="[48,240][1032,360]" /></hierarchy>"#
+                .into(),
         );
+        let client = Arc::new(
+            AndroidClient::with_backend(
+                mock.clone(),
+                None,
+                true,
+                false,
+                false,
+                None,
+                runtime_dir.to_path_buf(),
+            )
+            .with_secret_provider(secrets),
+        );
+        (mock, client)
+    }
+
+    #[tokio::test]
+    async fn quickjs_exposes_fill_secret_and_control_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_mock, client) = pin_screen_client(tmp.path());
         let res = run_script(
             client,
             r#"
@@ -1736,7 +1758,9 @@ mod tests {
                 alias: "app_pin",
                 allow_any_non_sensitive: true,
                 selector: "Search settings",
-                observation_id: obs.observation_id
+                observation_id: obs.observation_id,
+                // Digits typed on a code screen need the user's approval.
+                confirm_risky: true
             });
             const rel = android.controlLock({ operation: "release" });
             ({
@@ -1762,8 +1786,36 @@ mod tests {
         assert_eq!(res.value["mine"], true);
         assert_eq!(res.value["sec_ok"], true);
         assert_eq!(res.value["sec_redacted"], true);
-        assert_eq!(res.value["sec_len"], 6);
+        assert_eq!(res.value["sec_len"], Value::Null);
         assert_eq!(res.value["rel_ok"], true);
+    }
+
+    #[tokio::test]
+    async fn quickjs_fill_secret_of_a_pin_on_a_code_screen_is_refused_without_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, client) = pin_screen_client(tmp.path());
+        let err = run_script(
+            client,
+            r#"
+            android.controlLock({ operation: "acquire", owner: "qjs-test", ttl: 60 });
+            const obs = android.observe({});
+            android.fillSecret({
+                alias: "app_pin",
+                allow_any_non_sensitive: true,
+                selector: "Search settings",
+                observation_id: obs.observation_id
+            });
+            "#
+            .into(),
+            ScriptRunOptions {
+                session_key: Some("qjs-secret-session".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("APPROVAL_REQUIRED"), "{err}");
+        assert!(mock.state.lock().unwrap().typed_text.is_empty());
     }
 
     #[tokio::test]

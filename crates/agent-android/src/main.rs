@@ -20,17 +20,15 @@ use agent_android_core::{
     FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions,
     Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SteeringQueue, TaskEvalSpec,
     WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
-    find_script, flow_report_to_junit, format_bench_summary_markdown,
+    check_latency_regression, claim_user_runtime_dir, compute_latency_stats, daemon_is_alive,
+    default_ipc_endpoint, ensure_private_dir, find_script, flow_report_to_junit, format_bench_summary_markdown,
     format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
-    parse_flow_file, register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir,
+    parse_flow_file, render_junit_xml, resolve_runtime_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_safety_bench, run_script, serve_ipc,
-    unregister_active_agent_pids_in_dir, write_private_bytes,
+    run_safety_bench, run_script, serve_ipc, write_private_bytes,
 };
 use agent_android_mcp::{
-    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
-    serve_http_mcp_with_options, validate_catalog,
+    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile, validate_catalog,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -578,7 +576,7 @@ enum Commands {
         #[arg(long)]
         control_epoch: Option<u64>,
     },
-    /// Type a stored secret (by alias) into a target field; the value is never printed, logged or journaled (--allow-control).
+    /// Type a stored secret (by alias) into a password field of a host-bound app; the value is never printed, logged or journaled (--allow-control).
     FillSecret {
         /// Secret alias resolved host-side by the configured secret provider.
         #[arg(long)]
@@ -589,7 +587,7 @@ enum Commands {
         /// Foreground package allowlist (exact name, or prefix ending with `.`); repeatable.
         #[arg(long = "allowed-package")]
         allowed_package: Vec<String>,
-        /// Permit any foreground package that is not financial / auth / keyguard / SystemUI.
+        /// Do not narrow the host binding by package (financial / auth / keyguard / SystemUI stay refused).
         #[arg(long)]
         allow_any_non_sensitive: bool,
         /// Target element ref (e.g. `@e3`).
@@ -1466,6 +1464,11 @@ async fn run_cli(mut cli: Cli) -> i32 {
         return finish_result("add-mcp", res, &cli);
     }
 
+    // Everything below may write state into the runtime directory.
+    if let Err(err) = claim_user_runtime_dir(cli.runtime_dir.as_deref()) {
+        return finish_result(cmd_name, Err(err), &cli);
+    }
+
     // `serve-mirror`: loopback-only live viewer; read-only unless the human passed --allow-control.
     if let Commands::ServeMirror {
         ref host,
@@ -1570,8 +1573,18 @@ async fn run_cli(mut cli: Cli) -> i32 {
                         ),
                     ))
                 } else {
-                    let client = build_client(&cli, &rt_dir);
-                    let _ = client.recover_orphaned_settings().await;
+                    // The default socket lives in the tool's runtime directory: keep that private.
+                    if ep.parent() == Some(rt_dir.as_path())
+                        && let Err(err) = ensure_private_dir(&rt_dir)
+                    {
+                        return finish_result("daemon", Err(err), &cli);
+                    }
+                    let mut client = new_client(&cli, &rt_dir);
+                    let session = match client.start_resident_session().await {
+                        Ok(session) => session,
+                        Err(err) => return finish_result("daemon", Err(err), &cli),
+                    };
+                    let client = Arc::new(client);
                     let disp: Arc<dyn RpcDispatcher> = client.clone();
                     let serve_res = if let Some(uid) = operator_uid {
                         #[cfg(unix)]
@@ -1594,14 +1607,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     } else {
                         serve_ipc(ep.clone(), disp).await
                     };
-                    if let Err(err) = serve_res {
-                        Err(err)
-                    } else {
-                        client.sleep_session().await;
-                        Ok(
-                            json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() }),
-                        )
+                    if let Err(err) = client.close_resident_session(session).await {
+                        eprintln!("agent-android daemon: cleanup on exit failed: {err}");
                     }
+                    serve_res.map(|()| {
+                        json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() })
+                    })
                 }
             }
             other => Err(CoreError::coded(
@@ -1651,7 +1662,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 return EXIT_FAILED;
             }
         };
-        let client = build_client(&cli, &rt_dir);
+        let mut client = new_client(&cli, &rt_dir);
+        let session = match client.start_resident_session().await {
+            Ok(session) => session,
+            Err(err) => return finish_result("mcp", Err(err), &cli),
+        };
+        let client = Arc::new(client);
         let filter: Option<Vec<String>> = tools.as_ref().map(|s| {
             s.split(',')
                 .map(|p| p.trim().to_string())
@@ -1668,35 +1684,18 @@ async fn run_cli(mut cli: Cli) -> i32 {
         } else {
             Some(default_ipc_endpoint(Some(&rt_dir)))
         };
-        let runtime_dir = client.runtime_dir().to_path_buf();
         let srv = Arc::new(
-            McpServer::new(client, tool_prefix.clone(), filter.as_deref(), profile)
-                .with_tool_profile(tool_profile)
-                .with_optional_daemon_endpoint(daemon_ep),
+            McpServer::new(
+                Arc::clone(&client),
+                tool_prefix.clone(),
+                filter.as_deref(),
+                profile,
+            )
+            .with_tool_profile(tool_profile)
+            .with_optional_daemon_endpoint(daemon_ep),
         );
-        struct ActiveAgentPidGuard {
-            runtime_dir: PathBuf,
-            pid: u32,
-        }
-        impl Drop for ActiveAgentPidGuard {
-            fn drop(&mut self) {
-                let _ = unregister_active_agent_pids_in_dir(&self.runtime_dir, &[self.pid]);
-            }
-        }
-        let pid = std::process::id();
-        let _pid_guard = ActiveAgentPidGuard {
-            runtime_dir: runtime_dir.clone(),
-            pid,
-        };
-        if let Err(err) = register_active_agent_pids_in_dir(&runtime_dir, pid) {
-            eprintln!("agent-android mcp: failed to register active agent PID: {err}");
-        }
-        let res = if http {
-            serve_http_mcp_with_options(srv, host, port, enable_oauth).await
-        } else {
-            srv.run_stdio().await.map_err(CoreError::Io)
-        };
-        return match res {
+        let http = http.then_some((host.as_str(), port, enable_oauth));
+        return match srv.serve_until_shutdown(session, http).await {
             Ok(()) => EXIT_OK,
             Err(err) => {
                 emit_output(
@@ -1884,28 +1883,24 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 };
                 return finish_result(cmd_name, res, &cli);
             }
-            if matches!(
-                &cli.command,
-                Commands::Record { action, .. } if action.eq_ignore_ascii_case("start")
-            ) || matches!(
-                &cli.command,
-                Commands::Logcat { action, .. } if action.eq_ignore_ascii_case("start")
-            ) {
-                let err = CoreError::with_hint(
-                    "DAEMON_REQUIRED",
-                    "`record/logcat start` requires a resident daemon process so capture stays alive between CLI invocations.",
-                    "Run `agent-android daemon start` first, or use the MCP server / AndroidClient API.",
-                );
-                emit_output(
-                    cmd_name,
-                    &err.to_json_envelope(),
-                    cli.pretty,
-                    cli.human,
-                    &cli.lang,
-                );
-                return EXIT_FAILED;
-            }
         }
+    }
+
+    // Past this point the command runs in this process, and a capture would die with it. Checked
+    // on every path that did not reach a daemon, including the explicit bypasses above.
+    if matches!(
+        &cli.command,
+        Commands::Record { action, .. } | Commands::Logcat { action, .. }
+            if action.trim().eq_ignore_ascii_case("start")
+    ) {
+        let err = enforce_cli_local_control(&cli).err().unwrap_or_else(|| {
+            CoreError::with_hint(
+                "DAEMON_REQUIRED",
+                "`record/logcat start` requires a resident daemon process so capture stays alive between CLI invocations.",
+                "Run `agent-android daemon start` first and drop anything that bypasses it (--no-daemon, --mock, --dry-run, --direct-adb, --strict-block, --lock-package, --approval-mode, or their environment variables), or use the MCP server / AndroidClient API.",
+            )
+        });
+        return finish_result(cmd_name, Err(err), &cli);
     }
 
     let client = build_client(&cli, &rt_dir);
@@ -3513,6 +3508,10 @@ fn display_power_action(
 }
 
 fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
+    Arc::new(new_client(cli, rt_dir))
+}
+
+fn new_client(cli: &Cli, rt_dir: &Path) -> AndroidClient {
     let client = if cli.mock {
         AndroidClient::mock(
             cli.allow_control,
@@ -3532,14 +3531,13 @@ fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
             cli.direct_adb,
         )
     };
-    let client = if let Some(ref raw_mode) = cli.approval_mode {
+    if let Some(ref raw_mode) = cli.approval_mode {
         client.with_approval_mode(agent_android_core::ApprovalPolicyMode::from_env_value(
             Some(raw_mode.as_str()),
         ))
     } else {
         client
-    };
-    Arc::new(client)
+    }
 }
 
 fn is_policy_error_code(code: &str) -> bool {

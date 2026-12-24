@@ -309,6 +309,7 @@ async fn c3_fill_secret_submit_can_be_approved() {
     for (confirm_risky, expected) in [(false, Some("APPROVAL_REQUIRED")), (true, None)] {
         let secrets = InMemorySecretProvider::new();
         secrets.insert("pw", "s3cr3t-value").unwrap();
+        secrets.bind("pw", &["com.example.shop"]).unwrap();
         let mut device = device(&body);
         device.client = device.client.with_secret_provider(Arc::new(secrets));
         device

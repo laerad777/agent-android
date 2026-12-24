@@ -30,7 +30,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::adb::{AdbClient, validate_remote_push_path};
+use crate::adb::{AdbClient, complete_png, validate_remote_push_path};
 use crate::audio::parse_secret_hex;
 use crate::ax::parse_helper_ax_dump;
 use crate::error::{ProtocolError, ProtocolResult};
@@ -183,9 +183,10 @@ impl Drop for HelperConn {
     }
 }
 
-/// Returns `true` for helper commands that depend on long-lived in-memory helper state
-/// (virtual displays, video/audio/input_fast streams, UHID devices, `release_all`, target UID)
-/// and therefore MUST NEVER fall back to `--once` (whose `finally` immediately tears down state).
+/// Returns `true` for helper commands that MUST NEVER fall back to `--once`: those that depend
+/// on long-lived in-memory helper state (virtual displays, video/audio/input_fast streams, UHID
+/// devices, `release_all`, target UID), which `--once` tears down in its `finally`, and those
+/// that carry text, which `--once` would put on the `adb` command line.
 pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -207,6 +208,11 @@ pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
             | "uhid_destroy"
             | "release_all"
             | "set_target_uid"
+            | "set_text"
+            | "set_text_ex"
+            | "set_text_at"
+            | "set_clipboard"
+            | "ime_paste"
     )
 }
 
@@ -1096,6 +1102,11 @@ impl HelperDexClient {
                     .and_then(Value::as_str)
                     .unwrap_or("vdisplay_capture failed"),
             ));
+        }
+        if let Some(b64) = resp.get("png_base64").and_then(Value::as_str) {
+            if let Ok(png) = B64.decode(b64) {
+                complete_png(&png)?;
+            }
         }
         Ok(resp)
     }
@@ -5174,6 +5185,41 @@ mod tests {
         client.close().await;
         srv.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn vdisplay_capture_rejects_incomplete_png() {
+        let mut raw = Vec::new();
+        for word in [2u32, 2, 1, 0] {
+            raw.extend_from_slice(&word.to_le_bytes());
+        }
+        raw.extend_from_slice(&[200u8; 16]);
+        let (png, _, _) = crate::decode_raw_screencap_to_png(&raw).unwrap();
+        let replies = [B64.encode(&png), B64.encode(&png[..png.len() - 12])];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            for b64 in replies {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let resp = serde_json::json!({ "ok": true, "png_base64": b64 });
+                let wire = format!("{resp}\n");
+                reader.get_mut().write_all(wire.as_bytes()).await.unwrap();
+            }
+        });
+        let client = HelperDexClient::connect_socket(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let t = Duration::from_secs(2);
+        let whole = client.vdisplay_capture(3, t).await.unwrap();
+        assert_eq!(whole["png_base64"], B64.encode(&png));
+        let err = client.vdisplay_capture(3, t).await.unwrap_err();
+        assert_eq!(err.code(), "SCREENCAP_TRUNCATED");
+        srv.await.unwrap();
+    }
+
     #[test]
     fn api_level_gates_cover_android_8_9_and_14_16() {
         // Android 8 (26), 8.1 (27), 9 (28), 10 (29): no API34 clearCache, no IME_ENTER.
