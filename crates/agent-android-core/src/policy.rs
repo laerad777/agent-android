@@ -200,6 +200,9 @@ fn match_risky_reading(trimmed: &str) -> Option<String> {
     if let Some(m) = ko_re.find(trimmed) {
         return Some(m.as_str().to_string());
     }
+    if let Some(caps) = other_language_re().captures(trimmed) {
+        return caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str().to_string());
+    }
     if let Some(m) = ko_exact_re.find(trimmed) {
         return Some(m.as_str().trim().to_string());
     }
@@ -207,6 +210,17 @@ fn match_risky_reading(trimmed: &str) -> Option<String> {
         return caps.get(1).map(|m| m.as_str().to_string());
     }
     None
+}
+
+/// Paying, buying and sending in other languages than Korean and English. Group 1 holds words
+/// that need their own boundaries, group 2 those of scripts written without spaces.
+fn other_language_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        crate::error::static_regex(
+            r"(?i)(?:^|[^\p{L}])(payer|bezahlen|zahlen|kaufen|senden|pagar|comprar|enviar|envoyer|acheter|paga|acquista|invia|betalen|оплатить|оплата|купить|отправить)(?:$|[^\p{L}])|(支付|付款|购买|購買|转账|轉賬|发送|發送|支払|購入|送金|振込|送信|注文を確定)",
+        )
+    })
 }
 
 /// Match irreversible destructive control labels (factory reset, wipe, delete account, erase all,
@@ -480,7 +494,7 @@ fn match_payment_button_reading(trimmed: &str) -> Option<String> {
     static PAY_RE: OnceLock<Regex> = OnceLock::new();
     let re = PAY_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:결제|송금|이체|출금|입금하기|충전하기|구매하기|주문하기|바로\s?구매|(?:^|[^A-Za-z0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|send\s+money|withdraw|purchase|buy\s+now|checkout|transfer)(?:$|[^A-Za-z0-9]))",
+            r"(?i)(?:결제|송금|이체|출금|입금하기|충전하기|구매하기|주문하기|바로\s?구매|支付|付款|支払|購入|送金|振込|转账|(?:^|[^\p{L}0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|send\s+money|withdraw|purchase|buy\s+now|checkout|transfer|payer|bezahlen|pagar|оплатить)(?:$|[^\p{L}0-9]))",
         )
     });
     re.find(trimmed).map(|m| m.as_str().trim().to_string())
