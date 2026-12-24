@@ -233,7 +233,7 @@ async fn one_approved_sensitive_call_presses_at_most_once() {
         .unwrap_err();
     assert_eq!(err.code(), "APPROVAL_REQUIRED");
     tick().await;
-    let err = device
+    let approved = device
         .client
         .act(&AndroidAction {
             action: "double_tap".into(),
@@ -242,10 +242,11 @@ async fn one_approved_sensitive_call_presses_at_most_once() {
             confirm_risky: true,
             ..Default::default()
         })
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "ACTION_GUARD_BLOCKED");
-    assert_eq!(sent(&device), 0);
+        .await;
+    assert!(approved.is_ok(), "{approved:?}");
+    let log = device.backend.state.lock().unwrap().action_log.clone();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["double_tap"], false);
 
     let device = device_showing("인증번호 입력", r#"text="확인""#);
     for action in ["press_key", "uhid_key"] {
@@ -262,7 +263,7 @@ async fn one_approved_sensitive_call_presses_at_most_once() {
             .unwrap_err();
         assert_eq!(err.code(), "APPROVAL_REQUIRED", "{action}");
         tick().await;
-        let err = device
+        let approved = device
             .client
             .act(&AndroidAction {
                 action: action.into(),
@@ -271,11 +272,12 @@ async fn one_approved_sensitive_call_presses_at_most_once() {
                 confirm_risky: true,
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "ACTION_GUARD_BLOCKED", "{action}");
+            .await;
+        assert!(approved.is_ok(), "{action}: {approved:?}");
+        let log = device.backend.state.lock().unwrap().action_log.clone();
+        assert_eq!(log.last().unwrap()["count"], 1, "{action}: {log:?}");
     }
-    assert_eq!(sent(&device), 0);
+    assert_eq!(sent(&device), 2);
 
     let device = device_showing("주문서", r#"text="결제하기""#);
     let step = |t_ms, action| TouchPlanStep {

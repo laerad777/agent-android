@@ -971,7 +971,9 @@ impl AndroidClient {
                     | crate::policy::RiskLevel::TakeOver
                     | crate::policy::RiskLevel::Block
             );
-        if sensitive_call && presses_sensitive_control_more_than_once(&act_name, req) {
+        let multi_press_call = presses_sensitive_control_more_than_once(&act_name, req);
+        // A touch plan spells out its whole gesture; a plan that presses twice is refused.
+        if sensitive_call && multi_press_call && act_name == "multi_touch" {
             let err = CoreError::policy(
                 "ACTION_GUARD_BLOCKED",
                 "One call can press a sensitive control only once. Look at the screen, then press it again in a call of its own.",
@@ -989,6 +991,8 @@ impl AndroidClient {
             );
             return Err(err);
         }
+        // Double taps and repeated keys keep their intent but run as one press on a sensitive control.
+        let single_press_only = sensitive_call && multi_press_call;
 
         if self.policy.dry_run {
             req_id_guard.commit(Outcome::NotSent);
@@ -1199,7 +1203,7 @@ impl AndroidClient {
                         "tap requires coordinates (x, y), ref, selector, or label.",
                     )
                 })?;
-                let double = act_name == "double_tap";
+                let double = act_name == "double_tap" && !single_press_only;
                 let hold = if act_name == "long_press" {
                     req.hold.unwrap_or(0.8)
                 } else {
@@ -1559,10 +1563,11 @@ impl AndroidClient {
                     CoreError::coded("INVALID_PARAMS", "uhid_key requires `key`.")
                 })?;
                 let stroke = resolve_key_spec(key)?;
+                let count = if single_press_only { 1 } else { req.count.unwrap_or(1) };
                 self.backend
                     .uhid_key(
                         &stroke,
-                        req.count.unwrap_or(1),
+                        count,
                         req.hold.unwrap_or(0.03),
                         req.display_id,
                         serial_opt,
@@ -1755,11 +1760,12 @@ impl AndroidClient {
                     CoreError::coded("INVALID_PARAMS", "press_key requires `key`.")
                 })?;
                 let stroke = resolve_key_spec(key)?;
+                let count = if single_press_only { 1 } else { req.count.unwrap_or(1) };
                 self.backend
                     .press_key(
                         &stroke,
                         serial_opt,
-                        req.count.unwrap_or(1),
+                        count,
                         req.hold.unwrap_or(0.03),
                         req.display_id,
                     )
