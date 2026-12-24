@@ -182,9 +182,10 @@ impl Drop for HelperConn {
     }
 }
 
-/// Returns `true` for helper commands that depend on long-lived in-memory helper state
-/// (virtual displays, video/audio/input_fast streams, UHID devices, `release_all`, target UID)
-/// and therefore MUST NEVER fall back to `--once` (whose `finally` immediately tears down state).
+/// Returns `true` for helper commands that MUST NEVER fall back to `--once`: those that depend
+/// on long-lived in-memory helper state (virtual displays, video/audio/input_fast streams, UHID
+/// devices, `release_all`, target UID), which `--once` tears down in its `finally`, and those
+/// that carry text, which `--once` would put on the `adb` command line.
 pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -206,6 +207,11 @@ pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
             | "uhid_destroy"
             | "release_all"
             | "set_target_uid"
+            | "set_text"
+            | "set_text_ex"
+            | "set_text_at"
+            | "set_clipboard"
+            | "ime_paste"
     )
 }
 
