@@ -2007,7 +2007,7 @@ async fn filled_secret(
                 "com.example.shop",
                 "EditText",
                 "",
-                r#"content-desc="Passcode" password="true" focused="true" clickable="true""#,
+                r#"content-desc="Entry box" password="true" focused="true" clickable="true""#,
                 240,
             )
         ));
@@ -2016,7 +2016,7 @@ async fn filled_secret(
     let req = FillSecretRequest {
         alias: "shop".into(),
         allow_any_non_sensitive: true,
-        selector: Some("Passcode".into()),
+        selector: Some("Entry box".into()),
         observation_id: observed["observation_id"].as_str().map(str::to_string),
         session_key: Some("sess".into()),
         ..Default::default()
@@ -2068,7 +2068,7 @@ fn after_fill(mock: &MockAndroidBackend, revealed: &str, note: &str, label: &str
             "com.example.shop",
             "EditText",
             revealed,
-            r#"content-desc="Passcode" clickable="true""#,
+            r#"content-desc="Entry box" clickable="true""#,
             240,
         ),
         ui_node(
