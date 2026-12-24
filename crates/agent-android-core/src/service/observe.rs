@@ -41,6 +41,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::*;
+use crate::backend::redact_telling_apart;
 use crate::bench::{
     eval_summary_to_junit, run_builtin_eval_corpus, run_safety_bench, safety_bench_to_junit,
 };
@@ -2466,12 +2467,12 @@ impl AndroidClient {
         let privacy_active = opts.privacy_redact.unwrap_or_else(privacy_mode_env_enabled);
         let mut privacy_masked_regions = 0usize;
         let mut final_png = capture.png_bytes.clone();
-        if privacy_active {
-            let mode_red = if opts.privacy_pseudonymize {
-                RedactionMode::Pseudonymized
-            } else {
-                RedactionMode::Irreversible
-            };
+        let redaction = privacy_active.then_some(if opts.privacy_pseudonymize {
+            RedactionMode::Pseudonymized
+        } else {
+            RedactionMode::Irreversible
+        });
+        if let Some(mode_red) = redaction {
             let mut flagged: Vec<BBox> = {
                 let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
                 let mut boxes = Vec::new();
@@ -2483,7 +2484,7 @@ impl AndroidClient {
                     ));
                 }
                 if !raw_ax_nodes.is_empty() {
-                    for b in redact_ax_nodes(&mut raw_ax_nodes, mode_red, Some(&mut *store)) {
+                    for b in redact_telling_apart(&mut raw_ax_nodes, mode_red, Some(&mut *store)) {
                         if !boxes.contains(&b) {
                             boxes.push(b);
                         }
@@ -2719,6 +2720,7 @@ impl AndroidClient {
             elements: elements.clone(),
             ax_nodes: raw_ax_nodes,
             ime_bounds,
+            redaction,
         });
         // A fresh successful observation clears any `Outcome::Unknown` session taint. A HID
         // quarantine still owed is saved first; while it cannot be, the taint stays too.

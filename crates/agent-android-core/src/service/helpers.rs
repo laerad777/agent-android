@@ -1,6 +1,7 @@
 //! Pure helper functions shared by `AndroidClient` submodules.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use agent_android_protocol::{
     AxBounds, AxNode, KEYCODE_BACK, KEYCODE_HOME, ScreenGeometry, resolve_button_keycode,
@@ -266,9 +267,36 @@ pub(super) fn has_empty_webview_shell(nodes: &[AxNode]) -> bool {
     })
 }
 
+/// Text that changes by itself while a screen stands still: clocks and playback positions, how long
+/// ago something was, and countdowns.
+static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:(?:오전|오후|上午|下午|午前|午後)\s*)?\b\d{1,2}(?::\d{2}){1,2}(?:\s*[ap]\.?m\b\.?)?",
+        r"|(?:\b(?:ends|expires|resets|starts)\s+in\s+)?(?:\d+\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|months?|y|years?)\b\.?\s*)+(?:ago|left|remaining)\b",
+        r"|\b(?:ends|expires|resets|starts)\s+in\s+(?:\d+\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b\s*)+",
+        r"|\b(?:hace|vor|il y a)\s+\d+\s*(?:s|seg|sek|min|h|std|segundos?|sekunden|secondes?|minutos?|minuten|minutes?|horas?|stunden?|heures?|días?|tagen?|jours?)\b",
+        r"|\bjust now\b|방금(?:\s*전)?|たった今|刚刚",
+        r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+(?:전|남음|남았\S*|후)",
+        r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+",
+        r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+(?:前|後|后)",
+    ))
+    .expect("ticking text regex")
+});
+
+/// A sum of money, or a number grouped like one.
+static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:[$€£¥₩₹₽₫₺฿]|\b(?:USD|EUR|KRW|JPY|GBP|CNY))\s*\d[\d.,]*|\d[\d.,]*\s*(?:(?:[천만억]\s*)?원|[$€£¥₩₹₽₫₺฿円元]|(?:USD|EUR|KRW|JPY|GBP|CNY|zł)\b)|\b\d{1,3}(?:,\d{3})+",
+    )
+    .expect("amount regex")
+});
+
+/// The text, content description and hidden-text digest of each node beside an element.
+type Row<'a> = Vec<(&'a str, &'a str, u64)>;
+
 /// What a node says about the line it stands on: the texts of the app drawn across the same
 /// height, which tell one "Open" of a list from the next.
-fn row_context<'a>(target: &AxNode, nodes: &'a [AxNode]) -> Vec<(&'a str, &'a str, u64)> {
+fn row_context<'a>(target: &AxNode, nodes: &'a [AxNode]) -> Row<'a> {
     let b = target.bounds;
     let mut context: Vec<_> = nodes
         .iter()
@@ -288,14 +316,148 @@ fn row_context<'a>(target: &AxNode, nodes: &'a [AxNode]) -> Vec<(&'a str, &'a st
     context
 }
 
-/// The node of `live` that is the element `el` of the observation `seen`, or `None` when that
-/// cannot be told. Its name has to read the same, hidden text included, and so has its row.
-/// Where several nodes read alike and their rows do not tell them apart, none may have moved.
+/// A row without what ticks in it.
+fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
+    let kept = |text: &str| {
+        let rest = TICKING_RE.replace_all(text, "");
+        if rest.chars().any(char::is_alphanumeric) {
+            rest.trim().to_string()
+        } else {
+            String::new()
+        }
+    };
+    let mut row: Vec<_> = row
+        .iter()
+        .map(|&(text, desc, hidden)| (kept(text), kept(desc), hidden))
+        .filter(|(text, desc, hidden)| !text.is_empty() || !desc.is_empty() || *hidden != 0)
+        .collect();
+    row.sort_unstable();
+    row
+}
+
+/// The sums of money on a row. Hidden text may be one, so its digest counts as one.
+fn amounts<'a>(row: &Row<'a>) -> (Vec<&'a str>, Vec<u64>) {
+    let mut sums: Vec<_> = row
+        .iter()
+        .flat_map(|&(text, desc, _)| [text, desc])
+        .flat_map(|text| AMOUNT_RE.find_iter(text).map(|m| m.as_str()))
+        .collect();
+    sums.sort_unstable();
+    sums.dedup();
+    let hidden = row.iter().map(|r| r.2).filter(|&h| h != 0).collect();
+    (sums, hidden)
+}
+
+/// Whether the node scrolls with a list, so that its place may be taken by the next entry.
+fn in_list(node: &AxNode, nodes: &[AxNode]) -> bool {
+    nodes.iter().any(|list| {
+        ((list.scrollable && !list.class_name.ends_with("ViewPager"))
+            || list.class_name.ends_with("RecyclerView")
+            || list.class_name.ends_with("ListView"))
+            && list.bounds != node.bounds
+            && list.bounds.contains(&node.bounds, 2)
+    })
+}
+
+/// Which child a node is, and of what. Dumps leave empty containers out, so the kind of the
+/// container is not always told.
+fn place_in_container<'a>(
+    node: &'a AxNode,
+    nodes: &'a [AxNode],
+) -> (&'a str, Option<(&'a str, &'a str)>) {
+    let Some((parent, child)) = node.index_path.rsplit_once('.') else {
+        return (&node.index_path, None);
+    };
+    let container = nodes
+        .iter()
+        .find(|n| n.index_path == parent && n.window_id == node.window_id)
+        .map(|n| (n.class_name.as_str(), n.resource_id.as_str()));
+    (child, container)
+}
+
+/// Why a ref cannot be followed to a node of the screen as it is now.
+#[derive(Debug)]
+pub(super) struct Stale {
+    pub cause: &'static str,
+    pub what: String,
+}
+
+fn quoted(text: &str) -> String {
+    let mut short: String = text.chars().take(40).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    format!("'{short}'")
+}
+
+/// What is on one side only, for an error.
+fn differences(before: &[&str], now: &[&str]) -> String {
+    let only = |these: &[&str], those: &[&str]| {
+        let texts: Vec<String> = these
+            .iter()
+            .filter(|t| !those.contains(t))
+            .take(3)
+            .map(|t| quoted(t))
+            .collect();
+        if texts.is_empty() {
+            "nothing".to_string()
+        } else {
+            texts.join(", ")
+        }
+    };
+    format!("{} -> {}", only(before, now), only(now, before))
+}
+
+fn row_changed<'a>(
+    name: &str,
+    before: impl IntoIterator<Item = (&'a str, &'a str)>,
+    now: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Stale {
+    fn said<'a>(row: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<&'a str> {
+        row.into_iter()
+            .map(|(text, desc)| match (text.is_empty(), desc.is_empty()) {
+                (false, _) => text,
+                (true, false) => desc,
+                (true, true) => "(hidden text)",
+            })
+            .collect()
+    }
+    let (before, now) = (said(before), said(now));
+    let changed =
+        if before.iter().all(|t| now.contains(t)) && now.iter().all(|t| before.contains(t)) {
+            "hidden text".to_string()
+        } else {
+            differences(&before, &now)
+        };
+    Stale {
+        cause: "row_changed",
+        what: format!("the text beside {name} changed: {changed}"),
+    }
+}
+
+fn pairs<'r, 'a: 'r>(
+    row: &'r [(&'a str, &'a str, u64)],
+) -> impl Iterator<Item = (&'a str, &'a str)> + 'r {
+    row.iter().map(|&(text, desc, _)| (text, desc))
+}
+
+fn owned_pairs(row: &[(String, String, u64)]) -> impl Iterator<Item = (&str, &str)> {
+    row.iter()
+        .map(|(text, desc, _)| (text.as_str(), desc.as_str()))
+}
+
+/// The node of `live` that is the element `el` of the observation `seen`. Its name has to read
+/// the same, hidden text included, and be in the same app and role.
+///
+/// The only element of its name has to be the same child of its container, beside the same sums
+/// of money, and in a list beside the same text. Several elements of one name are told apart by
+/// the text of their rows; where that does not tell, none of them may have moved. What ticks by
+/// itself is left out wherever the rest still tells.
 pub(super) fn find_matching_live_node(
     el: &UiElement,
     seen: &[AxNode],
     live: &[AxNode],
-) -> Option<usize> {
+) -> Result<usize, Stale> {
     let named = |n: &AxNode| {
         let rid_ok = match el.resource_id.as_deref() {
             Some(r) if !r.is_empty() => n.resource_id == r,
@@ -312,28 +474,106 @@ pub(super) fn find_matching_live_node(
         (b.x, b.y, b.width, b.height)
     };
     let here = (el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height);
-    let observed = seen.iter().find(|n| at(n) == here && named(n))?;
-    let alike = |n: &AxNode| named(n) && n.masked_identity == observed.masked_identity;
-    let row = row_context(observed, seen);
-    let mut same_row = live
+    let name = quoted(&el.label);
+    let gone = || Stale {
+        cause: "element_disappeared",
+        what: format!(
+            "no {} named {name} of that app is on the screen now",
+            el.role
+        ),
+    };
+    let observed = seen
         .iter()
-        .enumerate()
-        .filter(|(_, n)| alike(n) && row_context(n, live) == row);
-    let first = same_row.next()?;
-    let one = same_row.next().is_none();
+        .find(|n| at(n) == here && named(n))
+        .ok_or_else(gone)?;
+    let alike = |n: &AxNode| named(n) && n.masked_identity == observed.masked_identity;
+    let Some(found) = live.iter().position(alike) else {
+        return Err(if live.iter().any(named) {
+            Stale {
+                cause: "element_changed",
+                what: format!("the hidden text of {name} changed"),
+            }
+        } else {
+            gone()
+        });
+    };
+    let row = row_context(observed, seen);
     let count = |nodes: &[AxNode]| nodes.iter().filter(|n| named(n)).count();
-    if one && (!row.is_empty() || (count(seen) == 1 && count(live) == 1)) {
-        return Some(first.0);
+    if count(seen) == 1 && count(live) == 1 {
+        let node = &live[found];
+        if place_in_container(node, live) != place_in_container(observed, seen) {
+            return Err(Stale {
+                cause: "element_moved",
+                what: format!("{name} is at another place inside its container"),
+            });
+        }
+        let now = row_context(node, live);
+        if in_list(observed, seen) || in_list(node, live) {
+            let (before, now) = (lasting(&row), lasting(&now));
+            if before != now {
+                return Err(row_changed(&name, owned_pairs(&before), owned_pairs(&now)));
+            }
+        } else {
+            let (before, now) = (amounts(&row), amounts(&now));
+            if before != now {
+                return Err(Stale {
+                    cause: "row_changed",
+                    what: format!(
+                        "the amount beside {name} changed: {}",
+                        differences(&before.0, &now.0)
+                    ),
+                });
+            }
+        }
+        return Ok(found);
+    }
+    // Rows that differ only by what ticks are told apart by it.
+    let steady = lasting(&row);
+    let tells = !steady.is_empty()
+        && seen
+            .iter()
+            .filter(|n| alike(n) && lasting(&row_context(n, seen)) == steady)
+            .count()
+            == 1;
+    let same = |n: &AxNode| {
+        let now = row_context(n, live);
+        if tells {
+            lasting(&now) == steady
+        } else {
+            now == row
+        }
+    };
+    let mut same_row = live.iter().enumerate().filter(|(_, n)| alike(n) && same(n));
+    let Some((first, _)) = same_row.next() else {
+        // Said against the one nearest to where the element was.
+        let nearest = live
+            .iter()
+            .filter(|n| alike(n))
+            .min_by_key(|n| n.bounds.y.abs_diff(here.1))
+            .map(|n| row_context(n, live))
+            .unwrap_or_default();
+        return Err(row_changed(&name, pairs(&row), pairs(&nearest)));
+    };
+    if same_row.next().is_none() && !row.is_empty() {
+        return Ok(first);
     }
     let places = |nodes: &[AxNode]| {
         let mut places: Vec<_> = nodes.iter().filter(|n| named(n)).map(at).collect();
         places.sort_unstable();
         places
     };
+    let ambiguous = || Stale {
+        cause: "ambiguous",
+        what: format!(
+            "several elements are named {name}, the text beside them does not tell them apart, and they moved"
+        ),
+    };
     if places(seen) != places(live) {
-        return None;
+        return Err(ambiguous());
     }
-    live.iter().position(|n| alike(n) && at(n) == here)
+    live.iter()
+        .position(|n| alike(n) && at(n) == here)
+        .ok_or_else(ambiguous)
 }
 
 /// P1-CO-03: Occlusion-aware tap point calculation. If `(cx, cy)` of `nodes[target_idx]` is

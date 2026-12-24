@@ -48,7 +48,7 @@ use crate::estop::EstopController;
 use crate::eval::Postcondition;
 use crate::journal::{Dispatch, ExecutionJournal, TaintTracker};
 use crate::policy::ControlPolicy;
-use crate::privacy::PseudonymStore;
+use crate::privacy::{PseudonymStore, RedactionMode};
 use crate::quarantine::HIDInputQuarantine;
 use crate::runtime_paths::{create_missing_private_dirs, resolve_runtime_dir};
 use crate::secrets::{CompositeSecretProvider, SecretProvider};
@@ -470,6 +470,8 @@ struct CachedObservation {
     elements: Vec<UiElement>,
     ax_nodes: Vec<AxNode>,
     ime_bounds: Option<AxBounds>,
+    /// How `elements` and `ax_nodes` were redacted, to read a later screen the same way.
+    redaction: Option<RedactionMode>,
 }
 
 /// Monotonic cross-snapshot `@eN` ref stabilizer: preserves `@eN` across observations for

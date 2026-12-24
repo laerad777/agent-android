@@ -46,6 +46,7 @@ use crate::eval::{DeviceFileProbe, validate_content_provider_uri, validate_devic
 use crate::policy::{
     is_high_severity_payment_or_irreversible, match_financial_action_label, match_risky_label,
 };
+use crate::privacy::{PseudonymStore, RedactionMode, redact_ax_nodes};
 use crate::secrets::ZeroizingSecret;
 use crate::service::recorded_secret_fields;
 
@@ -151,6 +152,25 @@ fn masked_identity(node: &AxNode) -> u64 {
     // What is typed into a field changes and does not say which field it is.
     let value = (!is_entry(node)).then_some((&node.text, &node.label));
     IDENTITY_KEY.hash_one((value, &node.content_desc, &node.hint)) | 1
+}
+
+/// [`redact_ax_nodes`], keeping nodes whose text it changed apart by what they said, as masking
+/// a secret does: two addresses that both read as `<EMAIL>` are not the same row.
+pub(crate) fn redact_telling_apart(
+    nodes: &mut [AxNode],
+    mode: RedactionMode,
+    store: Option<&mut PseudonymStore>,
+) -> Vec<BBox> {
+    let said: Vec<u64> = nodes.iter().map(masked_identity).collect();
+    let flagged = redact_ax_nodes(nodes, mode, store);
+    for (node, said) in nodes.iter_mut().zip(said) {
+        if node.masked_identity == 0 && masked_identity(node) != said {
+            node.masked_identity = said;
+            // Hidden for output only: the press gate judges the node as before.
+            node.masked_on_sensitive = true;
+        }
+    }
+    flagged
 }
 
 /// The strings that show what is in an entry field, as opposed to the app's name for it.

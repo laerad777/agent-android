@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, FillSecretRequest, FlowRunOptions, InMemorySecretProvider,
-    MockAndroidBackend, ObserveOptions, RpcDispatcher, ScriptRunOptions, execute_flow,
-    parse_flow_str, run_script,
+    AndroidAction, AndroidClient, CoreError, FillSecretRequest, FlowRunOptions,
+    InMemorySecretProvider, MockAndroidBackend, ObserveOptions, RpcDispatcher, ScriptRunOptions,
+    execute_flow, parse_flow_str, run_script,
 };
 use agent_android_protocol::InputFastEvent;
 use serde_json::{Value, json};
@@ -664,4 +664,199 @@ async fn one_batch_presses_one_button_under_a_filled_password_field() {
         .unwrap();
     assert_eq!(result["halted_reason"], "ACTION_GUARD_BLOCKED", "{result}");
     assert_eq!(device.presses(), before + 1);
+}
+
+/// A tap by ref that needs no approval of its own, after a fresh look.
+fn follow(element_ref: &str) -> Value {
+    json!({"action": "tap", "ref": element_ref, "display_id": 0})
+}
+
+fn list(entries: &str) -> String {
+    format!(
+        r#"<node class="androidx.recyclerview.widget.RecyclerView" package="{APP}" scrollable="true" bounds="[0,250][1080,2200]">{entries}</node>"#
+    )
+}
+
+/// Observe `before`, tap the `nth` element named `label` once the screen reads `after`.
+async fn ref_across(
+    before: &str,
+    after: &str,
+    label: &str,
+    nth: usize,
+) -> Result<Value, CoreError> {
+    let device = Device::new();
+    device.show(before);
+    let element = reference(&device.observe().await, label, nth);
+    device.show(after);
+    let action: AndroidAction = serde_json::from_value(follow(&element)).unwrap();
+    let result = device.client.act(&action).await;
+    assert_eq!(device.presses(), usize::from(result.is_ok()));
+    result
+}
+
+/// F2: what ticks or retitles itself beside the only element of a name does not make it stale.
+#[tokio::test]
+async fn a_ref_stays_good_while_the_screen_around_it_moves_on() {
+    let back = button("Back", [0, 60, 200, 160]);
+    let title = |said: &str| {
+        node(
+            "TextView",
+            &format!(r#"text="{said}""#),
+            [220, 60, 900, 160],
+        )
+    };
+    let row = |said: &str, name: &str| text(said, 900) + &button(name, [760, 900, 1040, 1000]);
+    let card = |left: &str| {
+        format!(
+            r#"<node class="android.widget.Button" package="{APP}" clickable="true" content-desc="Flash sale" bounds="[40,900][1040,1200]">{}</node>"#,
+            node(
+                "TextView",
+                &format!(r#"text="{left}""#),
+                [60, 920, 700, 1000]
+            )
+        )
+    };
+    let cases = [
+        (
+            "clock",
+            back.clone() + &title("9:41"),
+            back.clone() + &title("9:42"),
+            "Back",
+        ),
+        (
+            "typing",
+            back.clone() + &title("Mina"),
+            back.clone() + &title("Mina is typing..."),
+            "Back",
+        ),
+        (
+            "age",
+            row("1 min ago", "Reply"),
+            row("2 min ago", "Reply"),
+            "Reply",
+        ),
+        (
+            "age in a list",
+            list(&row("Kim · 1분 전", "Reply")),
+            list(&row("Kim · 2분 전", "Reply")),
+            "Reply",
+        ),
+        (
+            "playback",
+            list(&row("0:12 / 4:10", "Play")),
+            list(&row("0:13 / 4:10", "Play")),
+            "Play",
+        ),
+        (
+            "countdown",
+            list(&card("00:59 left")),
+            list(&card("00:58 left")),
+            "Flash sale",
+        ),
+    ];
+    for (case, before, after, label) in cases {
+        let result = ref_across(&before, &after, label, 0).await;
+        assert!(result.is_ok(), "{case}: {result:?}");
+    }
+}
+
+/// F2: rows of one name, told apart by who they are about, while their ages tick.
+#[tokio::test]
+async fn a_ref_keeps_its_row_of_a_list_while_the_ages_tick() {
+    let row = |who: &str, y: i32| text(who, y) + &button("Reply", [760, y, 1040, y + 90]);
+    let before = list(&(row("Kim · 1 min ago", 300) + &row("Park · 2 min ago", 400)));
+    let after = list(&(row("Kim · 2 min ago", 300) + &row("Park · 3 min ago", 400)));
+    let result = ref_across(&before, &after, "Reply", 1).await;
+    assert!(result.is_ok(), "{result:?}");
+    // Rows that differ by nothing but their time are still told apart by it.
+    let before = list(&(row("07:00", 300) + &row("08:00", 400)));
+    let after = list(&(row("08:00", 300) + &row("09:00", 400)));
+    let err = ref_across(&before, &after, "Reply", 0).await.unwrap_err();
+    assert_eq!(err.code(), "STALE_REF");
+}
+
+/// F2: the only button of its name still goes stale once its row is about another person or
+/// amount, and the error says what changed and what else works.
+#[tokio::test]
+async fn a_ref_is_stale_once_its_row_is_about_someone_else_or_another_sum() {
+    let row = |said: &str| text(said, 900) + &button("Accept", [760, 900, 1040, 1000]);
+    for (before, after, gone, new) in [
+        (list(&row("Kim")), list(&row("Park")), "Kim", "Park"),
+        (
+            row("Total ₩12,000"),
+            row("Total ₩99,000"),
+            "₩12,000",
+            "₩99,000",
+        ),
+    ] {
+        let err = ref_across(&before, &after, "Accept", 0).await.unwrap_err();
+        let envelope = err.to_json_envelope().to_string();
+        assert_eq!(err.code(), "STALE_REF", "{envelope}");
+        for said in [gone, new, "row_changed", "--selector"] {
+            assert!(envelope.contains(said), "{said}: {envelope}");
+        }
+        assert!(!envelope.contains("no longer present"), "{envelope}");
+    }
+}
+
+/// F3: with privacy redaction an unchanged row is still the same row, and another address is not.
+#[tokio::test]
+async fn a_ref_from_a_redacted_observation_compares_redacted_with_redacted() {
+    let row = |who: &str, y: i32| text(who, y) + &button("Open", [760, y, 1040, y + 90]);
+    let own_name = |who: &str| button(who, WIDE);
+    for (before, after, pressed) in [
+        (
+            row("jane@example.com", 900),
+            row("jane@example.com", 900),
+            true,
+        ),
+        (
+            own_name("jane@example.com"),
+            own_name("jane@example.com"),
+            true,
+        ),
+        (
+            row("jane@example.com", 900),
+            row("bob@example.com", 900),
+            false,
+        ),
+        (
+            own_name("jane@example.com"),
+            own_name("bob@example.com"),
+            false,
+        ),
+        (
+            list(&(row("jane@example.com", 300) + &row("bob@example.com", 400))),
+            list(&row("bob@example.com", 300)),
+            false,
+        ),
+    ] {
+        let device = Device::new();
+        device.show(&before);
+        let options = ObserveOptions {
+            elements_mode: Some("ax".into()),
+            privacy_redact: Some(true),
+            ..Default::default()
+        };
+        let observed = device.client.observe(&options).await.unwrap().0;
+        assert!(!observed.to_string().contains("example.com"), "{observed}");
+        let element = observed["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["role"] == "button")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        device.show(&after);
+        let action: AndroidAction = serde_json::from_value(follow(&element)).unwrap();
+        let result = device.client.act(&action).await;
+        assert_eq!(result.is_ok(), pressed, "{after}: {result:?}");
+        if let Err(err) = result {
+            let envelope = err.to_json_envelope().to_string();
+            assert_eq!(err.code(), "STALE_REF", "{envelope}");
+            assert!(!envelope.contains("example.com"), "{envelope}");
+        }
+    }
 }

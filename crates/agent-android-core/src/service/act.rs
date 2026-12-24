@@ -1,5 +1,6 @@
 //! Mutating touch, text, gesture, and secret-injection actions plus batch execution.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,7 +15,8 @@ use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::backend::{
-    MASKED_STATE, SecretField, is_valid_android_component, resolve_app_alias, short_secret_shape,
+    MASKED_STATE, SecretField, is_valid_android_component, redact_telling_apart, resolve_app_alias,
+    short_secret_shape,
 };
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::{Dispatch, JournalRecordExtras};
@@ -36,7 +38,30 @@ use crate::selector::SelectorQuery;
 use crate::state_journal::zen_mode_to_dnd_name;
 use agent_android_protocol::DeviceStatus;
 
+/// A ref being acted on: as given, its element, and the screen it was observed on.
+type PinnedRef<'a> = (
+    &'a str,
+    agent_android_vision::UiElement,
+    Vec<AxNode>,
+    Option<RedactionMode>,
+);
+
 impl AndroidClient {
+    /// `live`, redacted as the observation it is compared with was.
+    fn as_observed<'a>(
+        &self,
+        live: &'a [AxNode],
+        redaction: Option<RedactionMode>,
+    ) -> Cow<'a, [AxNode]> {
+        let Some(mode) = redaction else {
+            return Cow::Borrowed(live);
+        };
+        let mut nodes = live.to_vec();
+        let mut store = self.pseudonyms.lock().unwrap_or_else(|e| e.into_inner());
+        redact_telling_apart(&mut nodes, mode, Some(&mut *store));
+        Cow::Owned(nodes)
+    }
+
     pub(super) fn enforce_control_enabled_and_not_paused(&self, action: &str) -> CoreResult<()> {
         if !self.policy.allow_control {
             return Err(CoreError::policy(
@@ -392,8 +417,8 @@ impl AndroidClient {
         let mut resolved_ime_bounds: Option<AxBounds> = None;
         let mut target_from_raw_coords = false;
         let mut screen_unreadable: Option<String> = None;
-        let mut pinned_el_for_banner_recheck: Option<(&str, agent_android_vision::UiElement)> =
-            None;
+        // The ref, its element, and the screen it was observed on, for another look.
+        let mut pinned_el_for_banner_recheck: Option<PinnedRef> = None;
         let mut multi_touch_points: Vec<(i32, i32)> = Vec::new();
 
         if matches!(
@@ -404,7 +429,7 @@ impl AndroidClient {
                 // Support generation-pinned refs (`@e3-s2` -> base `@e3`, pinned gen `2`)
                 // as well as plain `@e3`, failing closed on stale pinned generations!
                 let (base_ref, pinned_gen) = parse_generation_pinned_ref(raw_ref);
-                let (found, cached_nodes, actual_gen, obs_takeover_gen, cached_ime) = {
+                let (found, cached_nodes, actual_gen, obs_takeover_gen, cached_ime, redaction) = {
                     let guard = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
                     let actual_gen = guard.as_ref().map(|o| o.refs_generation);
                     let obs_takeover_gen = guard.as_ref().map(|o| o.takeover_gen);
@@ -419,7 +444,8 @@ impl AndroidClient {
                         .map(|o| o.ax_nodes.clone())
                         .unwrap_or_default();
                     let ime = guard.as_ref().and_then(|o| o.ime_bounds);
-                    (found, nodes, actual_gen, obs_takeover_gen, ime)
+                    let redaction = guard.as_ref().and_then(|o| o.redaction);
+                    (found, nodes, actual_gen, obs_takeover_gen, ime, redaction)
                 };
                 if let Some(tg) = obs_takeover_gen {
                     self.takeover_guard.validate_observation_generation(tg)?;
@@ -469,6 +495,7 @@ impl AndroidClient {
                                 raw_ref,
                                 &el,
                                 &cached_nodes,
+                                &self.as_observed(&live_ax.nodes, redaction),
                                 &live_ax.nodes,
                             )?;
                             resolved_xy = Some(live_pt);
@@ -482,19 +509,20 @@ impl AndroidClient {
                         }
                     }
                 } else {
-                    if let Some(idx) = find_matching_live_node(&el, &cached_nodes, &cached_nodes) {
+                    if let Ok(idx) = find_matching_live_node(&el, &cached_nodes, &cached_nodes) {
                         resolved_xy = Some(pick_unoccluded_tap_point(&cached_nodes, idx));
                         resolved_target_idx = Some(idx);
                     } else {
                         resolved_xy = Some(el.center);
                     }
-                    resolved_ax_nodes = cached_nodes;
+                    resolved_ax_nodes = cached_nodes.clone();
                     resolved_ime_bounds = cached_ime;
                 }
                 if resolved_label.is_none() {
                     resolved_label = Some(el.label.clone());
                 }
-                pinned_el_for_banner_recheck = Some((raw_ref.as_str(), el));
+                pinned_el_for_banner_recheck =
+                    Some((raw_ref.as_str(), el, cached_nodes, redaction));
             } else if let Some(ref sel_val) = req.selector {
                 let q = SelectorQuery::parse_value(sel_val)?;
                 let (ax, _) = self
@@ -1241,7 +1269,7 @@ impl AndroidClient {
             }
         }
         if banner_dismissed {
-            if let Some((raw_ref, ref el)) = pinned_el_for_banner_recheck {
+            if let Some((raw_ref, ref el, ref seen, redaction)) = pinned_el_for_banner_recheck {
                 let (live_ax, _) = self
                     .backend
                     .dump_ax_tree(
@@ -1255,8 +1283,9 @@ impl AndroidClient {
                     .map_err(|err| unread_target(raw_ref, &err, &act_name, effective_confirm))?;
                 resolved_ime_bounds = live_ax.ime_bounds;
                 // Closing a banner moves the page, so the element may be anywhere on it now.
-                let live_idx = find_matching_live_node(el, &resolved_ax_nodes, &live_ax.nodes)
-                    .ok_or_else(|| gone_ref(raw_ref))?;
+                let live_idx =
+                    find_matching_live_node(el, seen, &self.as_observed(&live_ax.nodes, redaction))
+                        .map_err(|stale| gone_ref(raw_ref, stale))?;
                 resolved_xy = Some(pick_unoccluded_tap_point(&live_ax.nodes, live_idx));
                 resolved_target_idx = Some(live_idx);
                 resolved_ax_nodes = live_ax.nodes;
@@ -1306,10 +1335,16 @@ impl AndroidClient {
                 }
                 {
                     resolved_ime_bounds = ax2.ime_bounds;
-                    let re_idx = if let Some((raw_ref, ref el)) = pinned_el_for_banner_recheck {
+                    let re_idx = if let Some((raw_ref, ref el, ref seen, redaction)) =
+                        pinned_el_for_banner_recheck
+                    {
                         Some(
-                            find_matching_live_node(el, &resolved_ax_nodes, &ax2.nodes)
-                                .ok_or_else(|| gone_ref(raw_ref))?,
+                            find_matching_live_node(
+                                el,
+                                seen,
+                                &self.as_observed(&ax2.nodes, redaction),
+                            )
+                            .map_err(|stale| gone_ref(raw_ref, stale))?,
                         )
                     } else if let Some(ref sel_val) = req.selector {
                         SelectorQuery::parse_value(sel_val).ok().and_then(|q| {
@@ -3257,12 +3292,15 @@ fn sanitized_audit_params(req: &AndroidAction) -> Value {
     val
 }
 
-fn gone_ref(raw_ref: &str) -> CoreError {
+fn gone_ref(raw_ref: &str, stale: Stale) -> CoreError {
     CoreError::with_details(
         "STALE_REF",
-        format!("Element ref '{raw_ref}' is no longer present in live AX tree; re-observe first."),
-        Some("Call `observe` again before retrying.".into()),
-        json!({ "stale_cause": "element_disappeared", "ref": raw_ref }),
+        format!("Element ref '{raw_ref}' was not pressed: {}.", stale.what),
+        Some(
+            "Call `observe` again for a new ref. Where that text keeps changing, name the target with --selector, --label or a point (x, y): those are matched on the screen as it is when pressed."
+                .into(),
+        ),
+        json!({ "stale_cause": stale.cause, "ref": raw_ref }),
     )
 }
 
@@ -3289,10 +3327,12 @@ fn resolve_live_ref_match(
     raw_ref: &str,
     el: &agent_android_vision::UiElement,
     seen_nodes: &[AxNode],
+    // `live_nodes` as the observation would have shown them.
+    now_nodes: &[AxNode],
     live_nodes: &[AxNode],
 ) -> CoreResult<((i32, i32), usize)> {
-    let live_idx =
-        find_matching_live_node(el, seen_nodes, live_nodes).ok_or_else(|| gone_ref(raw_ref))?;
+    let live_idx = find_matching_live_node(el, seen_nodes, now_nodes)
+        .map_err(|stale| gone_ref(raw_ref, stale))?;
     let live_pt = pick_unoccluded_tap_point(live_nodes, live_idx);
     let dx = (live_pt.0 - el.center.0).abs();
     let dy = (live_pt.1 - el.center.1).abs();
@@ -3904,7 +3944,14 @@ mod security_tests {
             bounds: AxBounds::new(el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height),
             ..Default::default()
         };
-        let err = resolve_live_ref_match("@e1", &el, &[seen], &[other_node]).unwrap_err();
+        let err = resolve_live_ref_match(
+            "@e1",
+            &el,
+            &[seen],
+            std::slice::from_ref(&other_node),
+            std::slice::from_ref(&other_node),
+        )
+        .unwrap_err();
         assert_eq!(err.code(), "STALE_REF");
         assert_eq!(
             err.to_json_envelope()["details"]["stale_cause"],
