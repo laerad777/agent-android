@@ -202,7 +202,10 @@ fn match_risky_reading(trimmed: &str) -> Option<String> {
         return Some(m.as_str().to_string());
     }
     if let Some(caps) = other_language_re().captures(trimmed) {
-        return caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str().to_string());
+        return caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str().to_string());
     }
     if let Some(m) = ko_exact_re.find(trimmed) {
         return Some(m.as_str().trim().to_string());
@@ -219,7 +222,7 @@ fn other_language_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:^|[^\p{L}])(payer|bezahlen|zahlen|kaufen|senden|pagar|comprar|enviar|envoyer|acheter|paga|acquista|invia|betalen|оплатить|оплата|купить|отправить)(?:$|[^\p{L}])|(支付|付款|购买|購買|转账|轉賬|发送|發送|支払|購入|送金|振込|送信|注文を確定)",
+            r"(?i)(?:^|[^\p{L}])(payer|bezahlen|kaufen|senden|pagar|comprar|enviar|envoyer|acheter|paga|acquista|invia|betalen|оплатить|оплата|купить|отправить)(?:$|[^\p{L}])|(支付|付款|购买|購買|转账|轉賬|发送|發送|支払|購入|送金|振込|送信|注文を確定)",
         )
     })
 }

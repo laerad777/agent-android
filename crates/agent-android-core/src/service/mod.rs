@@ -1020,12 +1020,19 @@ impl AndroidClient {
         if self.is_mock() {
             return crate::backend::MOCK_DEVICE_SERIAL.to_string();
         }
-        let resolved = self.resolved_serial.lock().unwrap_or_else(|e| e.into_inner());
-        resolved.clone().unwrap_or_else(|| UNKNOWN_SERIAL.to_string())
+        let resolved = self
+            .resolved_serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        resolved
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_SERIAL.to_string())
     }
 
     fn named_serial<'a>(&'a self, serial: Option<&'a str>) -> Option<&'a str> {
-        self.eff_serial(serial).map(str::trim).filter(|s| !s.is_empty())
+        self.eff_serial(serial)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     /// Ask which device a call without a serial reaches, so that its quarantine is looked up and
@@ -1035,7 +1042,10 @@ impl AndroidClient {
             return;
         }
         let found = self.backend.resolve_serial(None).await.ok();
-        *self.resolved_serial.lock().unwrap_or_else(|e| e.into_inner()) = found;
+        *self
+            .resolved_serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = found;
     }
 
     /// Fail closed when the device is unknown and any device is quarantined: it may be that one.

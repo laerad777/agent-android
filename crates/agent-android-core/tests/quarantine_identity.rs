@@ -42,8 +42,7 @@ fn quarantine(dir: &TempDir, serial: &str) {
 }
 
 async fn press(client: &AndroidClient) -> String {
-    let tap: AndroidAction =
-        serde_json::from_value(serde_json::json!({"action": "back"})).unwrap();
+    let tap: AndroidAction = serde_json::from_value(serde_json::json!({"action": "back"})).unwrap();
     match client.act(&tap).await {
         Ok(_) => "sent".into(),
         Err(err) => err.code().to_string(),

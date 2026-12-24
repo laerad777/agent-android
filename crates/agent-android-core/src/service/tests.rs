@@ -6121,7 +6121,10 @@ async fn a_cleared_quarantine_is_audited_and_announced() {
         std::time::Instant::now(),
         &Err(CoreError::unknown("TIMEOUT", "HID write timed out")),
     );
-    assert_eq!(client.quarantine_clear_local(None).unwrap()["cleared"], true);
+    assert_eq!(
+        client.quarantine_clear_local(None).unwrap()["cleared"],
+        true
+    );
     let notices = client.steering_peek().unwrap().to_string();
     assert!(notices.contains("quarantine_clear"), "{notices}");
     let audit = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap();

@@ -2,9 +2,9 @@
 //! and deterministic stateful `MockAndroidBackend`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -341,12 +341,7 @@ impl TypedSecrets {
     fn withhold(&self, texts: Vec<&mut String>) -> CoreResult<bool> {
         let fields = self.fields()?;
         let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        let recent = || {
-            fields
-                .iter()
-                .filter(|(_, fresh)| *fresh)
-                .map(|(f, _)| f)
-        };
+        let recent = || fields.iter().filter(|(_, fresh)| *fresh).map(|(f, _)| f);
         let any_pin = recent().any(|f| f.pin);
         let any_short = recent().any(|f| f.before.is_some());
         for text in texts {

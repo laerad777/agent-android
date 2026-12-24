@@ -26,7 +26,11 @@ fn node(class: &str, attrs: &str, [x1, y1, x2, y2]: [i32; 4]) -> String {
 }
 
 fn text(label: &str, y: i32) -> String {
-    node("TextView", &format!(r#"text="{label}""#), [40, y, 640, y + 100])
+    node(
+        "TextView",
+        &format!(r#"text="{label}""#),
+        [40, y, 640, y + 100],
+    )
 }
 
 fn button(label: &str, [x1, y1, x2, y2]: [i32; 4]) -> String {
@@ -129,7 +133,11 @@ impl Device {
     async fn refused(&self, value: Value, code: &str) {
         let before = self.presses();
         let got = self.act(value.clone()).await;
-        assert_eq!(got.as_ref().err().map(String::as_str), Some(code), "{value}: {got:?}");
+        assert_eq!(
+            got.as_ref().err().map(String::as_str),
+            Some(code),
+            "{value}: {got:?}"
+        );
         assert_eq!(self.presses(), before, "{value} was sent");
     }
 }
@@ -223,7 +231,10 @@ async fn a_ref_does_not_move_to_the_next_row_of_a_list() {
     let row = |name: &str, y: i32| text(name, y) + &button("Open", [760, y, 1040, y + 90]);
     device.show(&(row("Kim", 300) + &row("Park", 400)));
     let observed = device.observe().await;
-    let (kim, park) = (reference(&observed, "Open", 0), reference(&observed, "Open", 1));
+    let (kim, park) = (
+        reference(&observed, "Open", 0),
+        reference(&observed, "Open", 1),
+    );
     // Kim's row is gone and Park's moved up into its place.
     device.show(&row("Park", 300));
     device.refused(tap_ref(&kim), "STALE_REF").await;
@@ -326,7 +337,12 @@ async fn a_typed_secret_stays_out_of_refusals_approvals_journal_and_caches() {
             Err(err) => seen += &err.to_json_envelope().to_string(),
         }
     }
-    seen += &device.client.read(None, false, false, false, false, None, None).await.unwrap().to_string();
+    seen += &device
+        .client
+        .read(None, false, false, false, false, None, None)
+        .await
+        .unwrap()
+        .to_string();
     assert!(!seen.contains(SECRET), "{seen}");
     let mut stored = Vec::new();
     everything_under(device.runtime.path(), &mut stored);
@@ -341,7 +357,13 @@ async fn a_short_code_stays_hidden_once_its_field_is_gone() {
     let boxes: String = ["4", "8", "2", "1"]
         .iter()
         .zip(0..)
-        .map(|(digit, i)| node("TextView", &format!(r#"text="{digit}""#), [40 + i * 200, 600, 140 + i * 200, 700]))
+        .map(|(digit, i)| {
+            node(
+                "TextView",
+                &format!(r#"text="{digit}""#),
+                [40 + i * 200, 600, 140 + i * 200, 700],
+            )
+        })
         .collect();
     device.show(&(text("Code 4821", 200) + &text("48 21", 400) + &boxes));
     let observed = device.observe().await;
@@ -359,12 +381,19 @@ async fn a_keypad_stays_readable_after_a_pin_was_filled() {
     let keys: String = (0..10)
         .map(|digit| {
             let x = 40 + digit * 100;
-            node("TextView", &format!(r#"text="{digit}""#), [x, 600, x + 90, 700])
+            node(
+                "TextView",
+                &format!(r#"text="{digit}""#),
+                [x, 600, x + 90, 700],
+            )
         })
         .collect();
     device.show(&keys);
     let observed = device.observe().await.to_string();
     for digit in 0..10 {
-        assert!(observed.contains(&format!(r#""label":"{digit}""#)), "{observed}");
+        assert!(
+            observed.contains(&format!(r#""label":"{digit}""#)),
+            "{observed}"
+        );
     }
 }

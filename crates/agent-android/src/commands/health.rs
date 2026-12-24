@@ -90,7 +90,15 @@ pub async fn run_health(
             ),
             None => (None, None, None),
         };
-        let mut v = probe_health_with_alias(adb, &resolved, check_sms, alias.as_deref(), configured.as_deref(), lock_path).await?;
+        let mut v = probe_health_with_alias(
+            adb,
+            &resolved,
+            check_sms,
+            alias.as_deref(),
+            configured.as_deref(),
+            lock_path,
+        )
+        .await?;
         add_quarantine(client, &mut v, &resolved)?;
         return Ok(v);
     }

@@ -186,7 +186,10 @@ impl AndroidClient {
         // The field may still be on the screen: the record outlives the session.
         let recorded = read_secret_fields(dir)?;
         if !recorded.is_empty() {
-            merge_secret_fields(&self.runtime_dir.join(SESSIONS_DIR).join(ONE_SHOT), recorded)?;
+            merge_secret_fields(
+                &self.runtime_dir.join(SESSIONS_DIR).join(ONE_SHOT),
+                recorded,
+            )?;
         }
         for file in [SECRET_FIELDS, SECRET_FIELDS_LOCK] {
             remove_if_present(&dir.join(file))?;
