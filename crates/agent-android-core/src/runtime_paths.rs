@@ -222,6 +222,7 @@ fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
                 let seg_l = seg.to_string_lossy().to_ascii_lowercase();
                 if matches!(seg_l.as_str(), "quarantine" | "control_lock")
                     || seg_l == crate::service::SESSIONS_DIR
+                    || seg_l == crate::journal::PENDING_DIR
                 {
                     return true;
                 }

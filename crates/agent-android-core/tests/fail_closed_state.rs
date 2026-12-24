@@ -87,7 +87,6 @@ fn damaged_taint_file_stays_tainted_after_restart() {
 /// while a read still reports "no such file". ENOSPC or a read-only mount look the same.
 #[cfg(unix)]
 #[test]
-#[ignore = "defect: an unpersisted taint is cleared by the next assert_clean (journal.rs)"]
 fn taint_holds_when_it_cannot_be_persisted() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t".repeat(250));

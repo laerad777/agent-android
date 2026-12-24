@@ -4856,6 +4856,78 @@ async fn wave2_persistent_taint_survives_client_restart_until_observe() {
     assert!(!client2.taint().state().tainted);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_taint_that_cannot_be_saved_blocks_across_restarts_until_it_is_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let start = || AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    let tap = || AndroidAction {
+        action: "tap".into(),
+        x: Some(10.0),
+        y: Some(20.0),
+        ..Default::default()
+    };
+    let writable = |yes: bool| {
+        let mode = std::fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 });
+        std::fs::set_permissions(tmp.path(), mode).unwrap();
+    };
+
+    // The disk takes the write-ahead record and then fails before the outcome is known.
+    let client = start();
+    let dispatch = client.preflight_mutation(None, None).unwrap();
+    writable(false);
+    client.finish_mutation(
+        "tap",
+        None,
+        None,
+        None,
+        std::time::Instant::now(),
+        &Err(CoreError::unknown("TIMEOUT", "uncertain")),
+    );
+    client.taint().end_dispatch(dispatch);
+    assert!(!tmp.path().join("taint.json").exists());
+
+    // Neither a check nor an observation lifts a taint that is nowhere on disk.
+    assert_eq!(
+        client.act(&tap()).await.unwrap_err().code(),
+        "SESSION_TAINTED"
+    );
+    assert!(client.taint().clear_on_observe("obs_1").tainted);
+    drop(client);
+
+    // Restarted while the disk still fails, and again after it has recovered.
+    for recovered in [false, true] {
+        writable(recovered);
+        let client = start();
+        assert!(client.taint().state().tainted, "recovered={recovered}");
+        assert_eq!(
+            client.act(&tap()).await.unwrap_err().code(),
+            "SESSION_TAINTED"
+        );
+        assert_eq!(client.taint().clear_on_observe("obs_2").tainted, !recovered);
+    }
+    assert_eq!(start().act(&tap()).await.unwrap()["ok"], true);
+    // A finished action leaves no record behind.
+    start().taint().assert_clean().unwrap();
+}
+
+#[tokio::test]
+async fn an_action_abandoned_mid_dispatch_taints_the_next_start_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = || AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+    let client = start();
+    let in_flight = client.preflight_mutation(None, None).unwrap();
+    // While its sender is alive it blocks nobody.
+    start().taint().assert_clean().unwrap();
+
+    drop(in_flight);
+    assert_eq!(
+        start().taint().assert_clean().unwrap_err().code(),
+        "SESSION_TAINTED"
+    );
+}
+
 #[tokio::test]
 async fn wave2_control_lock_op_and_keep_awake_heartbeat_enforce_estop_and_lease() {
     let tmp = tempfile::tempdir().unwrap();

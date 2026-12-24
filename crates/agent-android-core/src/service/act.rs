@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::backend::{MASKED_STATE, SecretField, is_pin, record_secret_fields};
 use crate::error::{CoreError, CoreResult, Outcome};
-use crate::journal::JournalRecordExtras;
+use crate::journal::{Dispatch, JournalRecordExtras};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, TapRisk, detect_hidden_secure_keypad,
     inspect_tap_risk_with_packages, match_financial_action_label,
@@ -82,12 +82,16 @@ impl AndroidClient {
     pub async fn act(&self, req: &AndroidAction) -> CoreResult<Value> {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
+        let mut dispatch = None;
         let mut res = match self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req, None).await,
+            Ok(recorded) => {
+                dispatch = recorded;
+                self.act_inner(req, None).await
+            }
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {
@@ -141,6 +145,7 @@ impl AndroidClient {
             &res,
             extras,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -2062,7 +2067,10 @@ impl AndroidClient {
     pub async fn fill_secret(&self, req: FillSecretRequest) -> CoreResult<Value> {
         let started = Instant::now();
         let mut package: Option<String> = None;
-        let res = self.fill_secret_inner(&req, &mut package).await;
+        let mut dispatch = None;
+        let res = self
+            .fill_secret_inner(&req, &mut package, &mut dispatch)
+            .await;
         let target = Some(format!("secret:{}", req.alias.trim()));
         self.finish_mutation_for_serial(
             "fill_secret",
@@ -2073,6 +2081,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -2080,8 +2089,9 @@ impl AndroidClient {
         &self,
         req: &FillSecretRequest,
         package_out: &mut Option<String>,
+        dispatch: &mut Option<Dispatch>,
     ) -> CoreResult<Value> {
-        self.preflight_mutation_for_serial(
+        *dispatch = self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
