@@ -575,11 +575,16 @@ impl HelperDexClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let auth_token: Option<String> = match tokio::time::timeout_at(deadline, ready_rx).await {
             Ok(Ok(tok)) => tok,
-            Ok(Err(_)) | Err(_) => {
-                let exited = child
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok().flatten())
-                    .is_some();
+            waited => {
+                // The pipe closes a little before an exiting child can be reaped, so after EOF
+                // wait for the exit instead of looking once.
+                let exited = match child.as_mut() {
+                    Some(c) if matches!(waited, Ok(Err(_))) => {
+                        tokio::time::timeout_at(deadline, c.wait()).await.is_ok()
+                    }
+                    Some(c) => c.try_wait().ok().flatten().is_some(),
+                    None => false,
+                };
                 if let Some(mut c) = child.take() {
                     let _ = c.kill().await;
                 }
