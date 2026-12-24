@@ -923,7 +923,7 @@ fn receipt_for(device: &Device, value: &Value) -> Value {
         "sess",
         "REVIEW-FIX4",
         "",
-        "tap",
+        &action.action,
         &serde_json::to_value(&action).unwrap(),
         "Approve",
         Some(60),
@@ -1319,6 +1319,12 @@ async fn a_ref_is_stale_once_any_part_of_a_sum_or_the_words_around_it_change() {
         ("₩50,000", "₩50,000 110-234-567890"),
         // A view count written like a sum may tick, but not take more words.
         ("조회수 9,177회", "조회수 9,177회 · 9/6"),
+        // Counters, sizes, models and slot lengths.
+        ("₩5,000 · 신용 조회 1회", "₩5,000 · 신용 조회 2회"),
+        ("₩5,000 · Size: 4S", "₩5,000 · Size: 9S"),
+        ("₩5,000 · (Model: 5s)", "₩5,000 · (Model: 6s)"),
+        ("₩5,000 · 30초 (광고)", "₩5,000 · 60초 (광고)"),
+        ("Views: 1,234 / month", "Views: 9,999 / month"),
     ] {
         let err = ref_across(&row(before), &row(after), "Accept", 0)
             .await
@@ -1765,4 +1771,191 @@ async fn a_capture_list_lost_with_the_power_does_not_stop_the_next_start() {
     let started = started.unwrap_or_else(|e| panic!("{e}"));
     assert!(!session.exists());
     device.client.close_resident_session(started).await.unwrap();
+}
+
+/// A key or swipe keeps its receipt behind a banner while the screen is the same, and loses it once
+/// a sum changed, written with a currency or not.
+#[tokio::test]
+async fn a_key_or_swipe_receipt_is_bound_to_the_screen_of_the_first_read() {
+    let pay = |sum: &str| {
+        text("결제 금액", 200) + &text(sum, 320) + &text("원", 440) + &button("결제하기", WIDE)
+    };
+    for value in [
+        json!({"action": "press_key", "key": "enter"}),
+        json!({"action": "swipe", "x": 100, "y": 950, "x2": 1000, "y2": 950}),
+    ] {
+        for (first, second, want) in [
+            ("1000", "1000", None),
+            // A sum with a currency, unchanged: the receipt still holds.
+            ("₩5,000", "₩5,000", None),
+            ("1000", "900000", Some("APPROVAL_RECEIPT_REQUIRED")),
+        ] {
+            let mut device = Device::new();
+            device.client = client_on(&device.backend, &device.runtime)
+                .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+            device.show(&pay(first));
+            cover(&device, ReadAgain::Banner, &pay(first), &pay(second));
+            let mut value = value.clone();
+            value["banner_guard"] = json!(true);
+            value["approval_receipt"] = receipt_for(&device, &value);
+            let got = device.act(value).await;
+            assert_eq!(got.as_ref().err().map(String::as_str), want, "{got:?}");
+        }
+    }
+}
+
+/// The same sum paid to another name is another screen.
+#[tokio::test]
+async fn a_receipt_does_not_cover_another_recipient_of_the_same_sum() {
+    let to = |who: &str| {
+        text("받는 분", 200) + &text(who, 320) + &text("₩50,000", 500) + &button("송금", WIDE)
+    };
+    for how in [ReadAgain::Banner, ReadAgain::Keyboard] {
+        let mut device = Device::new();
+        device.client = client_on(&device.backend, &device.runtime)
+            .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+        device.show(&to("김민수"));
+        cover(&device, how, &to("김민수"), &to("이영희"));
+        let mut value = json!({"action": "tap", "selector": "송금"});
+        value["banner_guard"] = json!(how == ReadAgain::Banner);
+        value["approval_receipt"] = receipt_for(&device, &value);
+        let got = device.act(value).await;
+        assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
+        assert_eq!(taps(&device), 0);
+    }
+}
+
+/// Rows that trade places keep the same sums on the screen, but not the same button.
+#[tokio::test]
+async fn a_receipt_does_not_follow_a_name_to_the_row_that_took_its_place() {
+    let row = |who: &str, sum: &str, y: i32| {
+        text(who, y) + &text(sum, y + 20) + &button("Pay", [760, y, 1040, y + 80])
+    };
+    let kim = |y| row("Kim", "₩1,000", y);
+    let lee = |y| row("Lee", "₩900,000", y);
+    let (first, second) = (kim(900) + &lee(1100), lee(900) + &kim(1100));
+    for how in [ReadAgain::Banner, ReadAgain::Keyboard] {
+        let mut device = Device::new();
+        device.client = client_on(&device.backend, &device.runtime)
+            .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+        device.show(&first);
+        cover(&device, how, &first, &second);
+        let mut value = json!({"action": "tap", "selector": "Pay"});
+        value["banner_guard"] = json!(how == ReadAgain::Banner);
+        value["approval_receipt"] = receipt_for(&device, &value);
+        let got = device.act(value).await;
+        assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
+        assert_eq!(taps(&device), 0);
+    }
+}
+
+/// The second read picks the riskiest finger of a touch plan, and refuses keys and the mouse over a
+/// page that tells nothing, as the first read does.
+#[tokio::test]
+async fn keys_mouse_and_touch_plans_are_judged_alike_on_both_reads() {
+    let pair =
+        |a: &str, b: &str| button(a, [40, 900, 500, 1000]) + &button(b, [580, 900, 1040, 1000]);
+    let slide = json!({"action": "multi_touch", "confirm_risky": true, "touch_plan": {"steps": [
+        {"t_ms": 0, "pointer_id": 0, "action": "down", "x": 270, "y": 950},
+        {"t_ms": 40, "pointer_id": 0, "action": "up", "x": 810, "y": 950},
+    ]}});
+    let plain = button("Continue", WIDE);
+    let web = text("Shop", 100)
+        + &format!(
+            r#"<node class="android.webkit.WebView" package="{APP}" enabled="true" bounds="[0,200][1080,2300]" />"#
+        );
+    for (value, first, second, want) in [
+        (
+            slide,
+            pair("Back", "Next"),
+            pair("Send", "Factory reset"),
+            "IRREVERSIBLE_ACTION_BLOCKED",
+        ),
+        (
+            json!({"action": "press_key", "key": "enter"}),
+            plain.clone(),
+            web.clone(),
+            "APPROVAL_REQUIRED",
+        ),
+        (
+            json!({"action": "uhid_mouse", "button": "left"}),
+            plain.clone(),
+            web.clone(),
+            "APPROVAL_REQUIRED",
+        ),
+    ] {
+        let device = Device::new();
+        device.show(&first);
+        cover(&device, ReadAgain::Banner, &first, &second);
+        let mut value = value;
+        value["banner_guard"] = json!(true);
+        let got = device.act(value.clone()).await;
+        assert_eq!(got.err().as_deref(), Some(want), "{value}");
+    }
+}
+
+/// A swipe over a keyboard is judged by what is there once the keyboard is closed.
+#[tokio::test]
+async fn a_swipe_is_judged_by_the_screen_behind_the_keyboard() {
+    let first = text("Welcome", 500);
+    for (second, want) in [
+        (button("Slide to pay", WIDE), "APPROVAL_REQUIRED"),
+        (button("Factory reset", WIDE), "IRREVERSIBLE_ACTION_BLOCKED"),
+    ] {
+        for action in ["swipe", "drag"] {
+            let device = Device::new();
+            device.show(&first);
+            cover(&device, ReadAgain::Keyboard, &first, &second);
+            let value = json!({"action": action, "x": 100, "y": 950, "x2": 1000, "y2": 950});
+            let got = device.act(value).await;
+            assert_eq!(got.err().as_deref(), Some(want), "{action}");
+            let log = device.backend.state.lock().unwrap().action_log.clone();
+            assert!(log.iter().all(|sent| sent.get("x1").is_none()), "{log:?}");
+        }
+    }
+}
+
+/// A screen that tells nothing keeps its receipt behind a banner while it stays as it was.
+#[tokio::test]
+async fn an_unchanged_silent_web_page_keeps_its_receipt() {
+    let web = format!(
+        r#"<node class="android.webkit.WebView" package="{APP}" enabled="true" bounds="[0,100][1080,2300]" />"#
+    );
+    for value in [
+        tap(false),
+        json!({"action": "uhid_mouse", "button": "left"}),
+    ] {
+        let mut device = Device::new();
+        device.client = client_on(&device.backend, &device.runtime)
+            .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+        device.show(&web);
+        cover(&device, ReadAgain::Banner, &web, &web);
+        let mut value = value;
+        value["banner_guard"] = json!(true);
+        value["approval_receipt"] = receipt_for(&device, &value);
+        let got = device.act(value.clone()).await;
+        assert!(got.is_ok(), "{value}: {got:?}");
+    }
+}
+
+/// Two fingers zoom a page that tells nothing; a banner over it does not turn that into a press.
+#[tokio::test]
+async fn two_fingers_on_an_unchanged_silent_page_need_no_approval_behind_a_banner() {
+    let page = text("Shop", 100)
+        + &format!(
+            r#"<node class="android.webkit.WebView" package="{APP}" enabled="true" bounds="[0,200][1080,2300]" />"#
+        );
+    let finger = |id: u8, t_ms: u32, action: &str, x: i32| json!({"t_ms": t_ms, "pointer_id": id, "action": action, "x": x, "y": 950});
+    let mut value = json!({"action": "multi_touch", "touch_plan": {"steps": [
+        finger(0, 0, "down", 500),
+        finger(1, 0, "down", 600),
+        finger(0, 40, "up", 400),
+        finger(1, 40, "up", 700),
+    ]}});
+    let device = Device::new();
+    device.show(&page);
+    cover(&device, ReadAgain::Banner, &page, &page);
+    value["banner_guard"] = json!(true);
+    let got = device.act(value).await;
+    assert!(got.is_ok(), "{got:?}");
 }

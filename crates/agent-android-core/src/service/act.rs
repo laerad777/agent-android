@@ -717,52 +717,22 @@ impl AndroidClient {
         // Inspect AX container/child scope BEFORE policy check so even unlabeled icons or raw `(x, y)`
         // taps, `set_slider`, `multi_touch`, and `uhid_mouse` over irreversible ("Factory reset"),
         // financial ("송금"/"Transfer"), or <15%-area sensitive overlays feed the monotonic risk ladder!
-        let (mut tap_risk, scope_packages): (Option<TapRisk>, Vec<String>) = if act_name
-            == "multi_touch"
-        {
-            let mut best_risk: Option<TapRisk> = None;
-            let mut best_prio = 0u8;
-            let mut payment = false;
-            let mut all_pkgs: Vec<String> = Vec::new();
-            for &(px, py) in &multi_touch_points {
-                let (r, pkgs) = inspect_tap_risk_with_packages(&resolved_ax_nodes, px, py, None);
-                for p in pkgs {
-                    if !all_pkgs.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                        all_pkgs.push(p);
-                    }
+        let (mut tap_risk, scope_packages): (Option<TapRisk>, Vec<String>) =
+            if act_name == "multi_touch" {
+                points_risk(&resolved_ax_nodes, &multi_touch_points)
+            } else if matches!(
+                act_name.as_str(),
+                "tap" | "double_tap" | "long_press" | "fill" | "set_slider" | "uhid_mouse"
+            ) {
+                if let Some((tx, ty)) = resolved_xy {
+                    let target_node = resolved_target_idx.and_then(|i| resolved_ax_nodes.get(i));
+                    inspect_tap_risk_with_packages(&resolved_ax_nodes, tx, ty, target_node)
+                } else {
+                    (None, Vec::new())
                 }
-                if let Some(tr) = r {
-                    payment |= tr.payment;
-                    let prio = if match_irreversible_destructive_label(&tr.matched).is_some() {
-                        3
-                    } else if match_financial_action_label(&tr.matched).is_some() {
-                        2
-                    } else {
-                        1
-                    };
-                    if prio > best_prio {
-                        best_prio = prio;
-                        best_risk = Some(tr);
-                    }
-                }
-            }
-            if let Some(risk) = &mut best_risk {
-                risk.payment = payment;
-            }
-            (best_risk, all_pkgs)
-        } else if matches!(
-            act_name.as_str(),
-            "tap" | "double_tap" | "long_press" | "fill" | "set_slider" | "uhid_mouse"
-        ) {
-            if let Some((tx, ty)) = resolved_xy {
-                let target_node = resolved_target_idx.and_then(|i| resolved_ax_nodes.get(i));
-                inspect_tap_risk_with_packages(&resolved_ax_nodes, tx, ty, target_node)
             } else {
                 (None, Vec::new())
-            }
-        } else {
-            (None, Vec::new())
-        };
+            };
         let presses_point = matches!(
             act_name.as_str(),
             "tap" | "double_tap" | "long_press" | "fill" | "set_slider" | "multi_touch"
@@ -1213,9 +1183,16 @@ impl AndroidClient {
             req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag;
         // An approval of "Pay ₩1,000" is none of "Pay ₩900,000", though "pay" is the risk of both:
         // it covers the same target beside the same sums.
-        let first_shown = action_is_risky.then(|| shown(&resolved_ax_nodes, resolved_target_idx));
+        let first_nodes = unread
+            .as_ref()
+            .map_or(&resolved_ax_nodes, |screen| &screen.nodes);
+        let first_shown = action_is_risky.then(|| shown(first_nodes, resolved_target_idx));
         let judge_second = |risk: TapRisk, same_target: bool| -> CoreResult<()> {
-            if flag_approves || (same_target && tap_risk.as_ref() == Some(&risk)) {
+            // Why a screen cannot be read is worded by whichever check saw it first.
+            let same_risk = tap_risk.as_ref().is_some_and(|first| {
+                *first == risk || first.is_unreadable() && risk.is_unreadable()
+            });
+            if flag_approves || (same_target && same_risk) {
                 return Ok(());
             }
             let (code, next) = match self.policy.approval_mode {
@@ -1486,6 +1463,23 @@ impl AndroidClient {
             }
         }
 
+        // A swipe, drag or scroll closes the keyboard before it goes, which moves the page: what
+        // it goes over is read after that.
+        let closed_ime = path.is_some()
+            && req.dismiss_ime.unwrap_or(true)
+            && self
+                .dismiss_keyboard_if_shown(serial_opt, req.display_id)
+                .await;
+        if closed_ime {
+            let screen = self
+                .read_press_screen(serial_opt, req.display_id, true)
+                .await;
+            unreadable_again = screen.unreadable;
+            resolved_target_idx = None;
+            resolved_ax_nodes = screen.nodes;
+            looked_again = true;
+        }
+
         // What is pressed is what that second read showed, so that has to pass the gates as well.
         if looked_again {
             let nodes = &resolved_ax_nodes;
@@ -1527,14 +1521,16 @@ impl AndroidClient {
             if let Some(reason) = &unreadable_again {
                 shown_now.unseen(&presses, reason);
             }
-            let mut risk = None;
-            let mut packages = Vec::new();
-            for &(x, y) in points {
-                let one = target.filter(|_| act_name != "multi_touch");
-                let (found, scope) = inspect_tap_risk_with_packages(nodes, x, y, one);
-                risk = first_risk(risk.into_iter().chain(found));
-                packages.extend(scope);
-            }
+            let (risk, mut packages) = match points {
+                _ if act_name == "multi_touch" => points_risk(nodes, points),
+                &[(x, y), ..] => inspect_tap_risk_with_packages(nodes, x, y, target),
+                [] => (None, Vec::new()),
+            };
+            let one_finger = req
+                .touch_plan
+                .as_ref()
+                .is_none_or(|p| p.pointer_count() < 2);
+            let silent_read = unreadable_again.is_none();
             let risk = risk
                 .or_else(|| {
                     clicks
@@ -1542,10 +1538,15 @@ impl AndroidClient {
                         .flatten()
                 })
                 .or_else(|| {
-                    points
-                        .iter()
-                        .any(|&(x, y)| is_on_silent_web_page(nodes, x, y))
-                        .then(|| TapRisk::screen_unreadable(SILENT_WEB_PAGE.to_string()))
+                    (one_finger
+                        && points
+                            .iter()
+                            .any(|&(x, y)| is_on_silent_web_page(nodes, x, y))
+                        || clicks && may_press_silent_web_page(nodes, false)
+                        || silent_read
+                            && presses_focused_control(&act_name, req)
+                            && may_press_silent_web_page(nodes, true))
+                    .then(|| TapRisk::screen_unreadable(SILENT_WEB_PAGE.to_string()))
                 })
                 .or_else(|| {
                     req.touch_plan
@@ -1785,12 +1786,7 @@ impl AndroidClient {
             "swipe" | "drag" => {
                 let path = resolved_gesture(gesture)?;
                 let ((x1, y1), (x2, y2)) = (path.from, path.to);
-                let ime_dismissed = if req.dismiss_ime.unwrap_or(true) {
-                    self.dismiss_keyboard_if_shown(serial_opt, req.display_id)
-                        .await
-                } else {
-                    false
-                };
+                let ime_dismissed = closed_ime;
                 let dur = req.duration.unwrap_or_else(|| {
                     if act_name == "drag" {
                         0.55
@@ -2086,7 +2082,7 @@ impl AndroidClient {
                 let dir = req.direction.as_deref().unwrap_or("down");
                 let path = resolved_gesture(gesture)?;
                 let ((x1, y1), (x2, y2)) = (path.from, path.to);
-                let mut ime_dismissed = false;
+                let ime_dismissed = closed_ime;
                 if let Some(ref until_sel) = req.until {
                     let q = SelectorQuery::parse_value(until_sel)?;
                     let max_steps = req.max_steps.unwrap_or(8).clamp(1, 30);
@@ -2169,11 +2165,6 @@ impl AndroidClient {
                             if let Some(risk) = step_risk {
                                 return Err(risk.approval_required(&act_name));
                             }
-                            if step == 0 && req.dismiss_ime.unwrap_or(true) {
-                                ime_dismissed = self
-                                    .dismiss_keyboard_if_shown(serial_opt, req.display_id)
-                                    .await;
-                            }
                             self.backend
                                 .smooth_drag(
                                     x1,
@@ -2203,11 +2194,6 @@ impl AndroidClient {
                         "error": "SCROLL_TARGET_NOT_FOUND",
                     }))
                 } else {
-                    if req.dismiss_ime.unwrap_or(true) {
-                        ime_dismissed = self
-                            .dismiss_keyboard_if_shown(serial_opt, req.display_id)
-                            .await;
-                    }
                     let mut res = self
                         .backend
                         .smooth_drag(
@@ -3547,10 +3533,39 @@ fn touch_plan_slide_risk(
     })
 }
 
-/// What an approval of a press was given for: the target's name and the sums on the screen.
-fn shown(nodes: &[AxNode], target: Option<usize>) -> (Option<String>, Vec<String>) {
-    let label = target.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
-    (label, shown_sums(nodes))
+/// The riskiest place a touch plan goes down on, the same whichever read sees it, and the apps
+/// there.
+fn points_risk(nodes: &[AxNode], points: &[(i32, i32)]) -> (Option<TapRisk>, Vec<String>) {
+    let mut best_risk: Option<TapRisk> = None;
+    let mut best_prio = 0u8;
+    let mut payment = false;
+    let mut all_pkgs: Vec<String> = Vec::new();
+    for &(px, py) in points {
+        let (found, pkgs) = inspect_tap_risk_with_packages(nodes, px, py, None);
+        for p in pkgs {
+            if !all_pkgs.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                all_pkgs.push(p);
+            }
+        }
+        if let Some(tr) = found {
+            payment |= tr.payment;
+            let prio = if match_irreversible_destructive_label(&tr.matched).is_some() {
+                3
+            } else if match_financial_action_label(&tr.matched).is_some() {
+                2
+            } else {
+                1
+            };
+            if prio > best_prio {
+                best_prio = prio;
+                best_risk = Some(tr);
+            }
+        }
+    }
+    if let Some(risk) = &mut best_risk {
+        risk.payment = payment;
+    }
+    (best_risk, all_pkgs)
 }
 
 fn pinch_center_of(req: &AndroidAction, geom: ScreenGeometry) -> CoreResult<(i32, i32)> {

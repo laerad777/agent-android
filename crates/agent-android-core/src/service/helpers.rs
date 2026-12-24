@@ -291,10 +291,11 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
 static COUNTDOWN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         // A bare "59s" only where it stands by itself: "iPhone 5s", "80s".
-        r"(?i)(?:\d+\s*(?:시간|분)\s*)*\d+\s*초",
+        r"(?:\d+\s*(?:시간|분)\s*)*\d+\s*초",
         r"|(?:\d+\s*(?:小时|小時|時間|分钟|分鐘|分)\s*)*\d+\s*秒",
-        r"|\b\d+\s*(?:secs?|seconds?)\b",
-        r"|(?:^|[·•|:(\[\-–—]\s*|\bin\s+)(?:\d+\s*[hm]\s*)*\b[0-5]?\d\s*s\b",
+        r"|(?i:\b\d+\s*(?:secs?|seconds?)\b)",
+        // Lowercase only, and not after ":" or "(": "Size: 4S", "Model: 5s", "(5s)".
+        r"|(?:^|[·•|\[\-–—]\s*|\b(?i:in)\s+)(?:\d+\s*[hm]\s*)*\b[0-5]?\d\s*s\b",
     ))
     .expect("countdown regex")
 });
@@ -304,7 +305,8 @@ static COUNTDOWN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static VIEWERS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:조회\s*수|시청자(?:\s*수)?|보는\s*사람|\b(?:viewers|views)\s*:)\s*[:：]?\s*\d[\d.,]*\s*[천만억]?(?:\s*[회명])?",
-        r"|조회\s*\d[\d.,]*\s*[천만억]?\s*회",
+        // By itself only: "신용 조회 2회" counts something else.
+        r"|(?:^|[·•|,]\s*)조회\s*\d[\d.,]*\s*[천만억]?\s*회",
         r"|\d[\d.,]*(?:\s*[천만万萬])*\+?\s*[명人](?:이|が)?\s*(?:(?:실시간|함께|正在|同时)\s*)?",
         r"(?:(?:보는|시청|관람|접속)\s*중|(?:보고|시청하고|관람하고)\s*있(?:어요|습니다|음|다)",
         r"|在看|在观看|在觀看|观看中|觀看中|視聴中|閲覧中|見ています|見てます|見ている|見てる)",
@@ -326,12 +328,13 @@ static AFTER_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// change but the count not come, go or turn into another kind of count. One written like a sum
 /// stays written like one. A count that runs into a sum of money, or into a word that is not about
 /// it, is something else and stays as it is.
-fn uncounted<'a>(text: &'a str, counts: &Regex, mark: &str) -> Cow<'a, str> {
+fn uncounted<'a>(text: &'a str, counts: &Regex, mark: &str, not_before: &[char]) -> Cow<'a, str> {
     counts.replace_all(text, |found: &regex::Captures<'_>| {
         let found = found.get(0).expect("the match");
         let after = &text[found.start() + found.as_str().trim_end().len()..];
         let next = after.trim_start();
-        let runs_on = next.starts_with(char::is_alphanumeric) && !AFTER_COUNT_RE.is_match(next);
+        let runs_on = next.starts_with(not_before)
+            || next.starts_with(char::is_alphanumeric) && !AFTER_COUNT_RE.is_match(next);
         let in_a_sum = SUM_RE
             .find_iter(text)
             .any(|sum| sum.start() < found.end() && found.start() < sum.end());
@@ -403,8 +406,10 @@ fn row_context<'a>(
 fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
     let kept = |text: &str| {
         let rest = TICKING_RE.replace_all(text, "");
-        let rest = uncounted(&rest, &COUNTDOWN_RE, "⟨초⟩");
-        let rest = uncounted(&rest, &VIEWERS_RE, "⟨명⟩");
+        // "30초 (광고)" is the length of a slot, not a countdown.
+        let rest = uncounted(&rest, &COUNTDOWN_RE, "⟨초⟩", &['(', '[', '（']);
+        // "1,234 / month" is a rate.
+        let rest = uncounted(&rest, &VIEWERS_RE, "⟨명⟩", &['/']);
         if rest.chars().any(char::is_alphanumeric) {
             rest.trim()
                 .trim_end_matches(['.', '…', '‥'])
@@ -431,7 +436,7 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<Cow<'_, str>>, Vec<u64>) {
         .iter()
         .flat_map(|(text, desc, _)| [text.as_str(), desc.as_str()])
         .filter(|text| AMOUNT_RE.is_match(text))
-        .map(|text| uncounted(text, &STOCK_RE, "⟨개⟩"))
+        .map(|text| uncounted(text, &STOCK_RE, "⟨개⟩", &[]))
         .collect();
     sums.sort_unstable();
     sums.dedup();
@@ -439,28 +444,23 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<Cow<'_, str>>, Vec<u64>) {
     (sums, hidden)
 }
 
-/// The texts of the screen that hold a sum of money, ticks left out, and every number typed into a
-/// field. The banners and bars of the system are not the screen's.
-pub(super) fn shown_sums(nodes: &[AxNode]) -> Vec<String> {
-    let mut row: Row<'_> = Vec::new();
-    let mut typed = Vec::new();
-    for n in nodes {
-        if n.is_ime || n.package == "com.android.systemui" {
-            continue;
-        }
-        if is_text_input_node(n) && !n.password && n.text.chars().any(char::is_numeric) {
-            typed.push(ungrouped(&n.text));
-        }
-        row.push((&n.text, &n.content_desc, n.masked_identity));
-    }
-    row.sort_unstable();
-    let lasting = lasting(&row);
-    let (sums, hidden) = amounts(&lasting);
-    let mut sums: Vec<String> = sums.into_iter().map(Cow::into_owned).collect();
-    sums.extend(hidden.into_iter().map(|h| h.to_string()));
-    typed.sort_unstable();
-    sums.append(&mut typed);
-    sums
+/// What an approval of a press was given for: the target's name and every text of the screen as it
+/// is drawn, ticks left out. A sum need not name its currency, a recipient holds no number, and two
+/// rows may trade places. The banners and bars of the system are not the screen's.
+pub(super) fn shown(nodes: &[AxNode], target: Option<usize>) -> Vec<String> {
+    let label = target.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
+    let texts = nodes
+        .iter()
+        .filter(|n| !n.is_ime && n.package != "com.android.systemui")
+        .flat_map(|n| {
+            lasting(&vec![(
+                n.text.as_str(),
+                n.content_desc.as_str(),
+                n.masked_identity,
+            )])
+        })
+        .map(|(text, desc, hidden)| format!("{text}\u{1f}{desc}\u{1f}{hidden}"));
+    label.into_iter().chain(texts).collect()
 }
 
 /// How many are left in stock, which counts down by itself.

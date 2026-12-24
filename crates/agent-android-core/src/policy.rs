@@ -415,6 +415,10 @@ impl TapRisk {
         }
     }
 
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.kind == SCREEN_UNREADABLE
+    }
+
     /// The label to judge the press by. A reason for not reading the screen is not a label, and
     /// neither is what the screen as a whole is for.
     pub(crate) fn label(&self) -> Option<&str> {
