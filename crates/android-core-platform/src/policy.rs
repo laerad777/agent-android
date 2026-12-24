@@ -937,10 +937,30 @@ fn token_is_keyword(token: &str, keyword: &str) -> bool {
         "pay" => {
             token == keyword
                 || token.ends_with("pay")
-                || (token.starts_with("pay") && token != "payload")
+                || (token.starts_with("pay") && !is_ordinary_pay_word(token))
         }
         _ => token.contains(keyword),
     }
+}
+
+/// Words of another meaning that begin with `pay`. Every other word that begins with it still
+/// counts, so that `paybutton` and `paynow` do.
+fn is_ordinary_pay_word(token: &str) -> bool {
+    matches!(
+        token,
+        "payload"
+            | "pays"
+            | "paysage"
+            | "paysages"
+            | "payne"
+            | "payton"
+            | "payas"
+            | "payung"
+            | "payasam"
+            | "payudara"
+            | "paylas"
+    ) || token.starts_with("paylaş")
+        || token.starts_with("paylasim")
 }
 
 fn single_letter_runs(tokens: &[String]) -> Vec<String> {

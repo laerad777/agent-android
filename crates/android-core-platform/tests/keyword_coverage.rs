@@ -373,6 +373,38 @@ fn registering_money_and_proving_identity_halt_but_looking_them_up_does_not() {
 }
 
 #[test]
+fn a_word_that_only_begins_like_pay_is_not_a_payment() {
+    for label in [
+        "Paylaş",
+        "Paylaşımlar",
+        "Payne",
+        "Payton",
+        "Payudara",
+        "Payung",
+        "Pays / Région",
+        "Choisir le pays",
+        "Paysages",
+    ] {
+        assert!(verdict(label).is_allowed(), "{label}: {:?}", verdict(label));
+    }
+    assert_kind(
+        &[
+            "Pay",
+            "Payment",
+            "Payments",
+            "Paying",
+            "Payee",
+            "Payroll",
+            "Payout",
+            "paybutton",
+            "paynow",
+            "Paypal",
+        ],
+        SensitiveKind::Payment,
+    );
+}
+
+#[test]
 fn using_encryption_is_not_a_password() {
     assert!(verdict("암호화 사용").is_allowed());
     assert_kind(
