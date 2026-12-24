@@ -33,7 +33,6 @@ async fn old_cursor_sees_only_lines_captured_after_a_restart() {
 }
 
 #[tokio::test]
-#[ignore = "defect: start() for another serial keeps the previous device's lines (logcat.rs)"]
 async fn starting_on_another_device_drops_the_previous_devices_lines() {
     let capture = LogcatCapture::new(true);
     capture.start(None, "SYNTH-A", 5000, None).await.unwrap();
