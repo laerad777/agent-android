@@ -18,9 +18,10 @@ pub mod policy;
 pub mod redaction;
 
 pub use audit::{ActionSeq, AuditEntry, AuditError, BoundedAuditRing, MonotonicMs};
-pub use normalize::{fold_confusables, normalize_for_matching};
+pub use normalize::{fold_confusables, normalize_for_matching, rejoin_spaced_letters};
 pub use policy::{
     Keyword, Reason, ScreenSafetyVerdict, SensitiveKind, evaluate_screen_safety,
+    match_sensitive_text,
 };
 pub use redaction::{
     MASK_ACCOUNT, MASK_CARD, MASK_PHONE, MASK_RRN, REDACTION_MARKER, Redacted, Redactor,

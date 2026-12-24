@@ -73,6 +73,32 @@ pub(super) fn is_messenger_package(pkg: &str) -> bool {
         .any(|p| lower == *p || lower.starts_with(&format!("{p}.")))
 }
 
+/// ENTER, SPACE, D-pad center and numpad ENTER press whatever holds the focus.
+pub(super) fn is_press_keycode(keycode: i32) -> bool {
+    matches!(keycode, 66 | 62 | 23 | 160)
+}
+
+/// Whether a key name, or text sent as keystrokes, presses the focused control.
+pub(super) fn keys_press_focus(keys: &str) -> bool {
+    keys.contains(['\n', '\r'])
+        || (!keys.is_empty() && keys.trim().is_empty())
+        || resolve_key_spec(keys).is_ok_and(|stroke| is_press_keycode(stroke.keycode))
+}
+
+/// Whether the action can press the focused control instead of a named target.
+pub(super) fn presses_focused_control(act_name: &str, req: &AndroidAction) -> bool {
+    match act_name {
+        "press_key" | "uhid_key" => req.key.as_deref().is_some_and(keys_press_focus),
+        "type_text" | "fill" => {
+            req.submit
+                || req.text.as_deref().is_some_and(|t| {
+                    t.contains(['\n', '\r']) || (!t.is_empty() && t.trim().is_empty())
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn check_dangerous_key_or_messenger_submit(
     act_name: &str,
     req: &AndroidAction,

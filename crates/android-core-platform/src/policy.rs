@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::normalize::{fold_confusables, tokenize_with_leet};
+use crate::normalize::{compose_hangul, fold_confusables, tokenize_with_leet};
 
 /// Why a screen was halted.
 ///
@@ -345,6 +345,10 @@ const RESTRICTED_PACKAGE_PREFIXES: &[&str] = &[
     "com.kakaopay",
     "com.toss",
     "viva.republica.toss",
+    // Post office banking, pay and insurance. The postal service apps are
+    // published separately under `kr.go.epost`.
+    "com.epost.psf",
+    "com.epost.insu",
 ];
 
 const FINANCE_SEGMENTS: &[&str] = &[
@@ -380,7 +384,6 @@ const FINANCE_SEGMENTS: &[&str] = &[
     "ibk",
     "nhbank",
     "nonghyup",
-    "epost",
     "paisa",
     "stripe",
     "chime",
@@ -530,6 +533,12 @@ fn find_activity_keyword(activity_norm: &str) -> Option<Keyword> {
     })
 }
 
+/// Find the payment, credential or verification keyword in a single piece of
+/// screen text, if any. This is the text check of [`evaluate_screen_safety`].
+pub fn match_sensitive_text(text: &str) -> Option<Keyword> {
+    find_text_keyword(text)
+}
+
 /// Scan the text as shown, then the readings an attacker or an identifier could
 /// hide a keyword behind: in-word symbols (`p@y`) and camelCase (`btnFaceId`).
 fn find_text_keyword(text: &str) -> Option<Keyword> {
@@ -550,24 +559,26 @@ fn find_text_keyword(text: &str) -> Option<Keyword> {
 
 fn find_keyword(norm: &str) -> Option<Keyword> {
     let tokens = tokenize_with_leet(norm);
-    let compact = tokens.concat();
+    // Composed again so that jamo spaced apart still meet here.
+    let joined = CompactText::new(&tokens);
+    let compact = joined.text.as_str();
+    let letter_runs = single_letter_runs(&tokens);
 
-    first_match(KOREAN_KEYWORDS, |k| compact.contains(k))
-        .or_else(|| find_ambiguous_korean(norm, &compact))
+    first_match(KOREAN_KEYWORDS, |k| joined.spells(k))
+        .or_else(|| find_ambiguous_korean(norm, &joined))
         .or_else(|| first_match(ASCII_PHRASES, |k| has_sensitive_phrase(&tokens, k)))
         .or_else(|| {
             first_match(ASCII_IN_TOKEN_KEYWORDS, |k| {
-                tokens.iter().any(|t| t.contains(k))
+                tokens.iter().chain(&letter_runs).any(|t| t.contains(k))
             })
         })
         // The compacted form also catches spaced letters with mixed separators.
         .or_else(|| first_match(ASCII_SUBSTRING_KEYWORDS, |k| compact.contains(k)))
         .or_else(|| {
             // Includes one-character token runs such as "P I N" or "O.T.P".
-            let runs = single_letter_runs(&tokens);
             first_match(ASCII_TOKEN_KEYWORDS, |k| {
                 compact == k
-                    || runs.iter().any(|run| run == k)
+                    || letter_runs.iter().any(|run| run == k)
                     || tokens.iter().any(|t| token_is_keyword(t, k))
             })
         })
@@ -581,26 +592,79 @@ fn find_keyword(norm: &str) -> Option<Keyword> {
         })
 }
 
-fn find_ambiguous_korean(norm: &str, compact: &str) -> Option<Keyword> {
+/// Screen text with everything between words removed, remembering where the
+/// words began.
+struct CompactText {
+    text: String,
+    /// Sorted byte offsets of word starts. `None` when joining the words built
+    /// new syllables, which only happens for letters spaced apart on purpose.
+    word_starts: Option<Vec<usize>>,
+}
+
+impl CompactText {
+    fn new(tokens: &[String]) -> Self {
+        let joined = tokens.concat();
+        let joined_len = joined.len();
+        let text = compose_hangul(joined);
+        let word_starts = (text.len() == joined_len).then(|| {
+            tokens
+                .iter()
+                .scan(0, |next, token| {
+                    let start = *next;
+                    *next += token.len();
+                    Some(start)
+                })
+                .collect()
+        });
+        Self { text, word_starts }
+    }
+
+    /// For each occurrence of `keyword`, whether it was meant as that word
+    /// rather than spelled by two neighbours, like 송금 in "배송 금액".
+    fn occurrences<'a>(&'a self, keyword: &'a str) -> impl Iterator<Item = bool> + 'a {
+        self.text.match_indices(keyword).map(move |(start, _)| {
+            let end = start + keyword.len();
+            let Some(starts) = &self.word_starts else {
+                return true;
+            };
+            let first_inside = starts.partition_point(|&at| at <= start);
+            let is_word_start = |at: usize| starts.binary_search(&at).is_ok();
+            starts.get(first_inside).is_none_or(|&at| at >= end)
+                || is_word_start(start)
+                || is_word_start(end)
+                || end == self.text.len()
+                || keyword.chars().nth(3).is_some()
+                || self.text[end..].starts_with('하')
+        })
+    }
+
+    fn spells(&self, keyword: &str) -> bool {
+        self.occurrences(keyword).any(|meant| meant)
+    }
+}
+
+fn find_ambiguous_korean(norm: &str, compact: &CompactText) -> Option<Keyword> {
     let mut squeezed: Option<String> = None;
     for rule in AMBIGUOUS_KOREAN_STEMS {
-        let total = compact.matches(rule.stem).count();
-        if total == 0 {
+        let meant: Vec<bool> = compact.occurrences(rule.stem).collect();
+        if !meant.contains(&true) {
             continue;
         }
         // Only spacing and list separators may sit inside a benign compound, so
-        // a stem split by other punctuation is counted in `compact` alone.
+        // a stem split by other punctuation is found in `compact` alone.
         let squeezed = squeezed.get_or_insert_with(|| {
-            norm.chars()
-                .filter(|c| !c.is_whitespace() && !matches!(c, '/' | '·' | '・' | '&'))
-                .collect()
+            compose_hangul(
+                norm.chars()
+                    .filter(|c| !c.is_whitespace() && !matches!(c, '/' | '·' | '・' | '&'))
+                    .collect(),
+            )
         });
         if rule.benign_labels.contains(&squeezed.as_str()) {
             continue;
         }
-        let benign = squeezed
+        let benign: Vec<bool> = squeezed
             .match_indices(rule.stem)
-            .filter(|&(at, _)| {
+            .map(|(at, _)| {
                 rule.benign.iter().any(|compound| {
                     compound
                         .find(rule.stem)
@@ -609,8 +673,13 @@ fn find_ambiguous_korean(norm: &str, compact: &str) -> Option<Keyword> {
                         .is_some_and(|tail| tail.starts_with(compound))
                 })
             })
-            .count();
-        if benign < total {
+            .collect();
+        let excused = benign.len() == meant.len()
+            && meant
+                .iter()
+                .zip(&benign)
+                .all(|(&meant, &benign)| benign || !meant);
+        if !excused {
             return Some(Keyword {
                 name: rule.stem,
                 kind: rule.kind,

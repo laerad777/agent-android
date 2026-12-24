@@ -2971,11 +2971,21 @@ async fn wave2_ax_slider_multi_touch_uhid_and_webview_cdp() {
 
     // 5. uhid_key & uhid_mouse happy path + UHID_UNAVAILABLE fallback
     tokio::time::sleep(Duration::from_millis(60)).await;
+    let enter = AndroidAction {
+        action: "uhid_key".into(),
+        key: Some("enter".into()),
+        ..Default::default()
+    };
+    // ENTER could press the Checkout button on this page.
+    assert_eq!(
+        client.act(&enter).await.unwrap_err().code(),
+        "APPROVAL_REQUIRED"
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
     let uk = client
         .act(&AndroidAction {
-            action: "uhid_key".into(),
-            key: Some("enter".into()),
-            ..Default::default()
+            confirm_risky: true,
+            ..enter
         })
         .await
         .unwrap();
@@ -2990,6 +3000,7 @@ async fn wave2_ax_slider_multi_touch_uhid_and_webview_cdp() {
             dx: Some(12),
             dy: Some(-6),
             buttons: Some(1),
+            confirm_risky: true,
             ..Default::default()
         })
         .await

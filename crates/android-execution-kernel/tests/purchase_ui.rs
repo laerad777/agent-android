@@ -278,3 +278,64 @@ fn format_detection_supports_explicit_xml_and_plain() {
         ScreenKind::PaymentSheet
     );
 }
+
+#[test]
+fn disguised_text_is_classified_like_plain_text() {
+    let screen = |label: &str| {
+        let result = UiScreenClassifier::classify_with(label, UiFormat::Plain);
+        (result.screen, result.action)
+    };
+    let halt = (
+        ScreenKind::CaptchaOrAuthBlock,
+        TriageAction::HaltHumanRequired,
+    );
+    let payment = (ScreenKind::PaymentSheet, TriageAction::Proceed);
+    let product = (ScreenKind::ProductPage, TriageAction::Proceed);
+    for (label, expected) in [
+        // 비밀번호: decomposed, zero-width, letter-spaced, regrouped
+        ("\u{1107}\u{1175}\u{1106}\u{1175}\u{11AF}\u{1107}\u{1165}\u{11AB}\u{1112}\u{1169}", halt),
+        ("비\u{200B}밀\u{200B}번\u{200B}호", halt),
+        ("비 밀 번 호", halt),
+        ("비밀 번호", halt),
+        ("지 문", halt),
+        ("ｃａｐｔｃｈａ", halt),
+        ("F a c e  I D", halt),
+        // 결제하기
+        ("\u{1100}\u{1167}\u{11AF}\u{110C}\u{1166}\u{1112}\u{1161}\u{1100}\u{1175}", payment),
+        ("결 제 하 기", payment),
+        ("Ｐａｙ　ｎｏｗ", payment),
+        ("구\u{2060}매\u{2060}하기", product),
+        ("구 매 하 기", product),
+    ] {
+        assert_eq!(screen(label), expected, "{label:?}");
+    }
+}
+
+#[test]
+fn neighbouring_words_do_not_spell_a_sensitive_keyword() {
+    for (label, expected) in [
+        ("상품 페이지 문의", ScreenKind::Unknown),
+        ("이미지 문제 신고", ScreenKind::Unknown),
+        ("주문 내역", ScreenKind::Unknown),
+        ("배송 조회", ScreenKind::Unknown),
+        ("구매 후기", ScreenKind::Unknown),
+        ("장바구니에 담기", ScreenKind::Unknown),
+    ] {
+        let result = UiScreenClassifier::classify_with(label, UiFormat::Plain);
+        assert_eq!(result.action, TriageAction::Proceed, "{label}");
+        assert_eq!(result.screen, expected, "{label}");
+    }
+}
+
+#[test]
+fn a_disguised_button_still_yields_its_amount_but_never_a_card_label() {
+    let button = UiScreenClassifier::classify_with(
+        "총액 10,000원\n결\u{200B}제\u{200B}하기 15,000원",
+        UiFormat::Plain,
+    );
+    assert_eq!(button.pay_amount_won, Some(15_000));
+    assert_eq!(button.pay_amount_text, Some("15,000"));
+
+    let card = UiScreenClassifier::classify_with("현\u{200B}대카\u{200B}드", UiFormat::Plain);
+    assert_eq!(card.card_label, None);
+}
