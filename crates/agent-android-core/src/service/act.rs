@@ -1011,6 +1011,66 @@ impl AndroidClient {
                 | crate::policy::RiskLevel::Block
         ) || tap_risk_triggered
             || dangerous_key_triggered;
+        // The screen this read judged. A card asked now remembers it; a receipt presented now is
+        // held to it. `shown` leaves out a clock, a battery, an animation frame and a tick.
+        let asked_nodes = unread
+            .as_ref()
+            .map_or(&resolved_ax_nodes, |screen| &screen.nodes);
+        let asked_screen = shown(asked_nodes, resolved_target_idx);
+        let asked_screen_digest = crate::approval::approval_screen_digest(&asked_screen);
+        self.approval_broker.remember_last_screen(&asked_screen);
+        // A receipt covers the screen it was given for, and no other. Checked before the receipt
+        // is consumed, so a mismatch asks again instead of burning it. One minted before a screen
+        // was recorded has none, and is refused without a press. A clock, a battery, an animation
+        // frame or a tick is already left out of `asked_screen`, so the same screen still matches.
+        if policy_res.is_ok()
+            && let Some(receipt) = req.approval_receipt.as_ref()
+        {
+            if receipt.screen_digest.is_empty() {
+                policy_res = Err(CoreError::policy(
+                    "APPROVAL_RECEIPT_NO_SCREEN",
+                    "This approval has no screen. It was given before the screen was recorded, so it cannot be pressed. Ask again for the screen that is up.",
+                ));
+            } else if receipt.screen_digest != asked_screen_digest {
+                let (went, came) = self
+                    .approval_broker
+                    .shown_for(&receipt.screen_digest)
+                    .map(|approved| crate::approval::screen_change(&approved, &asked_screen))
+                    .unwrap_or_else(|| (Vec::new(), asked_screen.clone()));
+                let changed = format!(
+                    "went: {}; came: {}",
+                    screen_lines(&went),
+                    screen_lines(&came)
+                );
+                // The receipt is not spent. A card for the screen that is up is opened now, so
+                // the next approval is of that screen.
+                let fresh_args = approval_args(req);
+                let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
+                let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
+                let sess_id = req.session_key.as_deref().unwrap_or("");
+                let card = self.approval_broker.find_or_request_approval_for_screen(
+                    sess_id,
+                    &dev_id,
+                    &lease_id,
+                    &act_name,
+                    &fresh_args,
+                    format!("Approve '{act_name}' on the screen that is up now"),
+                    None,
+                    false,
+                    &asked_screen_digest,
+                );
+                self.approval_broker
+                    .note_shown(&card.card_id, &asked_screen);
+                policy_res = Err(CoreError::policy_with_details(
+                    "APPROVAL_RECEIPT_REQUIRED",
+                    format!(
+                        "The screen changed since this approval ({changed}). Nothing was pressed. Approve card '{}' for the screen that is up.",
+                        card.card_id
+                    ),
+                    json!({ "card_id": card.card_id, "went": went, "came": came }),
+                ));
+            }
+        }
         if policy_res.is_ok() && (action_is_risky || req.approval_receipt.is_some()) {
             let args_val = approval_args(req);
             let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
@@ -1051,9 +1111,21 @@ impl AndroidClient {
                     } else {
                         format!("Approve risky '{act_name}' on {pkg_display}")
                     };
-                    let card = self.approval_broker.find_or_request_approval(
-                        sess_id, &dev_id, &lease_id, &act_name, &args_val, summary, None, false,
+                    // The card remembers the screen this read judged, so the receipt minted from
+                    // it can be held to that screen on the later call that presses.
+                    let card = self.approval_broker.find_or_request_approval_for_screen(
+                        sess_id,
+                        &dev_id,
+                        &lease_id,
+                        &act_name,
+                        &args_val,
+                        summary,
+                        None,
+                        false,
+                        &asked_screen_digest,
                     );
+                    self.approval_broker
+                        .note_shown(&card.card_id, &asked_screen);
                     policy_res = Err(CoreError::policy_with_details(
                         "APPROVAL_RECEIPT_REQUIRED",
                         format!(
@@ -1183,10 +1255,7 @@ impl AndroidClient {
             req.confirm_risky && self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag;
         // An approval of "Pay ₩1,000" is none of "Pay ₩900,000", though "pay" is the risk of both:
         // it covers the same target beside the same sums.
-        let first_nodes = unread
-            .as_ref()
-            .map_or(&resolved_ax_nodes, |screen| &screen.nodes);
-        let first_shown = action_is_risky.then(|| shown(first_nodes, resolved_target_idx));
+        let first_shown = action_is_risky.then(|| asked_screen.clone());
         let judge_second = |risk: TapRisk, same_target: bool| -> CoreResult<()> {
             // Why a screen cannot be read is worded by whichever check saw it first.
             let same_risk = tap_risk.as_ref().is_some_and(|first| {

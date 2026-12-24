@@ -444,10 +444,26 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<Cow<'_, str>>, Vec<u64>) {
     (sums, hidden)
 }
 
+/// The texts of `lines` a person can read, so an error can say what changed.
+pub(super) fn screen_lines(lines: &[String]) -> String {
+    let readable: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| {
+            let text = line.split('\u{1f}').next().unwrap_or(line).trim();
+            (!text.is_empty()).then_some(text)
+        })
+        .collect();
+    if readable.is_empty() {
+        "nothing".to_string()
+    } else {
+        readable.join(", ")
+    }
+}
+
 /// What an approval of a press was given for: the target's name and every text of the screen as it
 /// is drawn, ticks left out. A sum need not name its currency, a recipient holds no number, and two
 /// rows may trade places. The banners and bars of the system are not the screen's.
-pub(super) fn shown(nodes: &[AxNode], target: Option<usize>) -> Vec<String> {
+pub fn shown(nodes: &[AxNode], target: Option<usize>) -> Vec<String> {
     let label = target.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
     let texts = nodes
         .iter()

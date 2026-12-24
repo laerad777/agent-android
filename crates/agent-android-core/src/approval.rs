@@ -169,6 +169,10 @@ pub struct ApprovalCard {
     pub requires_passkey: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_challenge_id: Option<String>,
+    /// SHA-256 hex of the screen the gate judged when it asked. Empty when the card was made
+    /// without a screen. Copied into the receipt, which the MAC then covers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen_digest: String,
 }
 
 impl ApprovalCard {
@@ -1453,6 +1457,14 @@ struct BrokerState {
     /// Consumed receipt IDs mapped to their expiry (pruned once expired; replays fail anyway).
     #[serde(default)]
     consumed_receipts: HashMap<String, u64>,
+    /// The screen lines a card was asked on, keyed by its `screen_digest`, so a later press that
+    /// does not match can say what changed. Kept with the cards; a restart reads the same file.
+    #[serde(default)]
+    shown_screens: HashMap<String, Vec<String>>,
+    /// The screen the gate judged the last time it asked, kept so a receipt minted for that ask
+    /// records the same lines.
+    #[serde(default)]
+    last_asked_screen: Option<Vec<String>>,
 }
 
 /// Thread-safe, optionally `0600` disk-persisted gateway-enforced human approval broker.
@@ -1929,6 +1941,35 @@ impl ApprovalBroker {
         ttl_secs: Option<u64>,
         requires_passkey: bool,
     ) -> ApprovalCard {
+        self.find_or_request_approval_for_screen(
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            summary,
+            ttl_secs,
+            requires_passkey,
+            "",
+        )
+    }
+
+    /// As [`Self::find_or_request_approval`], remembering `screen_digest` on a card it creates.
+    /// A pending card for the same action keeps the screen it was asked on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_or_request_approval_for_screen(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        screen_digest: impl Into<String>,
+    ) -> ApprovalCard {
+        let screen_digest = screen_digest.into();
         let now_ms = now_epoch_ms();
         let session_s = session_id.into();
         let device_s = device_id.into();
@@ -1958,7 +1999,7 @@ impl ApprovalBroker {
                 return existing;
             }
         }
-        self.request_approval_at(
+        self.request_approval_for_screen_at(
             session_s,
             device_s,
             lease_s,
@@ -1968,6 +2009,7 @@ impl ApprovalBroker {
             ttl_secs,
             requires_passkey,
             now_ms,
+            screen_digest,
         )
     }
 
@@ -2010,6 +2052,35 @@ impl ApprovalBroker {
         requires_passkey: bool,
         now_ms: u64,
     ) -> ApprovalCard {
+        self.request_approval_for_screen_at(
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            summary,
+            ttl_secs,
+            requires_passkey,
+            now_ms,
+            "",
+        )
+    }
+
+    /// As [`Self::request_approval_at`], remembering `screen_digest`: the screen the gate judged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_approval_for_screen_at(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        now_ms: u64,
+        screen_digest: impl Into<String>,
+    ) -> ApprovalCard {
         let binding = self.bind(session_id, device_id, lease_id, tool, args);
         let binding_digest = binding.compute_digest();
         let card_id = uuid::Uuid::new_v4().to_string();
@@ -2036,6 +2107,7 @@ impl ApprovalBroker {
             approval_token: None,
             requires_passkey,
             passkey_challenge_id,
+            screen_digest: screen_digest.into(),
         };
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2560,8 +2632,38 @@ pub fn approval_action_digest(binding: &ApprovalBinding, package: &str) -> Strin
     hex_encode(&hasher.finalize())
 }
 
+/// SHA-256 hex of the screen an approval was given for: the lines the gate judged, ticks left out,
+/// in the order the tree draws them.
+pub fn approval_screen_digest(shown: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"agent-android.approval-screen.v1\0");
+    for line in shown {
+        hasher.update((line.len() as u64).to_be_bytes());
+        hasher.update(line.as_bytes());
+    }
+    hex_encode(&hasher.finalize())
+}
+
+/// What changed between the screen an approval was given for and the screen up now: the lines that
+/// went, then the lines that came, each in the order it stands.
+pub fn screen_change(approved: &[String], now: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut left = approved.to_vec();
+    let mut came = Vec::new();
+    for line in now {
+        match left.iter().position(|kept| kept == line) {
+            Some(at) => {
+                left.remove(at);
+            }
+            None => came.push(line.clone()),
+        }
+    }
+    (left, came)
+}
+
 /// HMAC-SHA256-authenticated, single-use receipt proving a human operator approved one exact
-/// action. Bound to `action_digest`, `package`, `control_epoch`, and an expiry.
+/// action. Bound to `action_digest`, `package`, `control_epoch`, an expiry, and `screen_digest`:
+/// the screen the gate judged when it asked. Empty on a receipt minted before that, or for a card
+/// that was never shown a screen; such a receipt is refused rather than pressed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalReceipt {
     pub receipt_id: String,
@@ -2572,6 +2674,9 @@ pub struct ApprovalReceipt {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub mac_b64url: String,
+    /// SHA-256 hex of the screen the approval was given for. Absent on a receipt from before.
+    #[serde(default)]
+    pub screen_digest: String,
 }
 
 /// Unforgeable proof that an [`ApprovalReceipt`] passed MAC, binding, epoch, expiry and
@@ -2617,6 +2722,9 @@ fn receipt_mac_parts(r: &ApprovalReceipt) -> Vec<Vec<u8>> {
     parts.push(r.control_epoch.to_be_bytes().to_vec());
     parts.push(r.issued_at_ms.to_be_bytes().to_vec());
     parts.push(r.expires_at_ms.to_be_bytes().to_vec());
+    // The screen is part of what was approved: a receipt with the digest swapped does not pass.
+    parts.push((r.screen_digest.len() as u64).to_be_bytes().to_vec());
+    parts.push(r.screen_digest.as_bytes().to_vec());
     parts
 }
 
@@ -2649,10 +2757,71 @@ impl ApprovalBroker {
         key.to_vec()
     }
 
+    /// The screen the gate judged last time it asked for a card, so a receipt minted by hand for
+    /// that ask is of the same screen.
+    pub fn last_asked_screen(&self) -> Option<Vec<String>> {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.last_asked_screen.clone()
+    }
+
+    pub fn remember_last_screen(&self, shown: &[String]) {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.last_asked_screen = Some(shown.to_vec());
+        let _ = self.persist_to_disk_locked(&st);
+    }
+
+    /// Remember the screen a pending or decided card was asked on. A card that already has a
+    /// screen keeps it. Returns the digest now on the card.
+    pub fn remember_screen(&self, card_id: &str, shown: &[String]) -> String {
+        let digest = approval_screen_digest(shown);
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let Some(card) = st.cards.get_mut(card_id) else {
+            return String::new();
+        };
+        if card.screen_digest.is_empty() {
+            card.screen_digest = digest;
+        }
+        let kept = card.screen_digest.clone();
+        st.shown_screens.insert(kept.clone(), shown.to_vec());
+        let _ = self.persist_to_disk_locked(&st);
+        kept
+    }
+
+    /// Remember the screen lines a card was asked on, so a press that does not match can name
+    /// what changed. The digest on the card is unchanged.
+    pub fn note_shown(&self, card_id: &str, shown: &[String]) {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let Some(digest) = st.cards.get(card_id).map(|card| card.screen_digest.clone()) else {
+            return;
+        };
+        if digest.is_empty() {
+            return;
+        }
+        st.shown_screens.insert(digest, shown.to_vec());
+        let _ = self.persist_to_disk_locked(&st);
+    }
+
+    /// The screen lines remembered for `digest`, if this broker still has them.
+    pub fn shown_for(&self, digest: &str) -> Option<Vec<String>> {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.shown_screens.get(digest).cloned()
+    }
+
     /// Convert an operator-approved card into a single-use, HMAC-bound [`ApprovalReceipt`].
     ///
     /// The card must be `Decided` with an allow decision and unexpired; it is transitioned to
-    /// `Consumed` so the same human decision can never back two actions.
+    /// `Consumed` so the same human decision can never back two actions. The receipt carries the
+    /// screen the card was asked on.
     pub fn issue_receipt_for_card(
         &self,
         card_id: &str,
@@ -2728,6 +2897,7 @@ impl ApprovalBroker {
         }
         card.status = ApprovalCardStatus::Consumed;
         let action_digest = approval_action_digest(&card.binding, &package);
+        let screen_digest = card.screen_digest.clone();
         let expires_at_ms = card
             .expires_at_ms
             .min(now_ms.saturating_add(DEFAULT_APPROVAL_RECEIPT_TTL_SECS * 1000));
@@ -2740,6 +2910,7 @@ impl ApprovalBroker {
             issued_at_ms: now_ms,
             expires_at_ms,
             mac_b64url: String::new(),
+            screen_digest,
         };
         let key = Self::receipt_key_locked(&mut st);
         receipt.mac_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD

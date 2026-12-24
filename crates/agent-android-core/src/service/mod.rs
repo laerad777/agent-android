@@ -15,7 +15,7 @@ mod wait;
 use self::helpers::*;
 pub use self::helpers::{
     WifiDeviceRecord, adaptive_swipe_duration, evict_stale_wifi_records_by_boot_count,
-    format_human, parse_adb_tls_port, pick_unoccluded_tap_point,
+    format_human, parse_adb_tls_port, pick_unoccluded_tap_point, shown,
 };
 pub use self::resident::ResidentSession;
 pub(crate) use self::resident::{SESSIONS_DIR, recorded_secret_fields, unix_secs};

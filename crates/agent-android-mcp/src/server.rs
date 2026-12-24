@@ -9446,6 +9446,12 @@ mod tests {
                 None,
             )
             .unwrap();
+        // The receipt is of the screen the ask above was refused on.
+        if let Some(screen) = client.approval_broker().last_asked_screen() {
+            client
+                .approval_broker()
+                .remember_screen(&card.card_id, &screen);
+        }
         let receipt = client
             .approval_broker()
             .issue_receipt_for_card(&card.card_id, "com.android.settings", 0)

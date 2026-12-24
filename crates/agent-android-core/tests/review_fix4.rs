@@ -10,7 +10,7 @@ use agent_android_core::{
     FlowRunOptions, InMemorySecretProvider, MockAndroidBackend, ObserveOptions, RpcDispatcher,
     ScriptRunOptions, execute_flow, parse_flow_str, run_script,
 };
-use agent_android_protocol::{AxBounds, InputFastEvent};
+use agent_android_protocol::{AxBounds, InputFastEvent, parse_uiautomator_dump};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -82,6 +82,13 @@ impl Device {
     fn show(&self, nodes: &str) {
         self.backend.state.lock().unwrap().custom_ax_xml =
             Some(format!(r#"<hierarchy rotation="0">{nodes}</hierarchy>"#));
+    }
+
+    /// The screen a banner reads first: the one queued ahead of the screen it closes onto.
+    fn first_queued_screen(&self) -> Option<Vec<String>> {
+        let xml = self.backend.state.lock().unwrap().next_ax_xml.front().cloned()?;
+        let nodes = parse_uiautomator_dump(&xml, false, true).ok()?.nodes;
+        Some(agent_android_core::screen_of(&nodes, None))
     }
 
     /// Fill `value` into the field of a login screen.
@@ -913,36 +920,50 @@ fn taps(device: &Device) -> usize {
         .count()
 }
 
-/// A receipt for `value` as it stands, approved by an operator.
-fn receipt_for(device: &Device, value: &Value) -> Value {
+/// A receipt for `value` as it stands, approved by an operator. The card is the one the gate opened
+/// when it was asked, so the receipt carries the screen that ask judged.
+async fn receipt_for(device: &Device, value: &Value) -> Value {
+    let queued = std::mem::take(&mut device.backend.state.lock().unwrap().next_ax_xml);
     let mut value = value.clone();
     value["session_key"] = json!("sess");
     let action: AndroidAction = serde_json::from_value(value).unwrap();
     let broker = device.client.approval_broker();
-    let card = broker.request_approval(
-        "sess",
-        "REVIEW-FIX4",
-        "",
-        &action.action,
-        &serde_json::to_value(&action).unwrap(),
-        "Approve",
-        Some(60),
-        false,
-    );
-    broker
-        .decide(
-            &card.card_id,
-            ApprovalDecisionKind::AllowOnce,
-            "operator",
-            None,
+    let asked = device.client.act(&action).await;
+    device.backend.state.lock().unwrap().next_ax_xml = queued;
+    let Err(err) = asked else {
+        // A screen that needs no approval has no card. The receipt is of the screen the press
+        // judges first, which a banner reads from the queue.
+        let card = broker.request_approval(
+            "sess",
+            "REVIEW-FIX4",
+            "",
+            &action.action,
+            &serde_json::to_value(&action).unwrap(),
+            "Approve",
+            Some(60),
+            false,
+        );
+        let screen = device.first_queued_screen().or_else(|| broker.last_asked_screen());
+        if let Some(screen) = screen {
+            broker.remember_screen(&card.card_id, &screen);
+        }
+        broker
+            .decide(&card.card_id, ApprovalDecisionKind::AllowOnce, "operator", None)
+            .unwrap();
+        return serde_json::to_value(
+            broker.issue_receipt_for_card(&card.card_id, APP, 0).unwrap(),
         )
         .unwrap();
-    serde_json::to_value(
-        broker
-            .issue_receipt_for_card(&card.card_id, APP, 0)
-            .unwrap(),
-    )
-    .unwrap()
+    };
+    assert_eq!(err.code(), "APPROVAL_RECEIPT_REQUIRED", "{err}");
+    let card_id = err.to_json_envelope()["details"]["card_id"]
+        .as_str()
+        .expect("card_id")
+        .to_string();
+    broker
+        .decide(&card_id, ApprovalDecisionKind::AllowOnce, "operator", None)
+        .unwrap();
+    serde_json::to_value(broker.issue_receipt_for_card(&card_id, APP, 0).unwrap()).unwrap()
 }
 
 /// A risk that shows only when the screen is read again is judged as the approval mode says:
@@ -981,7 +1002,8 @@ async fn a_receipt_covers_only_the_risk_the_first_read_showed() {
         for (first, pressed) in [(&plain, false), (&secret, true)] {
             let (device, mut value) =
                 read_twice(ApprovalPolicyMode::BrokerRequired, how, first, &secret).await;
-            value["approval_receipt"] = receipt_for(&device, &value);
+            value["approval_receipt"] = receipt_for(&device, &value).await;
+            let before = taps(&device);
             let got = device.act(value).await;
             let want = (!pressed).then_some("APPROVAL_RECEIPT_REQUIRED");
             assert_eq!(
@@ -989,7 +1011,7 @@ async fn a_receipt_covers_only_the_risk_the_first_read_showed() {
                 want,
                 "{how:?}: {got:?}"
             );
-            assert_eq!(taps(&device), usize::from(pressed), "{how:?}");
+            assert_eq!(taps(&device) - before, usize::from(pressed), "{how:?}");
         }
     }
 }
@@ -1063,7 +1085,7 @@ async fn a_receipt_does_not_cover_another_button_of_the_same_risk() {
     device.show(&first);
     cover(&device, ReadAgain::Keyboard, &first, &second);
     let mut value = json!({"action": "tap", "selector": "Pay"});
-    value["approval_receipt"] = receipt_for(&device, &value);
+    value["approval_receipt"] = receipt_for(&device, &value).await;
     let got = device.act(value).await;
     assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
     assert_eq!(taps(&device), 0);
@@ -1161,32 +1183,7 @@ async fn an_unchanged_gesture_keeps_its_receipt_and_its_point() {
         cover(&device, how, &secret, &secret);
         let mut value = multi.clone();
         value["banner_guard"] = json!(how == ReadAgain::Banner);
-        let mut asked = value.clone();
-        asked["session_key"] = json!("sess");
-        let action: AndroidAction = serde_json::from_value(asked).unwrap();
-        let broker = device.client.approval_broker();
-        let card = broker.request_approval(
-            "sess",
-            "REVIEW-FIX4",
-            "",
-            "multi_touch",
-            &serde_json::to_value(&action).unwrap(),
-            "Approve",
-            Some(60),
-            false,
-        );
-        broker
-            .decide(
-                &card.card_id,
-                ApprovalDecisionKind::AllowOnce,
-                "operator",
-                None,
-            )
-            .unwrap();
-        let receipt = broker
-            .issue_receipt_for_card(&card.card_id, APP, 0)
-            .unwrap();
-        value["approval_receipt"] = serde_json::to_value(receipt).unwrap();
+        value["approval_receipt"] = receipt_for(&device, &value).await;
         let got = device.act(value).await;
         assert!(got.is_ok(), "{how:?}: {got:?}");
     }
@@ -1232,7 +1229,7 @@ async fn a_receipt_does_not_cover_the_same_button_beside_another_sum() {
             cover(&device, how, &first, &second);
             let mut value = json!({"action": "tap", "selector": "Pay"});
             value["banner_guard"] = json!(how == ReadAgain::Banner);
-            value["approval_receipt"] = receipt_for(&device, &value);
+            value["approval_receipt"] = receipt_for(&device, &value).await;
             let got = device.act(value).await;
             assert_eq!(
                 got.err().as_deref(),
@@ -1797,7 +1794,7 @@ async fn a_key_or_swipe_receipt_is_bound_to_the_screen_of_the_first_read() {
             cover(&device, ReadAgain::Banner, &pay(first), &pay(second));
             let mut value = value.clone();
             value["banner_guard"] = json!(true);
-            value["approval_receipt"] = receipt_for(&device, &value);
+            value["approval_receipt"] = receipt_for(&device, &value).await;
             let got = device.act(value).await;
             assert_eq!(got.as_ref().err().map(String::as_str), want, "{got:?}");
         }
@@ -1818,7 +1815,7 @@ async fn a_receipt_does_not_cover_another_recipient_of_the_same_sum() {
         cover(&device, how, &to("김민수"), &to("이영희"));
         let mut value = json!({"action": "tap", "selector": "송금"});
         value["banner_guard"] = json!(how == ReadAgain::Banner);
-        value["approval_receipt"] = receipt_for(&device, &value);
+        value["approval_receipt"] = receipt_for(&device, &value).await;
         let got = device.act(value).await;
         assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
         assert_eq!(taps(&device), 0);
@@ -1842,7 +1839,7 @@ async fn a_receipt_does_not_follow_a_name_to_the_row_that_took_its_place() {
         cover(&device, how, &first, &second);
         let mut value = json!({"action": "tap", "selector": "Pay"});
         value["banner_guard"] = json!(how == ReadAgain::Banner);
-        value["approval_receipt"] = receipt_for(&device, &value);
+        value["approval_receipt"] = receipt_for(&device, &value).await;
         let got = device.act(value).await;
         assert_eq!(got.err().as_deref(), Some("APPROVAL_RECEIPT_REQUIRED"));
         assert_eq!(taps(&device), 0);
@@ -1932,7 +1929,7 @@ async fn an_unchanged_silent_web_page_keeps_its_receipt() {
         cover(&device, ReadAgain::Banner, &web, &web);
         let mut value = value;
         value["banner_guard"] = json!(true);
-        value["approval_receipt"] = receipt_for(&device, &value);
+        value["approval_receipt"] = receipt_for(&device, &value).await;
         let got = device.act(value.clone()).await;
         assert!(got.is_ok(), "{value}: {got:?}");
     }
