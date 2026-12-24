@@ -253,7 +253,9 @@ impl TypedSecrets {
         let repeats = |text: &str| values.iter().any(|s| text.contains(s.expose()));
         let any_pin = known.iter().any(|f| f.pin);
         // Judged on the screen as it is: hiding text must neither open it nor close it.
-        let sensitive = crate::press_gate::is_sensitive_screen(&dump.nodes);
+        // A password field of the app's own settles it without the walk over the screen.
+        let sensitive = dump.nodes.iter().any(|n| !n.is_ime && n.password)
+            || crate::press_gate::is_sensitive_screen(&dump.nodes);
         // A code of this kind has fewer digits than that, so more are the keys of a keypad.
         let boxes = dump
             .nodes
@@ -261,6 +263,8 @@ impl TypedSecrets {
             .filter(|n| !n.clickable && is_digit_box(&n.text))
             .count()
             < MIN_MATCHED_SECRET_CHARS;
+        // Most nodes say the same thing twice, and finding the words is the costly part.
+        let mut words: HashMap<String, String> = HashMap::new();
         for node in &mut dump.nodes {
             let in_app = known.iter().any(|f| f.package == node.package);
             // A keyboard may offer what was typed as a suggestion.
@@ -297,7 +301,10 @@ impl TypedSecrets {
                 if field && (hidden || is_value_text(name)) {
                     text.clear();
                 } else if hidden {
-                    *text = action_words(text, &values);
+                    *text = words
+                        .entry(std::mem::take(text))
+                        .or_insert_with_key(|hidden| action_words(hidden, &values))
+                        .clone();
                     relabel |= name == "label" && text.is_empty();
                 }
             }
