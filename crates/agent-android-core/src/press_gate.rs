@@ -535,10 +535,10 @@ static ANSWER_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)^\W*(?:ok(?:ay)?|yes|no|confirm|cancel|continue|next|done|submit|proceed|agree|allow|accept|delete|remove|erase|send|pay|verify|sign\s?in|log\s?in|확인|네|예|아니[오요]|취소|다음|계속|완료|동의|삭제|제거|보내기|송금|이체|결제|로그인)\W*$",
     )
 });
-/// Wording of a button that pays, unlike a row that leads to a page about paying.
-static PAY_BUTTON_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// Wording that moves a form on or commits it, unlike that of an entry that leads to a page.
+static COMMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     static_regex(
-        r"(?i)(?:결제|송금|이체|출금|충전|구매|주문)\s*하기|바로\s?(?:결제|구매)|\bpay\s+(?:now|with\b|[$€£₩]|\d)|\b(?:place\s+order|buy\s+now|confirm\s+payment|send\s+money)\b",
+        r"(?i)다음|계속|완료|동의|보내기|신청|진행|제출|(?:하기|확인)\s*[>›→]?$|바로\s?(?:결제|구매)|\b(?:continue|next|confirm|proceed|submit|done|agree|verify|send|pay|place\s+order|buy\s+now)\b",
     )
 });
 /// Buttons of the frame around a page.
@@ -635,18 +635,24 @@ fn is_toggle(node: &AxNode) -> bool {
 }
 
 /// An entry of a list or menu, which leads somewhere: a clickable block that is no button and
-/// stands among its likes, in a list, or across the whole screen. Answers, keypad keys and pay
-/// buttons are never entries.
+/// stands among its likes, in a list, or across the whole screen above the bottom quarter. Answers,
+/// keypad keys and buttons that commit are never entries.
 fn is_row(control: &AxNode, nodes: &[AxNode]) -> bool {
     if control.class_name.contains("Button") || control.role == "button" || is_slider(control) {
         return false;
     }
+    let b = control.bounds;
+    let reach = |edge: fn(&AxNode) -> i32| i64::from(nodes.iter().map(edge).max().unwrap_or(0));
+    let width = reach(|n| n.bounds.x2());
+    let narrow = i64::from(b.width) * 2 < width;
     if wording_in(control, nodes).any(|s| {
-        s.trim().chars().count() == 1 || ANSWER_RE.is_match(s) || PAY_BUTTON_RE.is_match(s)
+        let s = s.trim();
+        (narrow && s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+            || ANSWER_RE.is_match(s)
+            || COMMIT_RE.is_match(s)
     }) {
         return false;
     }
-    let b = control.bounds;
     let alike = nodes.iter().any(|other| {
         let o = other.bounds;
         !std::ptr::eq(other, control)
@@ -662,9 +668,10 @@ fn is_row(control: &AxNode, nodes: &[AxNode]) -> bool {
                 && contains(list, control.center())
         })
     };
+    // A button pinned to the bottom of a page stands there alone, whatever it says.
     let across = || {
-        let width = nodes.iter().map(|n| n.bounds.x2()).max().unwrap_or(0);
-        i64::from(b.width) * 100 >= i64::from(width) * 95
+        i64::from(b.width) * 100 >= width * 95
+            && i64::from(b.y2()) * 4 <= reach(|n| n.bounds.y2()) * 3
             && !wording_in(control, nodes)
                 .any(|s| match_irreversible_destructive_label(s).is_some())
     };

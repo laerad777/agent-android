@@ -502,6 +502,13 @@ async fn pages_that_only_lead_elsewhere_stay_ordinary() {
     );
     for (name, body) in [
         ("Delete account row", row("Delete account", 600) + &wifi),
+        (
+            "rows with chevrons and badges",
+            row("Delete account", 600)
+                + &text(">", 625)
+                + &row("Notifications", 750)
+                + &text("3", 775),
+        ),
         ("회원 탈퇴 row", row("회원 탈퇴", 600) + &wifi),
         ("payment rows", row("결제 알림", 600) + &row("Passwords & accounts", 750) + &wifi),
         ("Passwords header", text("Passwords & accounts", 600) + &back + &wifi),
@@ -552,15 +559,33 @@ async fn answers_and_pay_buttons_drawn_as_blocks_still_count() {
             "two pay methods",
             title("주문서") + &block("카드로 결제하기", 900) + &block("계좌로 결제하기", 1050),
         ),
+        ("lone next", title("이체 금액") + &block("다음으로", 900)),
+        ("lone agree", title("주문서") + &block("동의하고 계속하기", 900)),
         (
-            "keypad",
-            title("결제 비밀번호") + &block("1", 900) + &block("2", 1050),
+            "stacked next",
+            title("이체 금액") + &block("다음 단계", 900) + &block("나중에", 1050),
         ),
     ] {
         let screen = device(&body);
         refused(&screen, json!({"action": "tap", "x": 540, "y": 975}), name).await;
         refused(&screen, json!({"action": "tap", "x": 540, "y": 2350}), name).await;
     }
+
+    // Whatever it says, a lone block at the bottom of the page is its button.
+    let pinned = device(&(title("이체 금액") + &block("이대로 갈게요", 2000)));
+    refused(&pinned, json!({"action": "tap", "x": 540, "y": 2075}), "pinned").await;
+
+    // Keys of a drawn keypad are narrow blocks among their likes.
+    let key = |digit: &str, x: i32| {
+        node(
+            "android.view.View",
+            &format!(r#"text="{digit}" clickable="true""#),
+            [x, 1500, x + 300, 1700],
+            "",
+        )
+    };
+    let keypad = device(&(title("결제 비밀번호") + &key("1", 40) + &key("2", 380)));
+    refused(&keypad, json!({"action": "tap", "x": 190, "y": 1600}), "keypad").await;
 }
 
 #[tokio::test]
