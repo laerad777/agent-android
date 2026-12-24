@@ -47,7 +47,12 @@ struct Cli {
     serial: Option<String>,
 
     /// Explicitly authorize mutating device actions (default: read-only).
-    #[arg(long, global = true, env = "AGENT_ANDROID_ALLOW_CONTROL")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_ANDROID_ALLOW_CONTROL",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     allow_control: bool,
 
     /// Hard-block financial/banking/wallet/crypto packages without confirm_risky override.

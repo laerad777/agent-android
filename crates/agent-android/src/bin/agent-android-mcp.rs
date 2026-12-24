@@ -20,7 +20,11 @@ use clap::Parser;
 )]
 struct McpCli {
     /// Explicitly authorize mutating device control (default: read-only).
-    #[arg(long, env = "AGENT_ANDROID_ALLOW_CONTROL")]
+    #[arg(
+        long,
+        env = "AGENT_ANDROID_ALLOW_CONTROL",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     allow_control: bool,
 
     /// Hard-block financial/banking/wallet/crypto packages without confirm_risky override.
