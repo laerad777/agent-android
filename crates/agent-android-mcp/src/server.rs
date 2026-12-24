@@ -52,7 +52,7 @@ use crate::schemas::{
     VisualQueryParams, WaitAuthParams, WaitParams, WaitReadyParams,
     build_elicitation_complete_notification, build_form_elicitation_request,
     build_tool_definitions_for_profile, build_url_elicitation_request, filter_tools,
-    filter_tools_for_profile, parse_elicitation_result, tool_supports_task,
+    filter_tools_for_profile, parse_elicitation_result, tool_metadata, tool_supports_task,
 };
 use crate::workflows::{WorkflowError, WorkflowGroup, WorkflowRegistry};
 
@@ -1339,7 +1339,7 @@ impl McpServer {
 
         // Local client-side read-only guard (defense-in-depth, enforced BEFORE both local and daemon paths)
         let suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
-        if let Err(err) = self.enforce_local_control_policy(suffix, &args) {
+        if let Err(err) = self.admit_call(suffix, &args) {
             return tool_error_result(&err);
         }
 
@@ -1435,6 +1435,38 @@ impl McpServer {
         self.dispatch_tool_local(suffix, args).await
     }
 
+    /// Every tool call passes here before it runs, in this process or in the daemon. Refuses
+    /// arguments that the checks below would read in one way and the tool in another.
+    fn admit_call(&self, base: &str, args: &Value) -> CoreResult<()> {
+        // `serde_json::from_value` fills a struct from an array by position, so an action in an
+        // array would run without the policy seeing it. What null means is up to the tool.
+        if !matches!(args, Value::Object(_) | Value::Null) {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Tool `arguments` must be a JSON object.",
+            ));
+        }
+        if base == "diagnose" {
+            // The daemon takes these names too, but only the declared ones are confined to
+            // `exports`.
+            for (alias, declared) in [
+                ("html_path", "html_output_path"),
+                ("timeline_path", "timeline_output_path"),
+                ("otel_path", "otel_output_path"),
+            ] {
+                if args.get(alias).is_some() {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("diagnose has no `{alias}`; use `{declared}`."),
+                    ));
+                }
+            }
+        }
+        self.enforce_local_control_policy(base, args)
+    }
+
+    /// What a read-only session may call. Lists the actions that are allowed, so that a new
+    /// tool or action is refused by default.
     fn enforce_local_control_policy(&self, base: &str, args: &Value) -> CoreResult<()> {
         if self.client.policy().allow_control {
             return Ok(());
@@ -1470,8 +1502,8 @@ impl McpServer {
                     .get("auto_acquire")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                matches!(op.as_str(), "acquire" | "renew" | "preempt" | "release")
-                    || (matches!(op.as_str(), "wait" | "watch") && auto_acquire)
+                !(matches!(op.as_str(), "status" | "")
+                    || (matches!(op.as_str(), "wait" | "watch") && !auto_acquire))
             }
             "connect" => {
                 let op = args
@@ -1480,19 +1512,7 @@ impl McpServer {
                     .unwrap_or("list")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(
-                    op.as_str(),
-                    "enable-tcpip"
-                        | "enable_tcpip"
-                        | "switch-usb"
-                        | "switch_usb"
-                        | "connect"
-                        | "connect-mdns"
-                        | "connect_mdns"
-                        | "pair"
-                        | "disconnect"
-                        | "remove"
-                )
+                !matches!(op.as_str(), "list" | "")
             }
             "otg" => {
                 let op = args
@@ -1501,10 +1521,7 @@ impl McpServer {
                     .unwrap_or("probe")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(
-                    op.as_str(),
-                    "start_accessory" | "key" | "mouse" | "abs_touch" | "tap"
-                )
+                !matches!(op.as_str(), "probe" | "")
             }
             "vision_dag" | "visual_query" => args
                 .get("execute")
@@ -1517,7 +1534,7 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "start" | "stop")
+                !matches!(op.as_str(), "status" | "")
             }
             "logcat" => {
                 let op = args
@@ -1526,13 +1543,26 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "start" | "stop")
+                !matches!(op.as_str(), "status" | "read" | "")
             }
             "wait_ready" => args
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            _ => false,
+            // Stopping is allowed to everyone. `estop clear` and `resume` are operator-only.
+            "pause" | "estop" => false,
+            // The tool groups are shared by every session of this server.
+            "manage_workflows" => {
+                let op = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                !matches!(op.as_str(), "list" | "")
+            }
+            // A tool that may change something is refused until it gets a line of its own here.
+            _ => !tool_metadata(base).1.read_only_hint,
         };
         if denied {
             return Err(CoreError::policy(
@@ -1704,7 +1734,7 @@ impl McpServer {
         base: &str,
         args: &Value,
     ) -> Option<CoreResult<(Value, Option<InlineImageBlock>)>> {
-        if let Err(err) = self.enforce_local_control_policy(base, args) {
+        if let Err(err) = self.admit_call(base, args) {
             return Some(Err(err));
         }
         if self.has_strict_local_policy_override() {
@@ -10350,5 +10380,428 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    fn mock_server(allow_control: bool, dir: &Path) -> McpServer {
+        let client = AndroidClient::mock(allow_control, false, false, None, Some(dir));
+        McpServer::new(Arc::new(client), "android_", None, SchemaProfile::Gemini)
+    }
+
+    fn result_text(res: &Value) -> &str {
+        res["content"][0]["text"].as_str().unwrap()
+    }
+
+    /// Every way to change the tool groups. The names are trimmed and matched in any case.
+    fn workflow_changes() -> Vec<Value> {
+        vec![
+            json!({ "action": "disable", "group": "safety" }),
+            json!({ "action": " DISABLE ", "groups": ["core", "input", "safety"] }),
+            json!({ "action": "enable", "group": "vision" }),
+            json!({ "action": "reset" }),
+            json!({ "action": "no_such_action" }),
+        ]
+    }
+
+    /// Platform IPC endpoint for a test daemon under `dir` (Unix socket or Windows named pipe).
+    fn test_ipc_endpoint(dir: &Path, label: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let _ = label;
+            dir.join("daemon.sock")
+        }
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+            let tag: String = label
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            PathBuf::from(format!(
+                r"\\.\pipe\agent-android-test-{}-{user}-{tag}",
+                std::process::id()
+            ))
+        }
+    }
+
+    /// A resident daemon that allows control.
+    async fn control_daemon(ep: &Path, dir: &Path) -> tokio::task::JoinHandle<CoreResult<()>> {
+        let client = AndroidClient::mock(true, false, false, None, Some(dir));
+        let daemon = tokio::spawn(agent_android_core::serve_ipc_until(
+            ep.to_path_buf(),
+            Arc::new(client),
+            std::future::pending::<()>(),
+        ));
+        for _ in 0..80 {
+            if agent_android_core::daemon_is_alive(ep).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(agent_android_core::daemon_is_alive(ep).await);
+        daemon
+    }
+
+    #[tokio::test]
+    async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = test_ipc_endpoint(tmp.path(), "read-only");
+        let daemon = control_daemon(&ep, tmp.path()).await;
+
+        for srv in [
+            mock_server(false, tmp.path()),
+            // The daemon behind this one allows control.
+            mock_server(false, tmp.path()).with_daemon_endpoint(ep.clone()),
+        ] {
+            let all = srv.active_tools().len();
+            srv.workflows().disable(WorkflowGroup::Vision).unwrap();
+            let before = srv.active_tools().len();
+            assert!(before < all);
+            for args in workflow_changes() {
+                let res = srv.call_tool("android_manage_workflows", args.clone()).await;
+                assert_eq!(res["isError"], true, "{args}: {}", result_text(&res));
+                assert!(result_text(&res).contains("CONTROL_DISABLED"), "{args}");
+                let direct = srv.try_dispatch_via_daemon(&ep, "manage_workflows", &args).await;
+                assert_eq!(direct.unwrap().unwrap_err().code(), "CONTROL_DISABLED", "{args}");
+                assert_eq!(srv.active_tools().len(), before, "{args}");
+            }
+            for action in ["list", " LIST ", ""] {
+                let res = srv
+                    .call_tool("android_manage_workflows", json!({ "action": action }))
+                    .await;
+                assert_eq!(res["isError"], false, "{action:?}: {}", result_text(&res));
+            }
+        }
+        // The daemon has no such method, so there is nothing to reach around the server.
+        let err = call_ipc(&ep, "manage_workflows", json!({ "action": "reset" })).await;
+        assert!(err.is_err(), "{err:?}");
+        daemon.abort();
+    }
+
+    /// Arguments that turn off every tool group: by name, and by the position of the fields.
+    fn disable_all_groups() -> [Value; 2] {
+        let groups = WorkflowGroup::ALL.map(WorkflowGroup::as_str);
+        [
+            json!({ "action": "disable", "groups": groups }),
+            json!(["disable", null, groups, null]),
+        ]
+    }
+
+    /// `POST /mcp` as `session`, or as a new one. Returns the session and the JSON-RPC result.
+    async fn post_mcp(port: u16, token: &str, session: &str, method: &str, params: Value) -> (String, Value) {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+        let header = if session.is_empty() {
+            String::new()
+        } else {
+            format!("Mcp-Session-Id: {session}\r\n")
+        };
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        let session = resp.lines().find_map(|l| l.strip_prefix("Mcp-Session-Id: ")).unwrap();
+        let (_, json) = resp.split_once("\r\n\r\n").unwrap();
+        let reply: Value = serde_json::from_str(json.trim()).unwrap();
+        (session.trim().to_string(), reply["result"].clone())
+    }
+
+    /// Two HTTP sessions on one server: the first turns off every tool group, the second looks.
+    /// Returns the tools the second one lost.
+    async fn tools_another_session_loses(allow_control: bool, disable: Value) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = Arc::new(mock_server(allow_control, tmp.path()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let http = tokio::spawn(serve_http_mcp_on_listener(srv, listener, "127.0.0.1", false));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let token = std::fs::read_to_string(tmp.path().join("mcp_http.token")).unwrap();
+        let token = token.trim();
+
+        let (one, _) = post_mcp(port, token, "", "initialize", json!({})).await;
+        let (two, _) = post_mcp(port, token, "", "initialize", json!({})).await;
+        assert_ne!(one, two);
+        let names = async || -> Vec<String> {
+            let (_, list) = post_mcp(port, token, &two, "tools/list", json!({})).await;
+            let tools = list["tools"].as_array().unwrap();
+            tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let before = names().await;
+        let disable = json!({ "name": "android_manage_workflows", "arguments": disable });
+        post_mcp(port, token, &one, "tools/call", disable).await;
+        let after = names().await;
+
+        for (tool, args) in [
+            ("android_pause", json!({ "reason": "test" })),
+            ("android_estop", json!({ "action": "status" })),
+            ("android_estop", json!({ "reason": "test" })),
+        ] {
+            let call = json!({ "name": tool, "arguments": args });
+            let (_, res) = post_mcp(port, token, &two, "tools/call", call).await;
+            assert_eq!(res["isError"], false, "{tool}: {}", result_text(&res));
+        }
+        http.abort();
+        before.into_iter().filter(|name| !after.contains(name)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_read_only_session_cannot_take_tools_away_from_another_one() {
+        for disable in disable_all_groups() {
+            let lost = tools_another_session_loses(false, disable.clone()).await;
+            assert_eq!(lost, Vec::<String>::new(), "{disable}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_session_can_turn_off_pause_and_emergency_stop() {
+        let [disable, _] = disable_all_groups();
+        let lost = tools_another_session_loses(true, disable).await;
+        assert!(lost.contains(&"android_act".to_string()), "{lost:?}");
+        for tool in ["android_pause", "android_estop", "android_manage_workflows"] {
+            assert!(!lost.contains(&tool.to_string()), "{tool}");
+        }
+    }
+
+    /// Calls of the tools that the catalog marks as able to change something:
+    /// `(tool, allowed in a read-only session, refused there)`.
+    fn read_only_calls() -> Vec<(&'static str, Vec<Value>, Vec<Value>)> {
+        let calls = |field: &str, names: &[&str]| -> Vec<Value> {
+            names.iter().map(|name| json!({ field: name })).collect()
+        };
+        let any = || vec![json!({})];
+        let execute = |yes: bool| vec![json!({ "execute": yes })];
+        vec![
+            ("act", vec![], any()),
+            ("batch", vec![], any()),
+            ("push", vec![], any()),
+            ("fill_secret", vec![], any()),
+            ("script", vec![], any()),
+            ("flow", vec![], any()),
+            // Stopping is allowed to everyone.
+            ("pause", any(), vec![]),
+            ("estop", [any(), calls("action", &["trigger", "status"])].concat(), vec![]),
+            (
+                "control_lock",
+                [any(), calls("operation", &["status", "", "wait"])].concat(),
+                [
+                    calls("operation", &["acquire", "renew", "preempt", "release", "new"]),
+                    vec![json!({ "operation": "wait", "auto_acquire": true })],
+                ]
+                .concat(),
+            ),
+            ("wait_ready", any(), vec![json!({ "auto_acquire": true })]),
+            (
+                "connect",
+                [any(), calls("action", &["list", ""])].concat(),
+                calls(
+                    "action",
+                    &[
+                        "connect", "connect-mdns", "connect_mdns", "disconnect", "remove", "pair",
+                        "enable-tcpip", "enable_tcpip", "switch-usb", "switch_usb", "new",
+                    ],
+                ),
+            ),
+            (
+                "otg",
+                [any(), calls("action", &["probe", ""])].concat(),
+                calls("action", &["start_accessory", "key", "mouse", "abs_touch", "tap", "new"]),
+            ),
+            (
+                "vdisplay",
+                calls("action", &["list", "capture"]),
+                [any(), calls("action", &["create", "handoff", "park", "unpark", "destroy", "new"])]
+                    .concat(),
+            ),
+            (
+                "dnd",
+                [any(), calls("action", &["status"])].concat(),
+                calls("action", &["on", "off", "priority", "alarms", "none", "new"]),
+            ),
+            (
+                "record",
+                [any(), calls("action", &["status", ""])].concat(),
+                calls("action", &["start", "stop", "new"]),
+            ),
+            (
+                "logcat",
+                [any(), calls("action", &["status", "read", ""])].concat(),
+                calls("action", &["start", "stop", "new"]),
+            ),
+            (
+                "manage_workflows",
+                [any(), calls("action", &["list", ""])].concat(),
+                calls("action", &["enable", "disable", "reset", "new"]),
+            ),
+            ("visual_query", [any(), execute(false)].concat(), execute(true)),
+            ("vision_dag", [any(), execute(false)].concat(), execute(true)),
+        ]
+    }
+
+    #[test]
+    fn every_tool_that_can_change_something_is_refused_in_a_read_only_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read_only = mock_server(false, tmp.path());
+        let control = mock_server(true, tmp.path());
+        let refused = |srv: &McpServer, tool: &str, args: &Value| {
+            let verdict = srv.enforce_local_control_policy(tool, args);
+            verdict.is_err_and(|err| err.code() == "CONTROL_DISABLED")
+        };
+
+        let calls = read_only_calls();
+        for def in read_only.tools() {
+            let tool = def.name.strip_prefix("android_").unwrap();
+            let marked_read_only = def.annotations.as_ref().unwrap().read_only_hint;
+            let listed = calls.iter().any(|(name, ..)| *name == tool);
+            assert_ne!(
+                marked_read_only, listed,
+                "{tool}: add it to `read_only_calls`, or mark it read-only in `tool_metadata`"
+            );
+            if marked_read_only {
+                assert!(!refused(&read_only, tool, &json!({})), "{tool}");
+            }
+        }
+        for (tool, allowed, denied) in &calls {
+            let name = format!("android_{tool}");
+            assert!(read_only.tools().iter().any(|t| t.name == name), "{tool} is not a tool");
+            for args in allowed {
+                assert!(!refused(&read_only, tool, args), "{tool} {args}");
+            }
+            for args in denied {
+                assert!(refused(&read_only, tool, args), "{tool} {args}");
+                assert!(!refused(&control, tool, args), "{tool} {args}");
+            }
+        }
+        // A tool that nobody has classified yet.
+        assert!(refused(&read_only, "brand_new_tool", &json!({})));
+    }
+
+    #[tokio::test]
+    async fn every_tool_refuses_arguments_that_are_not_an_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = test_ipc_endpoint(tmp.path(), "tool-refuses");
+        let missing = test_ipc_endpoint(tmp.path(), "tool-refuses-missing");
+        let daemon = control_daemon(&ep, tmp.path()).await;
+        let malformed = [
+            json!([]),
+            json!(["disable", "safety"]),
+            json!([{ "action": "stop" }]),
+            json!("stop"),
+            json!(""),
+            json!(7),
+            json!(true),
+            json!(false),
+        ];
+        for allow_control in [false, true] {
+            for srv in [
+                mock_server(allow_control, tmp.path()),
+                mock_server(allow_control, tmp.path()).with_daemon_endpoint(ep.clone()),
+                mock_server(allow_control, tmp.path()).with_daemon_endpoint(missing.clone()),
+            ] {
+                for def in srv.tools() {
+                    let tool = def.name.strip_prefix("android_").unwrap();
+                    for args in &malformed {
+                        let res = srv.call_tool(&def.name, args.clone()).await;
+                        assert_eq!(res["isError"], true, "{tool} {args}");
+                        assert!(
+                            result_text(&res).contains("must be a JSON object"),
+                            "{tool} {args}: {}",
+                            result_text(&res)
+                        );
+                        let direct = srv.try_dispatch_via_daemon(&ep, tool, args).await;
+                        let err = direct.unwrap().unwrap_err();
+                        assert_eq!(err.code(), "INVALID_PARAMS", "{tool} {args}");
+                    }
+                }
+                assert_eq!(srv.active_tools().len(), srv.tools().len());
+                assert!(!srv.client.policy().is_paused());
+            }
+        }
+        let status = call_ipc(&ep, "estop_status", json!({})).await.unwrap();
+        assert_eq!(status["active"], false, "{status}");
+
+        // Without arguments, or with null, stopping works as before.
+        for tool in ["android_pause", "android_estop"] {
+            for params in [json!({ "name": tool }), json!({ "name": tool, "arguments": null })] {
+                let srv = mock_server(false, tmp.path()).with_daemon_endpoint(ep.clone());
+                let call = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params
+                });
+                let reply = srv.handle_json_line(&call.to_string()).await.unwrap();
+                assert_eq!(reply["result"]["isError"], false, "{call}: {reply}");
+            }
+        }
+        daemon.abort();
+    }
+
+    /// The raw text matters here: a `Value` cannot hold the same key twice.
+    #[tokio::test]
+    async fn a_read_only_stdio_session_cannot_hide_a_change_of_the_tool_groups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = Arc::new(mock_server(false, tmp.path()));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let run = tokio::spawn(Arc::clone(&srv).run_io(server_in, server_out));
+        let mut reader = BufReader::new(client_out);
+        let all = srv.active_tools().len();
+        let [by_name, by_position] = disable_all_groups();
+        for arguments in [
+            format!(r#""arguments":{by_name}"#),
+            format!(r#""arguments":{by_position}"#),
+            format!(r#""arguments":{{"action":"list"}},"arguments":{by_position}"#),
+            r#""arguments":["enable","safety"]"#.to_string(),
+            r#""arguments":["reset"]"#.to_string(),
+            r#""arguments":{"action":"list","action":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"action":"list","\u0061ction":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"Action":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"op":"disable","operation":"disable","group":"safety"}"#.to_string(),
+            r#""arguments":{"action":["disable"],"group":"safety"}"#.to_string(),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"android_manage_workflows",{arguments}}}}}"#
+            );
+            client_in.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{arguments}: {reply}");
+            assert_eq!(srv.active_tools().len(), all, "{arguments}");
+        }
+        drop(client_in);
+        run.await.unwrap().unwrap();
+    }
+
+    /// The daemon takes `html_path` for `html_output_path`, and so on.
+    #[tokio::test]
+    async fn diagnose_writes_nothing_outside_exports_under_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ep = test_ipc_endpoint(tmp.path(), "diagnose");
+        let daemon = control_daemon(&ep, tmp.path()).await;
+        for srv in [
+            mock_server(false, tmp.path()),
+            mock_server(false, tmp.path()).with_daemon_endpoint(ep.clone()),
+        ] {
+            for (alias, file) in [
+                ("html_path", "a.html"),
+                ("timeline_path", "b.html"),
+                ("otel_path", "observe-delta-cache.json"),
+            ] {
+                let path = tmp.path().join(file);
+                std::fs::write(&path, "kept").unwrap();
+                let res = srv.call_tool("android_diagnose", json!({ alias: file })).await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept", "{alias}");
+                assert_eq!(res["isError"], true, "{alias}: {}", result_text(&res));
+            }
+            let args = json!({ "html_output_path": "report.html" });
+            let res = srv.call_tool("android_diagnose", args).await;
+            assert_eq!(res["isError"], false, "{}", result_text(&res));
+            assert!(tmp.path().join("exports/report.html").exists());
+        }
+        daemon.abort();
     }
 }

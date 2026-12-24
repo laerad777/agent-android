@@ -135,6 +135,11 @@ impl WorkflowGroup {
     }
 }
 
+/// Tools that stay on whatever groups are disabled. The groups are shared by every session of a
+/// server: without `pause` and `estop` nobody could stop the device over MCP, and without
+/// `manage_workflows` nobody could turn a group back on.
+pub const ALWAYS_ENABLED_TOOL_SUFFIXES: &[&str] = &["manage_workflows", "pause", "estop"];
+
 /// Error returned by [`WorkflowRegistry`] when its internal lock is poisoned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowError {
@@ -199,12 +204,10 @@ impl WorkflowRegistry {
         }
     }
 
-    /// `true` when the tool `suffix` is currently active.
-    ///
-    /// `manage_workflows` is always active so a client can never lock itself out of
-    /// re-enabling workflow groups.
+    /// `true` when the tool `suffix` is currently active (always for
+    /// [`ALWAYS_ENABLED_TOOL_SUFFIXES`]).
     pub fn is_tool_enabled(&self, suffix: &str) -> bool {
-        if suffix == "manage_workflows" {
+        if ALWAYS_ENABLED_TOOL_SUFFIXES.contains(&suffix) {
             return true;
         }
         let group = WorkflowGroup::for_tool_suffix(suffix);
@@ -320,6 +323,10 @@ impl WorkflowRegistry {
             "list_changed_notified": changed,
             "revision": self.revision(),
             "enabled_groups": guard.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+            "always_enabled_tools": ALWAYS_ENABLED_TOOL_SUFFIXES
+                .iter()
+                .map(|s| format!("{prefix}{s}"))
+                .collect::<Vec<_>>(),
             "groups": groups,
         }))
     }
@@ -346,6 +353,25 @@ mod tests {
                 "tool {suffix} is missing from WorkflowGroup::tool_suffixes"
             );
         }
+    }
+
+    #[test]
+    fn stopping_the_device_stays_possible_in_every_registry_state() {
+        let none = WorkflowRegistry::with_enabled([]);
+        let disabled = WorkflowRegistry::new();
+        assert!(disabled.disable_many(&WorkflowGroup::ALL).unwrap());
+        let poisoned = WorkflowRegistry::new();
+        poison_workflows(&poisoned);
+        for reg in [&none, &disabled, &poisoned] {
+            for suffix in ["pause", "estop", "manage_workflows"] {
+                assert!(reg.is_tool_enabled(suffix), "{suffix}");
+            }
+            assert!(!reg.is_tool_enabled("control_lock"));
+        }
+        assert_eq!(
+            disabled.status_json("android_", true).unwrap()["always_enabled_tools"],
+            json!(["android_manage_workflows", "android_pause", "android_estop"])
+        );
     }
 
     #[test]
