@@ -8,6 +8,10 @@
 - **Secrets only go into password fields.** A plain field, such as a one-time code or token box, is refused with `SECRET_FIELD_REQUIRED`. Enter those by hand.
 - **Rust API:** `SecretProvider::allowed_packages` reads the variable above by default; `InMemorySecretProvider` needs `bind(alias, packages)`.
 
+### Action required if you pass `--runtime-dir` or set `AGENT_ANDROID_RUNTIME_DIR`
+
+- The directory is claimed with a `.agent-android-owner` file. One without it that already holds a state file name (`taint.json`, `pause.json`, `approvals.json`, …) is refused with `UNSAFE_RUNTIME_DIR`, so a directory used by an earlier version needs `touch <dir>/.agent-android-owner` once.
+
 ### Other behaviour changes
 
 - When the helper socket cannot start, clipboard writes and helper text input now return an error instead of passing the text on the `adb` command line.

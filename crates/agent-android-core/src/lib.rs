@@ -158,8 +158,8 @@ pub use privacy::{
 pub use qa_harness::{QaCheckResult, QaCheckStatus, QaSummary, run_qa_read_only};
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
 pub use runtime_paths::{
-    RUNTIME_DIR_ENV, ensure_private_dir, read_private_bytes, resolve_runtime_dir,
-    validate_mcp_output_path, write_private_bytes,
+    RUNTIME_DIR_ENV, claim_user_runtime_dir, ensure_private_dir, read_private_bytes,
+    resolve_runtime_dir, validate_mcp_output_path, write_private_bytes,
 };
 pub use scripting::{
     DEFAULT_SCRIPT_CPU_SLICE_MS, DEFAULT_SCRIPT_MAX_CPU_MS, DEFAULT_SCRIPT_MAX_HOST_CALLS,

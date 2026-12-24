@@ -20,8 +20,8 @@ use agent_android_core::{
     FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions,
     Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SteeringQueue, TaskEvalSpec,
     WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
-    ensure_private_dir, find_script, flow_report_to_junit, format_bench_summary_markdown,
+    check_latency_regression, claim_user_runtime_dir, compute_latency_stats, daemon_is_alive,
+    default_ipc_endpoint, ensure_private_dir, find_script, flow_report_to_junit, format_bench_summary_markdown,
     format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
     parse_flow_file, render_junit_xml, resolve_runtime_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
@@ -1379,6 +1379,11 @@ async fn run_cli(mut cli: Cli) -> i32 {
             remove,
         );
         return finish_result("add-mcp", res, &cli);
+    }
+
+    // Everything below may write state into the runtime directory.
+    if let Err(err) = claim_user_runtime_dir(cli.runtime_dir.as_deref()) {
+        return finish_result(cmd_name, Err(err), &cli);
     }
 
     // `serve-mirror`: loopback-only live viewer; read-only unless the human passed --allow-control.

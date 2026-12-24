@@ -600,3 +600,38 @@ fn fill_secret_is_bound_by_the_host_and_refuses_a_plain_field() {
     let bound = attempt(&[("AGENT_ANDROID_ALIAS_PACKAGES_DEMO", "com.android.settings")]);
     assert!(bound.contains("SECRET_FIELD_REQUIRED"), "{bound}");
 }
+
+#[test]
+fn a_users_folder_with_files_under_our_names_is_refused_and_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = tmp.path().join("pause.json");
+    std::fs::write(&mine, "my own notes").unwrap();
+
+    for (binary, args) in [
+        (env!("CARGO_BIN_EXE_agent-android"), &["--mock", "pause"][..]),
+        (env!("CARGO_BIN_EXE_agent-android-mcp"), &["--mock"][..]),
+    ] {
+        let out = program(binary, tmp.path(), args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains(".agent-android-owner"), "{said}");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "my own notes");
+    }
+    assert_eq!(file_count(tmp.path()), 1);
+}
+
+#[test]
+fn a_folder_claimed_once_keeps_being_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        ok(cli(tmp.path(), &["--mock", "pause"]));
+    }
+    assert!(tmp.path().join(".agent-android-owner").is_file());
+}

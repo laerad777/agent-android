@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_android_core::{AndroidClient, ApprovalPolicyMode, default_ipc_endpoint};
+use agent_android_core::{
+    AndroidClient, ApprovalPolicyMode, claim_user_runtime_dir, default_ipc_endpoint,
+};
 use agent_android_mcp::{McpServer, SchemaProfile, ToolProfile, validate_catalog};
 use anyhow::Result;
 use clap::Parser;
@@ -106,6 +108,9 @@ async fn main() -> Result<()> {
         )
     })?;
 
+    if !args.print_tools {
+        claim_user_runtime_dir(args.runtime_dir.as_deref())?;
+    }
     let mut client = if args.mock || args.print_tools {
         AndroidClient::mock(
             args.allow_control,

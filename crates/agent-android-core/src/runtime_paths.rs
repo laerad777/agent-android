@@ -29,6 +29,50 @@ pub fn resolve_runtime_dir(explicit: Option<&Path>) -> PathBuf {
         .join("agent-android")
 }
 
+/// The file that says agent-android made the state files of a user's runtime directory.
+const OWNER_MARK: &str = ".agent-android-owner";
+
+/// Claim a runtime directory the user picked (`--runtime-dir`, else [`RUNTIME_DIR_ENV`]) before
+/// anything is written to it: one that has no owner mark and already holds something under a name
+/// of ours is refused. The default directory is the program's own and is not checked.
+pub fn claim_user_runtime_dir(explicit: Option<&Path>) -> CoreResult<()> {
+    if explicit.is_none() && std::env::var(RUNTIME_DIR_ENV).map_or(true, |v| v.trim().is_empty()) {
+        return Ok(());
+    }
+    let dir = resolve_runtime_dir(explicit);
+    create_missing_private_dirs(&dir)?;
+    let mark = dir.join(OWNER_MARK);
+    let marked = || std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file());
+    if marked() {
+        return Ok(());
+    }
+    let taken = CONTROL_PLANE_DENYLIST_NAMES
+        .iter()
+        .chain(OTHER_STATE_NAMES)
+        .find(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
+    // Looked at again: another process may have claimed the directory and written meanwhile.
+    if let Some(name) = taken
+        && !marked()
+    {
+        return Err(CoreError::coded(
+            "UNSAFE_RUNTIME_DIR",
+            format!(
+                "Refusing runtime directory {}: it holds `{name}` but no `{OWNER_MARK}` saying agent-android made it. Use an empty directory, or, if these files are agent-android's, create an empty {}.",
+                dir.display(),
+                mark.display()
+            ),
+        ));
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&mark)
+    {
+        Err(err) if !marked() => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
 fn refuse_symlink_dir(dir: &Path) -> CoreResult<()> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
@@ -192,6 +236,16 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "takeover.lock",
     "daemon.sock",
     "wifi_devices.json",
+];
+
+/// What else [`claim_user_runtime_dir`] looks for: state the MCP path check covers otherwise.
+const OTHER_STATE_NAMES: &[&str] = &[
+    crate::service::SESSIONS_DIR,
+    "quarantine",
+    "device-control",
+    "mock-control",
+    "observe-delta-cache.json",
+    "agent-android-helper.dex",
 ];
 
 fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
