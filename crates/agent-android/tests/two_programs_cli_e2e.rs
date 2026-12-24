@@ -1,4 +1,5 @@
-//! Two programs on one device: one presses at a time, against a fake `adb`.
+//! Two programs on one device: one presses at a time, and what a press leaves unfinished is told to
+//! the next, against a fake `adb`.
 
 #![cfg(unix)]
 #![forbid(unsafe_code)]
@@ -13,6 +14,7 @@ use tempfile::TempDir;
 
 /// A shop screen with a `Place order` button that is gone once it has been pressed. A press takes
 /// two seconds to arrive: `sending` appears when it starts, a line in `pressed` when it lands.
+/// While `lose` exists, the answer to a press is lost.
 fn fake_adb(dir: &Path) {
     let script = format!(
         r#"#!/bin/sh
@@ -23,7 +25,7 @@ case "$*" in
     if [ -e "$d/pressed" ]; then what='class="android.widget.TextView" text="Order placed"'
     else what='class="android.widget.Button" text="Place order" clickable="true"'; fi
     echo "<hierarchy rotation=\"0\"><node $what package=\"com.example.shop\" enabled=\"true\" bounds=\"[40,900][1040,1000]\" /></hierarchy>" ;;
-  *"--once inject_tap"*) : > "$d/sending"; sleep 2; echo tap >> "$d/pressed"; echo '{{"ok":true}}' ;;
+  *"--once inject_tap"*) : > "$d/sending"; sleep 2; echo tap >> "$d/pressed"; [ -e "$d/lose" ] || echo '{{"ok":true}}' ;;
   *"wm size"*) echo 'Physical size: 1080x2400' ;;
   *"wm density"*) echo 'Physical density: 420' ;;
 esac
@@ -64,7 +66,11 @@ fn answer(program: Child) -> String {
     };
     let value: Value = serde_json::from_slice(&text)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&text)));
-    value["error"].as_str().unwrap_or("done").to_string()
+    let message = value["message"].as_str().unwrap_or_default();
+    match value["error"].as_str() {
+        Some(code) => format!("{code}: {message}"),
+        None => "done".to_string(),
+    }
 }
 
 /// Start a tap and wait until its press is on the way.
@@ -107,6 +113,23 @@ fn the_turn_of_a_killed_program_is_taken_over() {
     first.wait().unwrap();
     let started = Instant::now();
     // Not kept waiting, and told that the press of the dead one has no outcome.
-    assert_eq!(answer(tap(dir.path()).spawn().unwrap()), "SESSION_TAINTED");
-    assert!(started.elapsed() < Duration::from_secs(20));
+    let next = answer(tap(dir.path()).spawn().unwrap());
+    assert!(started.elapsed() < Duration::from_secs(20), "{next}");
+    assert_names_the_press(&next);
+}
+
+#[test]
+fn a_press_whose_answer_was_lost_is_named() {
+    let dir = TempDir::new().unwrap();
+    fake_adb(dir.path());
+    std::fs::write(dir.path().join("lose"), "").unwrap();
+    let first = answer(tap(dir.path()).spawn().unwrap());
+    assert!(first.starts_with("INPUT_TRANSPORT_ERROR"), "{first}");
+    assert_names_the_press(&answer(tap(dir.path()).spawn().unwrap()));
+}
+
+fn assert_names_the_press(refusal: &str) {
+    for said in ["SESSION_TAINTED", "`tap`", "selector 'Place order'"] {
+        assert!(refusal.contains(said), "{said}: {refusal}");
+    }
 }

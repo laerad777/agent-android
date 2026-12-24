@@ -1048,3 +1048,29 @@ async fn ordinary_words_of_other_languages_still_press() {
     }
     assert!(refused.is_empty(), "{refused:#?}");
 }
+
+/// F6: an observation that did not show the screen does not settle an unknown outcome.
+#[tokio::test]
+async fn a_blocked_or_empty_capture_does_not_clear_the_taint() {
+    let device = Device::new();
+    let cancel = button("Cancel", WIDE);
+    device.show(&cancel);
+    device
+        .client
+        .taint()
+        .mark_tainted("tap", "synthetic unknown outcome", None);
+    device.backend.state.lock().unwrap().flag_secure = true;
+    device.observe().await;
+    device.refused(tap(false), "SESSION_TAINTED").await;
+    {
+        let mut state = device.backend.state.lock().unwrap();
+        state.flag_secure = false;
+        state.mock_png_override = Some(Vec::new());
+    }
+    device.show("");
+    device.observe().await;
+    device.refused(tap(false), "SESSION_TAINTED").await;
+    device.show(&cancel);
+    device.observe().await;
+    device.act(tap(false)).await.unwrap();
+}

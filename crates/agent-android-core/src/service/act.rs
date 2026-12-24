@@ -29,7 +29,7 @@ use crate::policy::{
     match_irreversible_destructive_label, focused_control, pressed_control,
     sensitive_packages_by_area,
 };
-use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
+use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes, redact_text};
 use crate::runtime_paths::validate_mcp_output_path;
 use crate::secrets::{
     SecretAccessScope, ZeroizingSecret, alias_packages_env_name, validate_secret_alias,
@@ -47,6 +47,38 @@ type PinnedRef<'a> = (
 );
 
 impl AndroidClient {
+    /// What `req` is aimed at, named for whoever finds it unfinished. Never what it types.
+    fn aimed_at(&self, req: &AndroidAction) -> String {
+        let named = |name: &str| {
+            quoted(&redact_text(name, false, RedactionMode::Irreversible, None).0)
+        };
+        if let Some(element_ref) = req.element_ref.as_deref() {
+            let (base_ref, _) = parse_generation_pinned_ref(element_ref);
+            let observed = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
+            let label = observed
+                .iter()
+                .flat_map(|o| &o.elements)
+                .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
+                .map(|e| named(&e.label));
+            return format!("{element_ref} {}", label.unwrap_or_default());
+        }
+        if let Some(selector) = &req.selector {
+            let text = selector.as_str().map(str::to_string);
+            let text = text.unwrap_or_else(|| selector.to_string());
+            return format!("selector {}", named(&text));
+        }
+        if let Some(label) = &req.label {
+            return named(label);
+        }
+        match (req.x, req.y, &req.key, &req.button, &req.package) {
+            (Some(x), Some(y), ..) => format!("point ({x}, {y})"),
+            (_, _, Some(key), ..) => format!("key {key}"),
+            (_, _, _, Some(button), _) => format!("button {button}"),
+            (.., Some(package)) => package.clone(),
+            _ => "the current screen".to_string(),
+        }
+    }
+
     /// `live`, redacted as the observation it is compared with was.
     fn as_observed<'a>(
         &self,
@@ -123,6 +155,7 @@ impl AndroidClient {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
         let mut dispatch = None;
+        let aim = self.aimed_at(req);
         self.identify_device(req.serial.as_deref()).await;
         let mut res = match self.preflight_mutation_for_serial(
             req.serial.as_deref(),
@@ -131,6 +164,9 @@ impl AndroidClient {
         ).await {
             Ok(recorded) => {
                 dispatch = recorded;
+                if let Some(dispatch) = &dispatch {
+                    dispatch.describe(&act_name, &aim);
+                }
                 match self.owe_quarantine(&mut dispatch, &act_name, req.serial.as_deref()) {
                     Ok(()) => self.act_inner(req, None, group).await,
                     Err(err) => Err(err),
@@ -179,9 +215,10 @@ impl AndroidClient {
                     .map(ToString::to_string)
             }),
         };
-        self.finish_mutation_with_extras_for_serial(
+        self.finish_aimed_mutation(
             &act_name,
             target,
+            Some(&aim),
             req.package.clone(),
             req.serial.as_deref(),
             req.control_epoch,
@@ -2470,6 +2507,10 @@ impl AndroidClient {
             req.control_epoch,
             req.session_key.as_deref(),
         ).await?;
+        if let Some(dispatch) = dispatch {
+            let field = format!("the field of secret {}", quoted(req.alias.trim()));
+            dispatch.describe("fill_secret", &field);
+        }
         if !self.policy.allow_control {
             return Err(CoreError::policy(
                 "CONTROL_DISABLED",

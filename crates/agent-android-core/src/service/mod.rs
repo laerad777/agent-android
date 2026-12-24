@@ -1294,9 +1294,10 @@ impl AndroidClient {
         started: Instant,
         res: &CoreResult<Value>,
     ) {
-        self.finish_mutation_with_extras_for_serial(
+        self.finish_aimed_mutation(
             action,
             target,
+            None,
             package,
             serial,
             control_epoch,
@@ -1307,12 +1308,14 @@ impl AndroidClient {
     }
 
     /// Record a redacted journal entry with trace metadata, trip `HIDInputQuarantine` on
-    /// `Outcome::Unknown` input mutations, and taint the session when un-observed.
+    /// `Outcome::Unknown` input mutations, and taint the session when un-observed. `aim` says what
+    /// an unfinished action was aimed at, where `target` keeps that back.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_mutation_with_extras_for_serial(
+    pub(super) fn finish_aimed_mutation(
         &self,
         action: &str,
         target: Option<String>,
+        aim: Option<&str>,
         package: Option<String>,
         serial: Option<&str>,
         control_epoch: Option<u64>,
@@ -1332,6 +1335,9 @@ impl AndroidClient {
             Err(err) => (err.outcome(), Some(err.code().to_string()), false),
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let aim = (outcome == Outcome::Unknown)
+            .then(|| aim.or(target.as_deref()).map(str::to_string))
+            .flatten();
         let entry = self.journal.record_with_extras(
             action,
             target,
@@ -1343,10 +1349,13 @@ impl AndroidClient {
             extras,
         );
         if outcome == Outcome::Unknown {
-            let reason = error_code.as_deref().map_or_else(
+            let mut reason = error_code.as_deref().map_or_else(
                 || "uncertain delivery outcome".to_string(),
                 |c| format!("outcome unknown ({c})"),
             );
+            if let Some(aim) = aim {
+                reason = format!("{reason} on {aim}");
+            }
             if is_hid_input_action(action) {
                 let eff_serial = self.effective_quarantine_serial(serial);
                 let eff_epoch = control_epoch

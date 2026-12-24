@@ -1788,6 +1788,14 @@ impl AndroidClient {
         let res = async {
             self.identify_device(serial).await;
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
+            if let Some(dispatch) = &dispatch {
+                let down = events.iter().find(|e| e.kind == INPUT_FAST_KIND_TOUCH);
+                let aim = down.map_or_else(
+                    || "the focused control".to_string(),
+                    |e| format!("point ({}, {})", e.x, e.y),
+                );
+                dispatch.describe("send_input_fast", &aim);
+            }
             self.owe_quarantine(&mut dispatch, "send_input_fast", serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("send_input_fast")?;
@@ -2254,6 +2262,16 @@ impl AndroidClient {
         let res = async {
             self.identify_device(serial).await;
             dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
+            if let Some(dispatch) = &dispatch {
+                // A key may be typed text; a point is not.
+                let aim = match text_or_key {
+                    Some(point) if matches!(act.as_str(), "tap" | "abs_touch") => {
+                        format!("point ({point})")
+                    }
+                    _ => "the focused control".to_string(),
+                };
+                dispatch.describe(&format!("otg_{act}"), &aim);
+            }
             self.owe_quarantine(&mut dispatch, &format!("otg_{act}"), serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("otg:{act}"))?;

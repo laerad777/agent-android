@@ -206,6 +206,9 @@ pub struct TaintState {
 /// Directory beside `taint.json` with one locked, empty file per mutation in flight.
 pub(crate) const PENDING_DIR: &str = "agent-android-pending";
 
+/// Extension of the file beside a dispatch record that says what was sent and at what.
+const TARGET_EXT: &str = "target";
+
 /// Written before a mutation is sent: its outcome is still owed. Unless
 /// [`TaintTracker::end_dispatch`] removes it, it outlives this value unlocked and every process
 /// using the runtime directory is tainted, however the sender went away.
@@ -239,6 +242,15 @@ impl Dispatch {
         self.file.sync_all()?;
         self.quarantine = Some(serial_hash.to_string());
         Ok(())
+    }
+
+    /// Note what is being sent and at what, for whoever finds it unfinished.
+    pub(crate) fn describe(&self, action: &str, target: &str) {
+        // Only the message needs it: without it the record blocks just the same.
+        let _ = write_private_bytes(
+            &self.path.with_extension(TARGET_EXT),
+            format!("{action}\n{target}").as_bytes(),
+        );
     }
 
     pub(crate) fn owes_quarantine(&self) -> Option<&str> {
@@ -314,6 +326,12 @@ pub(crate) fn orphaned_dispatches(taint: &Path) -> std::io::Result<Vec<PathBuf>>
         }
     }
     Ok(orphaned)
+}
+
+/// Drop a dispatch record, and first what it says, so that what is left by a failure still blocks.
+fn remove_record(record: &Path) {
+    let _ = std::fs::remove_file(record.with_extension(TARGET_EXT));
+    let _ = std::fs::remove_file(record);
 }
 
 /// Whether `state` is on disk, read back, so that it will outlive this process.
@@ -454,14 +472,21 @@ impl TaintTracker {
             && !self.unsaved.load(Ordering::SeqCst)
         {
             // A record that cannot be removed only blocks until the next observation.
-            let _ = std::fs::remove_file(&dispatch.path);
+            remove_record(&dispatch.path);
         }
     }
 
-    fn taint_for_orphan(&self, state: &mut TaintState) {
+    fn taint_for_orphan(&self, state: &mut TaintState, record: &Path) {
+        let note = std::fs::read_to_string(record.with_extension(TARGET_EXT)).ok();
+        let (action, target) = match note.as_deref().and_then(|note| note.split_once('\n')) {
+            Some((action, target)) => (action, format!("on {target} ")),
+            None => ("dispatch", String::new()),
+        };
         state.tainted = true;
-        state.action = Some("dispatch".into());
-        state.reason = Some("an action was sent and its outcome was never recorded".into());
+        state.action = Some(action.to_string());
+        state.reason = Some(format!(
+            "an action {target}was sent and its outcome was never recorded"
+        ));
         self.abort.store(true, Ordering::SeqCst);
     }
 
@@ -499,8 +524,10 @@ impl TaintTracker {
             let Ok(orphaned) = orphaned_dispatches(p) else {
                 return st.clone();
             };
-            if !orphaned.is_empty() && !st.tainted {
-                self.taint_for_orphan(&mut st);
+            if let Some(record) = orphaned.first()
+                && !st.tainted
+            {
+                self.taint_for_orphan(&mut st, record);
             }
             // A record with a note still owes a quarantine and must not be removed here.
             if orphaned
@@ -523,7 +550,7 @@ impl TaintTracker {
             }
             for record in orphaned {
                 // One that stays taints the session again at the next check.
-                let _ = std::fs::remove_file(record);
+                remove_record(&record);
             }
         }
         st.tainted = false;
@@ -578,8 +605,11 @@ impl TaintTracker {
             }
             if !st.tainted {
                 match orphaned_dispatches(p) {
-                    Ok(orphaned) if orphaned.is_empty() => {}
-                    Ok(_) => self.taint_for_orphan(&mut st),
+                    Ok(orphaned) => {
+                        if let Some(record) = orphaned.first() {
+                            self.taint_for_orphan(&mut st, record);
+                        }
+                    }
                     Err(e) => {
                         self.abort.store(true, Ordering::SeqCst);
                         return Err(CoreError::session_tainted(
@@ -598,7 +628,7 @@ impl TaintTracker {
                 .unwrap_or("uncertain outcome on device");
             return Err(CoreError::session_tainted(
                 format!(
-                    "Session is tainted after `{act}` ({reason}); run a fresh `observe` before further mutations."
+                    "Session is tainted after `{act}` ({reason}); run an `observe` that shows the screen before further mutations; one that comes back blocked or empty does not clear this."
                 ),
                 Some(json!({
                     "taint": *st,

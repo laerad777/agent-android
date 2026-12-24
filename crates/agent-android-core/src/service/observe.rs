@@ -2710,6 +2710,12 @@ impl AndroidClient {
             format!("+{added}/-{removed}")
         });
 
+        // Only a look at the screen settles an unknown outcome, not a capture that was blocked or
+        // came back empty.
+        let saw_screen = !capture.capture_blocked
+            && (!elements.is_empty()
+                || !raw_ax_nodes.is_empty()
+                || !(capture.png_bytes.is_empty() || screen_blank));
         *self.last_obs.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedObservation {
             observation_id: obs_id.clone(),
             refs_generation: seq,
@@ -2725,7 +2731,9 @@ impl AndroidClient {
         // A fresh successful observation clears any `Outcome::Unknown` session taint. A HID
         // quarantine still owed is saved first; while it cannot be, the taint stays too.
         let _ = self.quarantine.settle();
-        self.taint.clear_on_observe(&obs_id);
+        if saw_screen {
+            self.taint.clear_on_observe(&obs_id);
+        }
         self.journal.record_with_extras(
             "observe",
             Some(obs_id.clone()),
