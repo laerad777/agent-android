@@ -1060,6 +1060,23 @@ impl AndroidClient {
             }
             "read" => {
                 let mut out = self.logcat.read(filter)?;
+                let messages = out
+                    .get_mut("entries")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| match entry.get_mut("message") {
+                        Some(Value::String(message)) => Some(message),
+                        _ => None,
+                    })
+                    .collect();
+                // Which lines a pattern matches would say what a withheld line holds.
+                if self.backend.withhold_secrets(messages)? && filter.grep.is_some() {
+                    return Err(CoreError::policy(
+                        "SECRET_ON_SCREEN",
+                        "Logcat `grep` is refused while a filled secret is known; filter by tag, level or pid.",
+                    ));
+                }
                 if crate::privacy::privacy_mode_env_enabled() {
                     if let Some(entries) = out.get_mut("entries").and_then(Value::as_array_mut) {
                         for entry in entries {

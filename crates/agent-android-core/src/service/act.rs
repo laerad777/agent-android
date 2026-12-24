@@ -13,7 +13,7 @@ use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::backend::{MASKED_STATE, SecretField, is_pin, record_secret_fields};
+use crate::backend::{MASKED_STATE, SecretField, short_secret_shape};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
@@ -2012,7 +2012,7 @@ impl AndroidClient {
         serial_opt: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<()> {
-        let (ax, _) = self
+        let (mut ax, _) = self
             .backend
             .dump_ax_tree(
                 serial_opt,
@@ -2035,14 +2035,19 @@ impl AndroidClient {
                     && binding.is_explicitly_allowlisted(&n.package)
             })
         {
-            return record_secret_fields(
-                &self.runtime_dir,
-                focused.iter().map(|n| SecretField {
-                    package: n.package.clone(),
-                    resource_id: n.resource_id.clone(),
-                    pin: is_pin(secret),
-                }),
-            );
+            let targets: Vec<(String, String)> = focused
+                .iter()
+                .map(|n| (n.package.clone(), n.resource_id.clone()))
+                .collect();
+            let (pin, before) = short_secret_shape(secret, &mut ax.nodes);
+            return self.record_secret_fields(targets.into_iter().map(|(package, resource_id)| {
+                SecretField {
+                    package,
+                    resource_id,
+                    pin,
+                    before: before.clone(),
+                }
+            }));
         }
         self.policy.record_policy_refusal();
         Err(CoreError::policy(

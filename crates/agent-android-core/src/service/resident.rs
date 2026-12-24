@@ -13,6 +13,7 @@ use fs2::FileExt;
 use uuid::Uuid;
 
 use super::AndroidClient;
+use crate::backend::SecretField;
 use crate::error::CoreResult;
 use crate::runtime_paths::{create_missing_private_dirs, read_private_bytes, write_private_bytes};
 use crate::state_journal::SettingsJournal;
@@ -23,6 +24,9 @@ pub(crate) const SESSIONS_DIR: &str = "agent-android-sessions";
 const ONE_SHOT: &str = "one-shot";
 const CAPTURE_LIST: &str = "captures";
 const LOCK: &str = "lock";
+/// The fields a session's processes typed secrets into; see [`SecretField`].
+const SECRET_FIELDS: &str = "secret_fields.json";
+const SECRET_FIELDS_LOCK: &str = "secret_fields.lock";
 
 /// Held for the life of a resident server.
 pub struct ResidentSession {
@@ -50,6 +54,42 @@ fn read_list(path: &Path) -> CoreResult<BTreeSet<String>> {
                 .collect()
         }),
     )
+}
+
+fn read_secret_fields(dir: &Path) -> CoreResult<Vec<SecretField>> {
+    Ok(match read_private_bytes(&dir.join(SECRET_FIELDS))? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => Vec::new(),
+    })
+}
+
+/// The session directories of `runtime_dir`, the one-shot one included.
+fn session_dirs(runtime_dir: &Path) -> CoreResult<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let sessions = match std::fs::read_dir(runtime_dir.join(SESSIONS_DIR)) {
+        Ok(sessions) => sessions,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(dirs),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in sessions {
+        let dir = entry?.path();
+        if dir.is_dir() {
+            dirs.push(dir);
+        }
+    }
+    Ok(dirs)
+}
+
+/// Every field any process recorded, and whether a resident server that has not ended did. The
+/// records of a resident server end with it; those of one-shot commands stay, and apply only
+/// while their field is on the screen.
+pub(crate) fn recorded_secret_fields(runtime_dir: &Path) -> CoreResult<Vec<(SecretField, bool)>> {
+    let mut fields = Vec::new();
+    for dir in session_dirs(runtime_dir)? {
+        let lasting = !dir.ends_with(ONE_SHOT);
+        fields.extend(read_secret_fields(&dir)?.into_iter().map(|f| (f, lasting)));
+    }
+    Ok(fields)
 }
 
 fn remove_if_present(path: &Path) -> CoreResult<()> {
@@ -101,12 +141,15 @@ impl AndroidClient {
         self.end_session(&session.dir)
     }
 
-    /// Delete the captures listed for a finished session, and the session itself unless a device
-    /// could not be restored: the next start retries that.
+    /// Delete the captures listed for a finished session and forget its secret fields, and the
+    /// session itself unless a device could not be restored: the next start retries that.
     fn end_session(&self, dir: &Path) -> CoreResult<()> {
         let list = dir.join(CAPTURE_LIST);
         let finished = read_list(&list)?;
         remove_if_present(&list)?;
+        for file in [SECRET_FIELDS, SECRET_FIELDS_LOCK] {
+            remove_if_present(&dir.join(file))?;
+        }
         let kept = self.listed_captures()?;
         for name in finished.difference(&kept) {
             remove_if_present(&self.runtime_dir.join(name))?;
@@ -129,32 +172,58 @@ impl AndroidClient {
     /// Every capture some process recorded writing, as `<kind>/<file>` in the runtime directory.
     pub(super) fn listed_captures(&self) -> CoreResult<BTreeSet<String>> {
         let mut names = BTreeSet::new();
-        let sessions = match std::fs::read_dir(self.runtime_dir.join(SESSIONS_DIR)) {
-            Ok(sessions) => sessions,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(names),
-            Err(err) => return Err(err.into()),
-        };
-        for entry in sessions {
-            let dir = entry?.path();
-            if dir.is_dir() {
-                names.append(&mut read_list(&dir.join(CAPTURE_LIST))?);
-            }
+        for dir in session_dirs(&self.runtime_dir)? {
+            names.append(&mut read_list(&dir.join(CAPTURE_LIST))?);
         }
         Ok(names)
     }
 
+    /// Where this process keeps its lists: a resident server journals in its session directory.
+    fn own_session_dir(&self) -> PathBuf {
+        let sessions = self.runtime_dir.join(SESSIONS_DIR);
+        match self.settings_journal.path().parent() {
+            Some(dir) if dir.starts_with(&sessions) => dir.to_path_buf(),
+            _ => sessions.join(ONE_SHOT),
+        }
+    }
+
     /// Record, before writing it, that this process makes the capture `name`.
     pub(super) fn record_capture(&self, name: &str) -> CoreResult<()> {
-        let sessions = self.runtime_dir.join(SESSIONS_DIR);
-        // A resident server journals in its session directory.
-        let list = match self.settings_journal.path().parent() {
-            Some(dir) if dir.starts_with(&sessions) => dir.join(CAPTURE_LIST),
-            _ => sessions.join(ONE_SHOT).join(CAPTURE_LIST),
-        };
+        let list = self.own_session_dir().join(CAPTURE_LIST);
         let mut names = read_list(&list)?;
         names.retain(|listed| self.runtime_dir.join(listed).exists());
         names.insert(name.to_string());
         let lines: Vec<&str> = names.iter().map(String::as_str).collect();
         write_private_bytes(&list, lines.join("\n").as_bytes())
+    }
+
+    /// Record, before a secret is typed, the fields it goes into, so that every process reading
+    /// the device through this runtime directory masks them, whichever process typed it.
+    pub(super) fn record_secret_fields(
+        &self,
+        fields: impl IntoIterator<Item = SecretField>,
+    ) -> CoreResult<()> {
+        let dir = self.own_session_dir();
+        create_missing_private_dirs(&dir)?;
+        // A lost record would leave a field unmasked, and one-shot commands share a list.
+        let writing = open_lock(&dir.join(SECRET_FIELDS_LOCK))?;
+        writing.lock_exclusive()?;
+        let mut recorded = read_secret_fields(&dir)?;
+        for field in fields {
+            match recorded
+                .iter_mut()
+                .find(|r| r.package == field.package && r.resource_id == field.resource_id)
+            {
+                Some(old) => {
+                    old.pin |= field.pin;
+                    // `field.before` was read from a screen masked by `old`, so it holds no more.
+                    if field.before.is_some() {
+                        old.before = field.before;
+                    }
+                }
+                None => recorded.push(field),
+            }
+        }
+        write_private_bytes(&dir.join(SECRET_FIELDS), &serde_json::to_vec(&recorded)?)
     }
 }

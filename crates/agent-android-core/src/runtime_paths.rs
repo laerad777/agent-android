@@ -194,9 +194,6 @@ const CONTROL_PLANE_DENYLIST_NAMES: &[&str] = &[
     "wifi_devices.json",
 ];
 
-/// Which password fields to mask after a secret was filled; see `backend::record_secret_field`.
-pub(crate) const SECRET_FIELDS_FILENAME: &str = "secret_fields.json";
-
 fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
     let Some(name) = canonical_path.file_name().and_then(|s| s.to_str()) else {
         return true;
@@ -204,7 +201,6 @@ fn is_control_plane_path(canonical_path: &Path, canon_base: &Path) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     if lower.is_empty()
         || CONTROL_PLANE_DENYLIST_NAMES.contains(&lower.as_str())
-        || lower == SECRET_FIELDS_FILENAME
         || lower.starts_with('.')
         || lower.ends_with(".tmp")
         || lower.contains(".tmp.")
@@ -394,7 +390,7 @@ mod tests {
             "audit.jsonl.1",
             "taint.json",
             "state_journal.json",
-            "secret_fields.json",
+            "agent-android-sessions/one-shot/secret_fields.json",
             "agent-android-sessions/a/captures",
             "request_ids.json",
             "steering.jsonl",
