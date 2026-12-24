@@ -29,8 +29,7 @@ pub fn resolve_runtime_dir(explicit: Option<&Path>) -> PathBuf {
         .join("agent-android")
 }
 
-/// Ensure `dir` exists as a non-symlink `0700` directory.
-pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
+fn refuse_symlink_dir(dir: &Path) -> CoreResult<()> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(CoreError::coded(
@@ -39,6 +38,32 @@ pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Create whatever is missing of `dir` as `0700`, leaving the mode of existing directories alone.
+/// For directories that hold a caller-chosen output file or socket. An empty `dir` (the parent of
+/// a bare file name) is the current directory.
+pub(crate) fn create_missing_private_dirs(dir: &Path) -> CoreResult<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    refuse_symlink_dir(dir)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+/// Ensure `dir` exists as a non-symlink `0700` directory. Only for directories the tool owns:
+/// an existing directory is re-moded.
+pub fn ensure_private_dir(dir: &Path) -> CoreResult<PathBuf> {
+    refuse_symlink_dir(dir)?;
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -55,7 +80,7 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+        create_missing_private_dirs(parent)?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -100,6 +125,11 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     }
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         if let Ok(dir_file) = std::fs::File::open(parent) {
             let _ = dir_file.sync_all();
         }

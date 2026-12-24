@@ -21,7 +21,7 @@ use agent_android_core::{
     Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SteeringQueue, TaskEvalSpec,
     WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
     check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
-    find_script, flow_report_to_junit, format_bench_summary_markdown,
+    ensure_private_dir, find_script, flow_report_to_junit, format_bench_summary_markdown,
     format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
     parse_flow_file, register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
@@ -1487,6 +1487,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                         ),
                     ))
                 } else {
+                    // The default socket lives in the tool's runtime directory: keep that private.
+                    if ep.parent() == Some(rt_dir.as_path())
+                        && let Err(err) = ensure_private_dir(&rt_dir)
+                    {
+                        return finish_result("daemon", Err(err), &cli);
+                    }
                     let client = build_client(&cli, &rt_dir);
                     let _ = client.recover_orphaned_settings().await;
                     let disp: Arc<dyn RpcDispatcher> = client.clone();

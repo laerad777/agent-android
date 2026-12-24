@@ -62,7 +62,8 @@ use crate::privacy::{
 };
 use crate::quarantine::HIDInputQuarantine;
 use crate::runtime_paths::{
-    ensure_private_dir, read_private_bytes, validate_mcp_output_path, write_private_bytes,
+    create_missing_private_dirs, ensure_private_dir, read_private_bytes, validate_mcp_output_path,
+    write_private_bytes,
 };
 use crate::selector::SelectorQuery;
 use crate::vlm::{
@@ -1610,7 +1611,7 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let mut downloaded_ids: Vec<&'static str> = Vec::new();
         if allow_download {
-            ensure_private_dir(model_dir)?;
+            create_missing_private_dirs(model_dir)?;
             for spec in VISION_MODEL_MANIFEST {
                 if spec.url.is_empty() || spec.sha256.is_empty() {
                     continue;
@@ -3906,7 +3907,7 @@ pub(super) async fn download_https_to_file_with_roots(
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if let Some(parent) = dest_path.parent() {
-        ensure_private_dir(parent)?;
+        create_missing_private_dirs(parent)?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(dest_path)
         && meta.file_type().is_symlink()
@@ -5061,5 +5062,33 @@ mod thumbnail_tests {
         let spec: crate::eval::TaskEvalSpec =
             serde_json::from_value(json!({ "assertions": [] })).unwrap();
         assert_eq!(spec.task_id, "inline");
+    }
+}
+
+#[cfg(test)]
+mod capture_file_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_download_keeps_the_mode_of_an_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("models");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        // Nothing listens on port 1: only what happens before the connect is exercised.
+        download_https_to_file_with_roots(
+            "https://127.0.0.1:1/model.onnx",
+            &dir.join("model.onnx"),
+            &"0".repeat(64),
+            RootCertStore::empty(),
+            1024,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o775);
     }
 }
