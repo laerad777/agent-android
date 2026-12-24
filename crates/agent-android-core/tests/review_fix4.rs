@@ -244,6 +244,17 @@ async fn a_ref_to_one_of_two_equal_buttons_is_stale_once_they_move() {
     device.refused(tap_ref(&second), "STALE_REF").await;
 }
 
+/// Hiding a number after a fill does not turn an ordinary screen into one that needs approval.
+#[tokio::test]
+async fn an_ordinary_screen_stays_free_after_a_fill_hid_its_numbers() {
+    let mut device = Device::new();
+    device.fill("4821").await;
+    device.show(&(text("Order 90210 shipped", 200) + &button("Details", WIDE)));
+    let observed = device.observe().await.to_string();
+    assert!(!observed.contains("90210"), "{observed}");
+    device.act(tap(false)).await.unwrap();
+}
+
 /// D3: an empty screen and a control that says nothing need approval.
 #[tokio::test]
 async fn a_screen_that_tells_nothing_needs_approval() {
@@ -320,4 +331,40 @@ async fn a_typed_secret_stays_out_of_refusals_approvals_journal_and_caches() {
     let mut stored = Vec::new();
     everything_under(device.runtime.path(), &mut stored);
     assert!(!String::from_utf8_lossy(&stored).contains(SECRET));
+}
+
+/// D8: a short secret shown after its field is gone, grouped or one digit to a box, is hidden.
+#[tokio::test]
+async fn a_short_code_stays_hidden_once_its_field_is_gone() {
+    let mut device = Device::new();
+    device.fill("4821").await;
+    let boxes: String = ["4", "8", "2", "1"]
+        .iter()
+        .zip(0..)
+        .map(|(digit, i)| node("TextView", &format!(r#"text="{digit}""#), [40 + i * 200, 600, 140 + i * 200, 700]))
+        .collect();
+    device.show(&(text("Code 4821", 200) + &text("48 21", 400) + &boxes));
+    let observed = device.observe().await;
+    for element in observed["elements"].as_array().unwrap() {
+        let label = element["label"].as_str().unwrap();
+        assert!(!label.contains(|c: char| c.is_ascii_digit()), "{observed}");
+    }
+}
+
+/// The keys of a keypad are not the boxes of a code.
+#[tokio::test]
+async fn a_keypad_stays_readable_after_a_pin_was_filled() {
+    let mut device = Device::new();
+    device.fill("4821").await;
+    let keys: String = (0..10)
+        .map(|digit| {
+            let x = 40 + digit * 100;
+            node("TextView", &format!(r#"text="{digit}""#), [x, 600, x + 90, 700])
+        })
+        .collect();
+    device.show(&keys);
+    let observed = device.observe().await.to_string();
+    for digit in 0..10 {
+        assert!(observed.contains(&format!(r#""label":"{digit}""#)), "{observed}");
+    }
 }

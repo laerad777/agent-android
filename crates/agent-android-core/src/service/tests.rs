@@ -2147,10 +2147,29 @@ async fn a_three_digit_code_echoed_beside_its_field_is_masked() {
     assert!(!read.to_string().contains("739"), "{read}");
 }
 
+/// Make every recorded fill older than the time in which it covers screens without its field.
+fn age_secret_records(runtime_dir: &Path) {
+    for session in std::fs::read_dir(runtime_dir.join("agent-android-sessions")).unwrap() {
+        let list = session.unwrap().path().join("secret_fields.json");
+        let Ok(bytes) = std::fs::read(&list) else {
+            continue;
+        };
+        let mut fields: Value = serde_json::from_slice(&bytes).unwrap();
+        for field in fields.as_array_mut().unwrap() {
+            field["at"] = json!(0);
+        }
+        std::fs::write(&list, fields.to_string()).unwrap();
+    }
+}
+
 #[tokio::test]
-async fn a_one_shot_mask_applies_only_while_its_field_is_on_screen() {
+async fn an_old_record_masks_only_while_its_field_is_on_screen() {
     let tmp = tempfile::tempdir().unwrap();
     let (mock, _filler, reader) = filled_secret(tmp.path(), "4821").await;
+    next_screen(&mock, "Order 90210 shipped");
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    assert!(!read.to_string().contains("90210"), "{read}");
+    age_secret_records(tmp.path());
     next_screen(&mock, "Order 90210 shipped");
     let read = reader.dispatch("read", json!({})).await.unwrap();
     assert!(read.to_string().contains("Order 90210 shipped"), "{read}");
@@ -2164,8 +2183,9 @@ async fn a_one_shot_mask_applies_only_while_its_field_is_on_screen() {
     }
 }
 
+/// The field may still be on the screen, or its echo, when the server that typed it has ended.
 #[tokio::test]
-async fn a_resident_servers_masks_end_with_it() {
+async fn a_resident_servers_record_outlives_it() {
     let tmp = tempfile::tempdir().unwrap();
     let (mock, mut filler) = rw_client(tmp.path());
     let session = filler.start_resident_session().await.unwrap();
@@ -2176,6 +2196,10 @@ async fn a_resident_servers_masks_end_with_it() {
     assert!(!read.to_string().contains("a note"), "{read}");
 
     filler.close_resident_session(session).await.unwrap();
+    let read = reader.dispatch("read", json!({})).await.unwrap();
+    assert!(!read.to_string().contains("a note"), "{read}");
+    age_secret_records(tmp.path());
+    next_screen(&mock, "a note");
     let read = reader.dispatch("read", json!({})).await.unwrap();
     assert!(read.to_string().contains("a note"), "{read}");
 }

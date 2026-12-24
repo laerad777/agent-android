@@ -64,6 +64,9 @@ pub(crate) const MASKED_STATE: &str = "masked";
 /// would tell a caller, who can put guesses on the screen, that one of them was right.
 const MIN_MATCHED_SECRET_CHARS: usize = 8;
 
+/// How long a short secret's rules cover every screen of its app, whether its field is there or not.
+pub(crate) const SECRET_FRESH_SECS: u64 = 600;
+
 /// Put in place of a log line or notification text that may repeat a secret.
 const WITHHELD: &str = "<withheld: may repeat a filled secret>";
 
@@ -77,6 +80,9 @@ pub(crate) struct SecretField {
     /// Set for a value too short to be compared that is not all digits: digests of the texts on
     /// screen before it was typed. Any other text of the app may repeat it.
     pub(crate) before: Option<BTreeSet<String>>,
+    /// Unix time of the last fill.
+    #[serde(default)]
+    pub(crate) at: u64,
 }
 
 impl SecretField {
@@ -204,7 +210,7 @@ impl TypedSecrets {
         }
     }
 
-    /// Every recorded field, and whether a resident server that has not ended recorded it.
+    /// Every recorded field, and whether it was filled within [`SECRET_FRESH_SECS`].
     fn fields(&self) -> CoreResult<Vec<(SecretField, bool)>> {
         match self.runtime_dir.get() {
             Some(dir) => recorded_secret_fields(dir),
@@ -220,15 +226,15 @@ impl TypedSecrets {
             .any(|(f, _)| package.is_none_or(|p| f.package == p)))
     }
 
-    /// Mask while a recorded field is on the screen, whatever it shows, so that neither the text
-    /// nor its length nor whether it was blanked says anything about the value:
+    /// Mask while a recorded field is on the screen or was filled recently, whatever it shows, so
+    /// that neither the text nor its length nor whether it was blanked says anything about the
+    /// value:
     /// every input and password field of its app is blanked; after a PIN, any text of the app with
     /// three digits in a row; after another short value, any text of the app that was not there
     /// before the value was typed. Elsewhere only text that repeats a long value is blanked. A
     /// blanked label outside an entry field keeps its action words, see [`action_words`]. A
-    /// resident server's records also cover toasts and, for a PIN, digits on other screens of the
-    /// app, until that server ends. A blanked node is marked as a password field, which also
-    /// blacks it out in screenshots.
+    /// short value's fresh record also covers toasts. A blanked node is marked as a password
+    /// field, which also blacks it out in screenshots.
     fn masked(
         &self,
         mut dump: AxDumpResult,
@@ -236,17 +242,11 @@ impl TypedSecrets {
     ) -> CoreResult<(AxDumpResult, Vec<String>)> {
         let fields = self.fields()?;
         let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        let mut shown = Vec::new();
-        let mut known = Vec::new();
-        for (field, lasting) in &fields {
-            let on_screen = field.is_on(&dump);
-            if on_screen {
-                shown.push(field);
-            }
-            if on_screen || *lasting {
-                known.push(field);
-            }
-        }
+        let known: Vec<&SecretField> = fields
+            .iter()
+            .filter(|(field, fresh)| *fresh || field.is_on(&dump))
+            .map(|(field, _)| field)
+            .collect();
         if known.is_empty() && values.is_empty() {
             return Ok((dump, toasts));
         }
@@ -254,31 +254,40 @@ impl TypedSecrets {
         let any_pin = known.iter().any(|f| f.pin);
         // Judged on the screen as it is: hiding text must neither open it nor close it.
         let sensitive = crate::press_gate::is_sensitive_screen(&dump.nodes);
+        // A code of this kind has fewer digits than that, so more are the keys of a keypad.
+        let boxes = dump
+            .nodes
+            .iter()
+            .filter(|n| !n.clickable && is_digit_box(&n.text))
+            .count()
+            < MIN_MATCHED_SECRET_CHARS;
         for node in &mut dump.nodes {
-            let in_app = shown.iter().any(|f| f.package == node.package);
+            let in_app = known.iter().any(|f| f.package == node.package);
             // A keyboard may offer what was typed as a suggestion.
             let pin = (node.is_ime && any_pin)
                 || known.iter().any(|f| f.pin && f.package == node.package);
-            let ime_short = node.is_ime && shown.iter().any(|f| f.before.is_some());
-            let before: Vec<&BTreeSet<String>> = shown
+            let ime_short = node.is_ime && known.iter().any(|f| f.before.is_some());
+            let before: Vec<&BTreeSet<String>> = known
                 .iter()
                 .filter(|f| f.package == node.package)
                 .filter_map(|f| f.before.as_ref())
                 .collect();
             let field = in_app
                 && (is_entry(node)
-                    || shown.iter().any(|f| {
+                    || known.iter().any(|f| {
                         !f.resource_id.is_empty()
                             && f.package == node.package
                             && f.resource_id == node.resource_id
                     }));
             let identity = masked_identity(node);
+            let clickable = node.clickable;
             let mut echo = false;
             let mut relabel = field;
             for (name, text) in node_texts(node) {
                 let hidden = !text.is_empty()
                     && (ime_short
                         || (pin && has_digit_run(text))
+                        || (pin && boxes && !clickable && is_digit_box(text))
                         || repeats(text)
                         || (!before.is_empty() && {
                             let digest = text_digest(text);
@@ -320,19 +329,19 @@ impl TypedSecrets {
     }
 
     /// Withhold, in device text that says nothing about the screen (log lines, notifications),
-    /// what may repeat a value: one this process typed, or one of a running resident server.
+    /// what may repeat a value: one this process typed, or a short one filled recently.
     /// Returns whether there is any such value.
     fn withhold(&self, texts: Vec<&mut String>) -> CoreResult<bool> {
         let fields = self.fields()?;
         let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        let running = || {
+        let recent = || {
             fields
                 .iter()
-                .filter(|(_, lasting)| *lasting)
+                .filter(|(_, fresh)| *fresh)
                 .map(|(f, _)| f)
         };
-        let any_pin = running().any(|f| f.pin);
-        let any_short = running().any(|f| f.before.is_some());
+        let any_pin = recent().any(|f| f.pin);
+        let any_short = recent().any(|f| f.before.is_some());
         for text in texts {
             if any_short
                 || (any_pin && has_digit_run(text))
@@ -412,10 +421,22 @@ async fn cover_secret_fields<B: AndroidBackend>(
     Ok(capture)
 }
 
+/// Three digits, also when grouped by spaces or hyphens.
 fn has_digit_run(text: &str) -> bool {
-    text.as_bytes()
-        .windows(3)
-        .any(|w| w.iter().all(u8::is_ascii_digit))
+    let mut run = 0;
+    text.bytes().any(|b| {
+        match b {
+            b'0'..=b'9' => run += 1,
+            b' ' | b'-' => {}
+            _ => run = 0,
+        }
+        run >= 3
+    })
+}
+
+/// One box of a code shown digit by digit.
+fn is_digit_box(text: &str) -> bool {
+    matches!(text.trim().as_bytes(), [b'0'..=b'9'])
 }
 
 fn scrcpy_disabled_by_env() -> bool {

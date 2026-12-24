@@ -18,7 +18,7 @@ pub use self::helpers::{
     format_human, parse_adb_tls_port, pick_unoccluded_tap_point,
 };
 pub use self::resident::ResidentSession;
-pub(crate) use self::resident::{SESSIONS_DIR, recorded_secret_fields};
+pub(crate) use self::resident::{SESSIONS_DIR, recorded_secret_fields, unix_secs};
 
 pub(crate) fn parse_generation_pinned_ref(raw: &str) -> (&str, Option<u64>) {
     self::helpers::parse_generation_pinned_ref(raw)

@@ -13,7 +13,7 @@ use fs2::FileExt;
 use uuid::Uuid;
 
 use super::AndroidClient;
-use crate::backend::SecretField;
+use crate::backend::{SECRET_FRESH_SECS, SecretField};
 use crate::error::CoreResult;
 use crate::runtime_paths::{create_missing_private_dirs, read_private_bytes, write_private_bytes};
 use crate::state_journal::SettingsJournal;
@@ -27,6 +27,40 @@ const LOCK: &str = "lock";
 /// The fields a session's processes typed secrets into; see [`SecretField`].
 const SECRET_FIELDS: &str = "secret_fields.json";
 const SECRET_FIELDS_LOCK: &str = "secret_fields.lock";
+
+pub(crate) fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn merge_secret_fields(
+    dir: &Path,
+    fields: impl IntoIterator<Item = SecretField>,
+) -> CoreResult<()> {
+    create_missing_private_dirs(dir)?;
+    // A lost record would leave a field unmasked, and one-shot commands share a list.
+    let writing = open_lock(&dir.join(SECRET_FIELDS_LOCK))?;
+    writing.lock_exclusive()?;
+    let mut recorded = read_secret_fields(dir)?;
+    for field in fields {
+        match recorded
+            .iter_mut()
+            .find(|r| r.package == field.package && r.resource_id == field.resource_id)
+        {
+            Some(old) => {
+                old.pin |= field.pin;
+                old.at = old.at.max(field.at);
+                // `field.before` was read from a screen masked by `old`, so it holds no more.
+                if field.before.is_some() {
+                    old.before = field.before;
+                }
+            }
+            None => recorded.push(field),
+        }
+    }
+    write_private_bytes(&dir.join(SECRET_FIELDS), &serde_json::to_vec(&recorded)?)
+}
 
 /// Held for the life of a resident server.
 pub struct ResidentSession {
@@ -80,14 +114,16 @@ fn session_dirs(runtime_dir: &Path) -> CoreResult<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// Every field any process recorded, and whether a resident server that has not ended did. The
-/// records of a resident server end with it; those of one-shot commands stay, and apply only
-/// while their field is on the screen.
+/// Every field any process recorded, and whether it was filled recently: see
+/// [`SECRET_FRESH_SECS`]. Older records apply only while their field is on the screen.
 pub(crate) fn recorded_secret_fields(runtime_dir: &Path) -> CoreResult<Vec<(SecretField, bool)>> {
     let mut fields = Vec::new();
     for dir in session_dirs(runtime_dir)? {
-        let lasting = !dir.ends_with(ONE_SHOT);
-        fields.extend(read_secret_fields(&dir)?.into_iter().map(|f| (f, lasting)));
+        let now = unix_secs();
+        fields.extend(read_secret_fields(&dir)?.into_iter().map(|f| {
+            let fresh = now.saturating_sub(f.at) < SECRET_FRESH_SECS;
+            (f, fresh)
+        }));
     }
     Ok(fields)
 }
@@ -147,6 +183,11 @@ impl AndroidClient {
         let list = dir.join(CAPTURE_LIST);
         let finished = read_list(&list)?;
         remove_if_present(&list)?;
+        // The field may still be on the screen: the record outlives the session.
+        let recorded = read_secret_fields(dir)?;
+        if !recorded.is_empty() {
+            merge_secret_fields(&self.runtime_dir.join(SESSIONS_DIR).join(ONE_SHOT), recorded)?;
+        }
         for file in [SECRET_FIELDS, SECRET_FIELDS_LOCK] {
             remove_if_present(&dir.join(file))?;
         }
@@ -203,27 +244,6 @@ impl AndroidClient {
         &self,
         fields: impl IntoIterator<Item = SecretField>,
     ) -> CoreResult<()> {
-        let dir = self.own_session_dir();
-        create_missing_private_dirs(&dir)?;
-        // A lost record would leave a field unmasked, and one-shot commands share a list.
-        let writing = open_lock(&dir.join(SECRET_FIELDS_LOCK))?;
-        writing.lock_exclusive()?;
-        let mut recorded = read_secret_fields(&dir)?;
-        for field in fields {
-            match recorded
-                .iter_mut()
-                .find(|r| r.package == field.package && r.resource_id == field.resource_id)
-            {
-                Some(old) => {
-                    old.pin |= field.pin;
-                    // `field.before` was read from a screen masked by `old`, so it holds no more.
-                    if field.before.is_some() {
-                        old.before = field.before;
-                    }
-                }
-                None => recorded.push(field),
-            }
-        }
-        write_private_bytes(&dir.join(SECRET_FIELDS), &serde_json::to_vec(&recorded)?)
+        merge_secret_fields(&self.own_session_dir(), fields)
     }
 }

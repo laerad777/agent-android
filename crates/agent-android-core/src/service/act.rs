@@ -2382,6 +2382,7 @@ impl AndroidClient {
                     resource_id,
                     pin,
                     before: before.clone(),
+                    at: crate::service::unix_secs(),
                 }
             }));
         }
