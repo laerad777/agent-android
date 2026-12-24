@@ -1167,3 +1167,41 @@ async fn nothing_that_leaves_the_process_can_be_recomputed_from_the_typed_text()
     }
     assert_ne!(remembered[0], remembered[1]);
 }
+
+/// The owner of a secret chose its text: a password with digits in it is not a code slipped past
+/// the rule, so putting it into its field needs no approval.
+#[tokio::test]
+async fn a_password_secret_with_digits_goes_into_its_field() {
+    use agent_android_core::{FillSecretRequest, InMemorySecretProvider};
+    let mut screen = device(&(title("Enter your password") + &field(r#"password="true""#)));
+    let secrets = InMemorySecretProvider::new();
+    secrets.insert("password", "s3cr3t-value").unwrap();
+    secrets.insert("pin", "4821").unwrap();
+    screen.client = screen.client.with_secret_provider(Arc::new(secrets));
+    screen
+        .client
+        .control_lock_op("acquire", Some("sess"), Some("qa"), None, None, false)
+        .await
+        .unwrap();
+    let (observation, _) = screen
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    for (alias, needs_approval) in [("password", false), ("pin", true)] {
+        let request: FillSecretRequest = serde_json::from_value(json!({
+            "alias": alias,
+            "allow_any_non_sensitive": true,
+            "x": 540,
+            "y": 350,
+            "observation_id": observation["observation_id"],
+            "session_key": "sess",
+        }))
+        .unwrap();
+        tick().await;
+        let got = screen.client.fill_secret(request).await;
+        let code = got.as_ref().err().map(|e| e.code().to_string());
+        let expected = needs_approval.then_some("APPROVAL_REQUIRED");
+        assert_eq!(code.as_deref(), expected, "{alias}: {got:?}");
+    }
+}
