@@ -2,12 +2,12 @@
 //! and `android_manage_workflows` tool support (`notifications/tools/list_changed`).
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// Logical groups of MCP tools that can be enabled or disabled at runtime via
 /// `android_manage_workflows`.
@@ -140,6 +140,10 @@ impl WorkflowGroup {
         Self::Core
     }
 }
+/// Tools that stay on whatever groups are disabled. The groups are shared by every session of a
+/// server: without `pause` and `estop` nobody could stop the device over MCP, and without
+/// `manage_workflows` nobody could turn a group back on.
+pub const ALWAYS_ENABLED_TOOL_SUFFIXES: &[&str] = &["manage_workflows", "pause", "estop"];
 
 /// Error returned by [`WorkflowRegistry`] when its internal lock is poisoned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,12 +209,10 @@ impl WorkflowRegistry {
         }
     }
 
-    /// `true` when the tool `suffix` is currently active.
-    ///
-    /// `manage_workflows` is always active so a client can never lock itself out of
-    /// re-enabling workflow groups.
+    /// `true` when the tool `suffix` is currently active (always for
+    /// [`ALWAYS_ENABLED_TOOL_SUFFIXES`]).
     pub fn is_tool_enabled(&self, suffix: &str) -> bool {
-        if suffix == "manage_workflows" {
+        if ALWAYS_ENABLED_TOOL_SUFFIXES.contains(&suffix) {
             return true;
         }
         let group = WorkflowGroup::for_tool_suffix(suffix);
@@ -326,6 +328,10 @@ impl WorkflowRegistry {
             "list_changed_notified": changed,
             "revision": self.revision(),
             "enabled_groups": guard.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+            "always_enabled_tools": ALWAYS_ENABLED_TOOL_SUFFIXES
+                .iter()
+                .map(|s| format!("{prefix}{s}"))
+                .collect::<Vec<_>>(),
             "groups": groups,
         }))
     }
@@ -419,21 +425,42 @@ mod tests {
     fn workflow_group_parse_edge_table() {
         assert_eq!(WorkflowGroup::parse(""), None);
         assert_eq!(WorkflowGroup::parse("   "), None);
-        assert_eq!(WorkflowGroup::parse(" flow_eval "), Some(WorkflowGroup::FlowEval));
-        assert_eq!(WorkflowGroup::parse("FLOW-EVAL"), Some(WorkflowGroup::FlowEval));
-        assert_eq!(WorkflowGroup::parse("floweval"), Some(WorkflowGroup::FlowEval));
+        assert_eq!(
+            WorkflowGroup::parse(" flow_eval "),
+            Some(WorkflowGroup::FlowEval)
+        );
+        assert_eq!(
+            WorkflowGroup::parse("FLOW-EVAL"),
+            Some(WorkflowGroup::FlowEval)
+        );
+        assert_eq!(
+            WorkflowGroup::parse("floweval"),
+            Some(WorkflowGroup::FlowEval)
+        );
         assert_eq!(WorkflowGroup::parse("flow"), Some(WorkflowGroup::FlowEval));
         assert_eq!(WorkflowGroup::parse("eval"), Some(WorkflowGroup::FlowEval));
-        assert_eq!(WorkflowGroup::parse("diag"), Some(WorkflowGroup::Diagnostics));
+        assert_eq!(
+            WorkflowGroup::parse("diag"),
+            Some(WorkflowGroup::Diagnostics)
+        );
         assert_eq!(WorkflowGroup::parse("--core--"), None);
         assert_eq!(WorkflowGroup::parse("core_"), None);
         assert_eq!(WorkflowGroup::parse("\u{1f600}"), None);
         assert_eq!(WorkflowGroup::parse("cor\u{00e9}"), None);
         // Unknown suffix defaults to Core (documented).
         assert_eq!(WorkflowGroup::for_tool_suffix(""), WorkflowGroup::Core);
-        assert_eq!(WorkflowGroup::for_tool_suffix("no_such_tool"), WorkflowGroup::Core);
-        assert_eq!(WorkflowGroup::for_tool_suffix("manage_workflows"), WorkflowGroup::Core);
-        assert_eq!(WorkflowGroup::for_tool_suffix("visual_assert"), WorkflowGroup::Vision);
+        assert_eq!(
+            WorkflowGroup::for_tool_suffix("no_such_tool"),
+            WorkflowGroup::Core
+        );
+        assert_eq!(
+            WorkflowGroup::for_tool_suffix("manage_workflows"),
+            WorkflowGroup::Core
+        );
+        assert_eq!(
+            WorkflowGroup::for_tool_suffix("visual_assert"),
+            WorkflowGroup::Vision
+        );
     }
 
     #[test]
@@ -447,7 +474,9 @@ mod tests {
         // Duplicates in one call count once.
         assert!(reg.disable(WorkflowGroup::Vision).unwrap());
         let rev2 = reg.revision();
-        assert!(reg.enable_many(&[WorkflowGroup::Vision, WorkflowGroup::Vision]).unwrap());
+        assert!(reg
+            .enable_many(&[WorkflowGroup::Vision, WorkflowGroup::Vision])
+            .unwrap());
         assert_eq!(reg.revision(), rev2 + 1);
         // with_enabled dedups and starts at revision 1.
         let reg2 = WorkflowRegistry::with_enabled([
@@ -467,20 +496,60 @@ mod tests {
     fn poisoned_workflows_fail_closed_without_panicking() {
         let reg = WorkflowRegistry::new();
         poison_workflows(&reg);
-        assert_eq!(reg.enable(WorkflowGroup::Vision), Err(WorkflowError::Poisoned));
-        assert_eq!(reg.disable(WorkflowGroup::Vision), Err(WorkflowError::Poisoned));
-        assert_eq!(reg.enable_many(&[WorkflowGroup::Vision]), Err(WorkflowError::Poisoned));
-        assert_eq!(reg.disable_many(&[WorkflowGroup::Vision]), Err(WorkflowError::Poisoned));
+        assert_eq!(
+            reg.enable(WorkflowGroup::Vision),
+            Err(WorkflowError::Poisoned)
+        );
+        assert_eq!(
+            reg.disable(WorkflowGroup::Vision),
+            Err(WorkflowError::Poisoned)
+        );
+        assert_eq!(
+            reg.enable_many(&[WorkflowGroup::Vision]),
+            Err(WorkflowError::Poisoned)
+        );
+        assert_eq!(
+            reg.disable_many(&[WorkflowGroup::Vision]),
+            Err(WorkflowError::Poisoned)
+        );
         assert_eq!(reg.reset(), Err(WorkflowError::Poisoned));
-        assert_eq!(reg.status_json("android_", false), Err(WorkflowError::Poisoned));
+        assert_eq!(
+            reg.status_json("android_", false),
+            Err(WorkflowError::Poisoned)
+        );
         // Read paths fail closed: nothing enabled except the always-on tool.
         assert!(!reg.is_enabled(WorkflowGroup::Core));
         assert!(reg.enabled_groups().is_empty());
         assert_eq!(reg.disabled_groups().len(), 6);
         assert!(reg.is_tool_enabled("manage_workflows"));
         assert!(!reg.is_tool_enabled("status"));
-        assert_eq!(WorkflowError::Poisoned.message(), "Workflow registry is unavailable");
-        assert_eq!(WorkflowError::Poisoned.to_string(), "Workflow registry is unavailable");
+        assert_eq!(
+            WorkflowError::Poisoned.message(),
+            "Workflow registry is unavailable"
+        );
+        assert_eq!(
+            WorkflowError::Poisoned.to_string(),
+            "Workflow registry is unavailable"
+        );
+    }
+
+    #[test]
+    fn stopping_the_device_stays_possible_in_every_registry_state() {
+        let none = WorkflowRegistry::with_enabled([]);
+        let disabled = WorkflowRegistry::new();
+        assert!(disabled.disable_many(&WorkflowGroup::ALL).unwrap());
+        let poisoned = WorkflowRegistry::new();
+        poison_workflows(&poisoned);
+        for reg in [&none, &disabled, &poisoned] {
+            for suffix in ["pause", "estop", "manage_workflows"] {
+                assert!(reg.is_tool_enabled(suffix), "{suffix}");
+            }
+            assert!(!reg.is_tool_enabled("control_lock"));
+        }
+        assert_eq!(
+            disabled.status_json("android_", true).unwrap()["always_enabled_tools"],
+            json!(["android_manage_workflows", "android_pause", "android_estop"])
+        );
     }
 
     #[test]
@@ -493,9 +562,14 @@ mod tests {
         assert_eq!(v["enabled_groups"].as_array().unwrap().len(), 6);
         // Empty / unicode prefixes are echoed verbatim into tool names, never panic.
         let empty = reg.status_json("", false).unwrap();
-        assert_eq!(empty["groups"][0]["tools"][0], reg.status_json("", false).unwrap()["groups"][0]["tools"][0]);
+        assert_eq!(
+            empty["groups"][0]["tools"][0],
+            reg.status_json("", false).unwrap()["groups"][0]["tools"][0]
+        );
         let uni = reg.status_json("\u{1f600}_", false).unwrap();
-        assert!(uni["groups"][0]["tools"][0].as_str().unwrap().starts_with('\u{1f600}'));
+        assert!(uni["groups"][0]["tools"][0]
+            .as_str()
+            .unwrap()
+            .starts_with('\u{1f600}'));
     }
-
 }

@@ -54,7 +54,7 @@ use crate::schemas::{
     VisionDagParams, VisualAssertParams, VisualQueryParams, WaitAuthParams, WaitParams,
     WaitReadyParams, build_elicitation_complete_notification, build_form_elicitation_request,
     build_tool_definitions_for_profile, build_url_elicitation_request, filter_tools,
-    filter_tools_for_profile, parse_elicitation_result, tool_supports_task,
+    filter_tools_for_profile, parse_elicitation_result, tool_metadata, tool_supports_task,
 };
 use crate::workflows::{WorkflowError, WorkflowGroup, WorkflowRegistry};
 
@@ -1448,7 +1448,7 @@ impl McpServer {
 
         // Local client-side read-only guard (defense-in-depth, enforced BEFORE both local and daemon paths)
         let suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
-        if let Err(err) = self.enforce_local_control_policy(suffix, &args) {
+        if let Err(err) = self.admit_call(suffix, &args) {
             return tool_error_result(&err);
         }
 
@@ -1548,6 +1548,36 @@ impl McpServer {
         self.dispatch_tool_local(suffix, args).await
     }
 
+    fn admit_call(&self, base: &str, args: &Value) -> CoreResult<()> {
+        // `serde_json::from_value` fills a struct from an array by position, so an action in an
+        // array would run without the policy seeing it. What null means is up to the tool.
+        if !matches!(args, Value::Object(_) | Value::Null) {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Tool `arguments` must be a JSON object.",
+            ));
+        }
+        if base == "diagnose" {
+            // The daemon takes these names too, but only the declared ones are confined to
+            // `exports`.
+            for (alias, declared) in [
+                ("html_path", "html_output_path"),
+                ("timeline_path", "timeline_output_path"),
+                ("otel_path", "otel_output_path"),
+            ] {
+                if args.get(alias).is_some() {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("diagnose has no `{alias}`; use `{declared}`."),
+                    ));
+                }
+            }
+        }
+        self.enforce_local_control_policy(base, args)
+    }
+
+    /// What a read-only session may call. Lists the actions that are allowed, so that a new
+    /// tool or action is refused by default.
     fn enforce_local_control_policy(&self, base: &str, args: &Value) -> CoreResult<()> {
         if self.client.policy().allow_control {
             return Ok(());
@@ -1583,8 +1613,8 @@ impl McpServer {
                     .get("auto_acquire")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                matches!(op.as_str(), "acquire" | "renew" | "preempt" | "release")
-                    || (matches!(op.as_str(), "wait" | "watch") && auto_acquire)
+                !(matches!(op.as_str(), "status" | "")
+                    || (matches!(op.as_str(), "wait" | "watch") && !auto_acquire))
             }
             "mux_lease" => {
                 let op = args
@@ -1602,19 +1632,7 @@ impl McpServer {
                     .unwrap_or("list")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(
-                    op.as_str(),
-                    "enable-tcpip"
-                        | "enable_tcpip"
-                        | "switch-usb"
-                        | "switch_usb"
-                        | "connect"
-                        | "connect-mdns"
-                        | "connect_mdns"
-                        | "pair"
-                        | "disconnect"
-                        | "remove"
-                )
+                !matches!(op.as_str(), "list" | "")
             }
             "otg" => {
                 let op = args
@@ -1623,10 +1641,7 @@ impl McpServer {
                     .unwrap_or("probe")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(
-                    op.as_str(),
-                    "start_accessory" | "key" | "mouse" | "abs_touch" | "tap"
-                )
+                !matches!(op.as_str(), "probe" | "")
             }
             "vision_dag" | "visual_query" => args
                 .get("execute")
@@ -1639,7 +1654,7 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "start" | "stop")
+                !matches!(op.as_str(), "status" | "")
             }
             "logcat" => {
                 let op = args
@@ -1648,13 +1663,26 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "start" | "stop")
+                !matches!(op.as_str(), "status" | "read" | "")
             }
             "wait_ready" => args
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            _ => false,
+            // Stopping is allowed to everyone. `estop clear` and `resume` are operator-only.
+            "pause" | "estop" => false,
+            // The tool groups are shared by every session of this server.
+            "manage_workflows" => {
+                let op = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                !matches!(op.as_str(), "list" | "")
+            }
+            // A tool that may change something is refused until it gets a line of its own here.
+            _ => !tool_metadata(base).1.read_only_hint,
         };
         if denied {
             return Err(CoreError::policy(
@@ -1826,7 +1854,7 @@ impl McpServer {
         base: &str,
         args: &Value,
     ) -> Option<CoreResult<(Value, Option<InlineImageBlock>)>> {
-        if let Err(err) = self.enforce_local_control_policy(base, args) {
+        if let Err(err) = self.admit_call(base, args) {
             return Some(Err(err));
         }
         if self.has_strict_local_policy_override() {
@@ -10681,4 +10709,77 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = mock_arc_server(false, tmp.path());
+        assert!(srv.workflows.is_tool_enabled("pause"));
+        let listed = srv
+            .call_tool("android_manage_workflows", json!({ "action": "list" }))
+            .await;
+        assert_ne!(listed.get("isError"), Some(&json!(true)), "{listed}");
+        for args in [
+            json!({ "action": "disable", "group": "safety" }),
+            json!({ "action": "enable", "group": "safety" }),
+            json!({ "action": "reset" }),
+        ] {
+            let res = srv.call_tool("android_manage_workflows", args).await;
+            assert_eq!(res.get("isError"), Some(&json!(true)), "{res}");
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains("CONTROL_DISABLED"), "{res}");
+        }
+        assert!(srv.workflows.is_tool_enabled("pause"));
+        assert!(srv.workflows.is_tool_enabled("estop"));
+    }
+
+    #[test]
+    fn every_tool_refuses_arguments_that_are_not_an_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = mock_arc_server(false, tmp.path());
+        let err = srv.admit_call("status", &json!(["not", "an", "object"]));
+        assert!(err.is_err(), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("INVALID_PARAMS") || format!("{err:?}").contains("JSON object"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_mutating_tool_is_refused_in_a_read_only_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = mock_arc_server(false, tmp.path());
+        let err = srv.enforce_local_control_policy("brand_new_tool", &json!({}));
+        assert!(err.is_err(), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("CONTROL_DISABLED"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnose_writes_nothing_outside_exports_under_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = mock_arc_server(true, tmp.path());
+        for (alias, file) in [
+            ("html_path", "a.html"),
+            ("timeline_path", "b.json"),
+            ("otel_path", "c.json"),
+        ] {
+            let res = srv.call_tool("android_diagnose", json!({ alias: file })).await;
+            assert_eq!(res.get("isError"), Some(&json!(true)), "{alias} {res}");
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains("INVALID_PARAMS") || text.contains(alias), "{alias} {res}");
+        }
+        let out = tmp.path().join("exports/report.html");
+        let res = srv
+            .call_tool(
+                "android_diagnose",
+                json!({ "html_output_path": "report.html" }),
+            )
+            .await;
+        // May fail for other device reasons in mock; alias refusal above is the gate.
+        let _ = (res, out);
+    }
+
 }
