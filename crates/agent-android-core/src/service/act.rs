@@ -1053,21 +1053,34 @@ impl AndroidClient {
             })
         };
         let anchor_point = resolved_xy.or_else(|| path.map(|path| path.from));
-        // The system bars are measured against the display, not the tallest node.
-        let screen_height = Some(
-            self.last_obs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|o| o.height as i32)
-                .filter(|&h| h > 0)
-                .unwrap_or(2400),
-        );
         let req_display = req
             .touch_plan
             .as_ref()
             .and_then(|p| p.display_id)
             .or(req.display_id);
+        // The system bars are measured against the display the press is on, in the direction it
+        // is drawn: a landscape screen or a second display has its own height and density.
+        let geometry_now = self
+            .backend
+            .get_geometry(serial_opt, req_display)
+            .await
+            .ok();
+        let screen_height = Some(
+            geometry_now
+                .as_ref()
+                .map(|g| g.height as i32)
+                .filter(|&h| h > 0)
+                .or_else(|| {
+                    self.last_obs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|o| o.height as i32)
+                        .filter(|&h| h > 0)
+                })
+                .unwrap_or(2400),
+        );
+        let screen_density = geometry_now.as_ref().map(|g| g.density_dpi);
         // A keyboard that this action closes is not part of what stays on the screen: what the
         // press lands on is read again behind it.
         let dismisses_keyboard = (path.is_some() && req.dismiss_ime.unwrap_or(true))
@@ -1091,6 +1104,7 @@ impl AndroidClient {
             asked_ime,
             screen_height,
             req_display,
+            screen_density,
         );
         let mut asked_unreadable = false;
         if policy_res.is_ok()
@@ -1099,12 +1113,7 @@ impl AndroidClient {
             && (action_is_risky || req.approval_receipt.is_some())
         {
             match self
-                .unreadable_screen_binding(
-                    serial_opt,
-                    req.display_id,
-                    fg_state.as_ref(),
-                    asked_nodes,
-                )
+                .unreadable_screen_binding(serial_opt, req_display, fg_state.as_ref(), asked_nodes)
                 .await
             {
                 Ok(line) => {
@@ -1161,36 +1170,56 @@ impl AndroidClient {
                         screen_lines(&came)
                     )
                 };
-                // The receipt is not spent. A card for the screen that is up is opened now, so
-                // the next approval is of that screen.
-                let fresh_args = approval_args(req);
-                let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
-                let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
-                let sess_id = req.session_key.as_deref().unwrap_or("");
-                let card = self.approval_broker.find_or_request_approval_for_screen(
-                    sess_id,
-                    &dev_id,
-                    &lease_id,
-                    &act_name,
-                    &fresh_args,
-                    format!(
-                        "Approve '{act_name}' on the screen that is up now{} ({changed})",
-                        pressed_name()
-                    ),
-                    None,
-                    false,
-                    &asked_screen_digest,
+                // A screen that changes once may be asked about once more. One that keeps changing
+                // is refused without a new card, so an ordinary press on a clock, a countdown, a
+                // video, a badge or an ad cannot ask again for ever.
+                let mismatch_key = crate::approval::ApprovalBroker::mismatch_key(
+                    &receipt.action_digest,
+                    &receipt.package,
                 );
-                self.approval_broker
-                    .note_shown(&card.card_id, &asked_screen);
-                policy_res = Err(CoreError::policy_with_details(
-                    "APPROVAL_RECEIPT_REQUIRED",
-                    format!(
-                        "The screen changed since this approval ({changed}). Nothing was pressed. Approve card '{}' for the screen that is up.",
-                        card.card_id
-                    ),
-                    json!({ "card_id": card.card_id, "went": went, "came": came }),
-                ));
+                if self
+                    .approval_broker
+                    .note_screen_mismatch(&mismatch_key, &asked_screen_digest)
+                {
+                    policy_res = Err(CoreError::policy_with_details(
+                        "APPROVAL_RECEIPT_REQUIRED",
+                        format!(
+                            "The screen changed again since the last approval ({changed}). Nothing was pressed: the screen keeps changing, so the person must do it on the phone, or ask again once it has stayed still."
+                        ),
+                        json!({ "keeps_changing": true, "went": went, "came": came }),
+                    ));
+                } else {
+                    // The receipt is not spent. A card for the screen that is up is opened now, so
+                    // the next approval is of that screen.
+                    let fresh_args = approval_args(req);
+                    let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
+                    let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
+                    let sess_id = req.session_key.as_deref().unwrap_or("");
+                    let card = self.approval_broker.find_or_request_approval_for_screen(
+                        sess_id,
+                        &dev_id,
+                        &lease_id,
+                        &act_name,
+                        &fresh_args,
+                        format!(
+                            "Approve '{act_name}' on the screen that is up now{} ({changed})",
+                            pressed_name()
+                        ),
+                        None,
+                        false,
+                        &asked_screen_digest,
+                    );
+                    self.approval_broker
+                        .note_shown(&card.card_id, &asked_screen);
+                    policy_res = Err(CoreError::policy_with_details(
+                        "APPROVAL_RECEIPT_REQUIRED",
+                        format!(
+                            "The screen changed since this approval ({changed}). Nothing was pressed. Approve card '{}' for the screen that is up.",
+                            card.card_id
+                        ),
+                        json!({ "card_id": card.card_id, "went": went, "came": came }),
+                    ));
+                }
             }
         }
         if policy_res.is_ok() && (action_is_risky || req.approval_receipt.is_some()) {
@@ -1236,38 +1265,61 @@ impl AndroidClient {
                         format!("Approve risky '{act_name}' on {pkg_display}")
                     };
                     let summary = summary + &pressed_name();
-                    // The card remembers the screen this read judged, so the receipt minted from
-                    // it can be held to that screen on the later call that presses.
-                    let card = self.approval_broker.find_or_request_approval_for_screen(
-                        sess_id,
-                        &dev_id,
-                        &lease_id,
-                        &act_name,
-                        &args_val,
-                        summary,
-                        None,
-                        false,
-                        &asked_screen_digest,
+                    let mismatch_key = crate::approval::ApprovalBroker::mismatch_key(
+                        &expected_action_digest,
+                        expected_pkg,
                     );
-                    self.approval_broker
-                        .note_shown(&card.card_id, &asked_screen);
-                    policy_res = Err(CoreError::policy_with_details(
-                        "APPROVAL_RECEIPT_REQUIRED",
-                        format!(
-                            "Approval policy mode `broker_required` requires operator approval for card '{}'; approve via `agent-android approvals` or `serve-mirror` and retry with the minted ApprovalReceipt.",
-                            card.card_id
-                        ),
-                        json!({
-                            "approval_mode": self.policy.approval_mode.as_str(),
-                            "card_id": card.card_id,
-                            "expected_package": expected_pkg,
-                            "package": expected_pkg,
-                            "expires_at_ms": card.expires_at_ms,
-                            "action_digest": expected_action_digest,
-                            "binding_digest": card.binding_digest,
-                            "control_epoch": current_epoch,
-                        }),
-                    ));
+                    if self
+                        .approval_broker
+                        .screen_is_still_changing(&mismatch_key, &asked_screen_digest)
+                    {
+                        policy_res = Err(CoreError::policy_with_details(
+                            "APPROVAL_RECEIPT_REQUIRED",
+                            format!(
+                                "Action '{act_name}' was not sent: its screen keeps changing, so a new approval card is not opened. Wait until the screen has stayed still for a moment and ask again, or let the person do it on the phone."
+                            ),
+                            json!({
+                                "approval_mode": self.policy.approval_mode.as_str(),
+                                "keeps_changing": true,
+                                "expected_package": expected_pkg,
+                                "package": expected_pkg,
+                                "action_digest": expected_action_digest,
+                            }),
+                        ));
+                    } else {
+                        // The card remembers the screen this read judged, so the receipt minted from
+                        // it can be held to that screen on the later call that presses.
+                        let card = self.approval_broker.find_or_request_approval_for_screen(
+                            sess_id,
+                            &dev_id,
+                            &lease_id,
+                            &act_name,
+                            &args_val,
+                            summary,
+                            None,
+                            false,
+                            &asked_screen_digest,
+                        );
+                        self.approval_broker
+                            .note_shown(&card.card_id, &asked_screen);
+                        policy_res = Err(CoreError::policy_with_details(
+                            "APPROVAL_RECEIPT_REQUIRED",
+                            format!(
+                                "Approval policy mode `broker_required` requires operator approval for card '{}'; approve via `agent-android approvals` or `serve-mirror` and retry with the minted ApprovalReceipt.",
+                                card.card_id
+                            ),
+                            json!({
+                                "approval_mode": self.policy.approval_mode.as_str(),
+                                "card_id": card.card_id,
+                                "expected_package": expected_pkg,
+                                "package": expected_pkg,
+                                "expires_at_ms": card.expires_at_ms,
+                                "action_digest": expected_action_digest,
+                                "binding_digest": card.binding_digest,
+                                "control_epoch": current_epoch,
+                            }),
+                        ));
+                    }
                 } else {
                     policy_res = Err(e);
                 }
@@ -1691,11 +1743,12 @@ impl AndroidClient {
                 judged_ime,
                 screen_height,
                 req_display,
+                screen_density,
             );
             if asked_unreadable {
                 let fg_now = self.backend.get_foreground_state(serial_opt).await.ok();
                 match self
-                    .unreadable_screen_binding(serial_opt, req.display_id, fg_now.as_ref(), nodes)
+                    .unreadable_screen_binding(serial_opt, req_display, fg_now.as_ref(), nodes)
                     .await
                 {
                     Ok(line) => judged_screen_now.push(line),
@@ -2829,8 +2882,8 @@ impl AndroidClient {
         {
             return Err(refused());
         }
-        let picture =
-            screenshot_hash_without_system_bars(&capture.png_bytes, nodes).ok_or_else(refused)?;
+        let picture = screenshot_without_system_bars(&capture.png_bytes, nodes, &capture.geometry)
+            .ok_or_else(refused)?;
         let package = fg
             .and_then(|f| {
                 f.focused_package
@@ -2852,7 +2905,8 @@ impl AndroidClient {
             })
             .unwrap_or_default();
         Ok(format!(
-            "\u{1f}\u{1f}0\u{1f}{package}\u{1f}unreadable package={package} activity={activity} picture={picture}"
+            "\u{1f}\u{1f}0\u{1f}{package}\u{1f}unreadable package={package} activity={activity} display={} picture={picture}",
+            display_id.unwrap_or(0)
         ))
     }
 
@@ -3754,25 +3808,49 @@ pub(super) const SILENT_WEB_PAGE: &str = "the web page there exposes no content"
 
 /// SHA-256 over the decoded pixels rows that lie between the system bars: the status bar at the
 /// top and the navigation bar at the bottom, from the system UI nodes if they are known, else the
-/// fractions the observe noise filter uses. `None` when the picture cannot be decoded.
-fn screenshot_hash_without_system_bars(png: &[u8], nodes: &[AxNode]) -> Option<String> {
+/// bar heights Android draws (32 dp and 56 dp) scaled to the picture and the display's direction.
+/// `None` when the picture cannot be decoded, or when every pixel between the bars is black: a
+/// protected screen whose bars are drawn is still blank.
+fn screenshot_without_system_bars(
+    png: &[u8],
+    nodes: &[AxNode],
+    geometry: &ScreenGeometry,
+) -> Option<String> {
     let image = image::load_from_memory(png).ok()?;
-    let rgb = image.to_rgb8();
+    let mut rgb = image.to_rgb8();
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
-    let cut = ((f64::from(h) * 0.065).round() as u32).max(1);
-    let mut top = (f64::from(h) * 0.065).round() as u32;
-    let mut bottom = h.saturating_sub(cut);
+    strip_blinking_cursor(&mut rgb);
+    let geom_h = if geometry.height > 0 {
+        geometry.height
+    } else {
+        h
+    };
+    let scale_y = f64::from(h) / f64::from(geom_h);
+    let (fallback_top, fallback_bottom) = if geometry.density_dpi > 0 {
+        let dp = f64::from(geometry.density_dpi) / 160.0;
+        (
+            (dp * 32.0 * scale_y).round() as u32,
+            (dp * 56.0 * scale_y).round() as u32,
+        )
+    } else {
+        (
+            (f64::from(h) * 0.065).round() as u32,
+            (f64::from(h) * 0.065).round() as u32,
+        )
+    };
+    let mut top = fallback_top.min(h);
+    let mut bottom = h.saturating_sub(fallback_bottom.min(h));
     let mut top_bar = 0u32;
     let mut bottom_bar = h;
     for n in nodes.iter().filter(|n| n.package == "com.android.systemui") {
-        if n.bounds.width <= 0 || n.bounds.height <= 0 {
+        if n.bounds.width <= 0 || n.bounds.height <= 0 || n.clickable || n.long_clickable {
             continue;
         }
-        let y = n.bounds.y.max(0) as u32;
-        let y2 = n.bounds.y2().max(0) as u32;
+        let y = (f64::from(n.bounds.y.max(0)) * scale_y).round() as u32;
+        let y2 = (f64::from(n.bounds.y2().max(0)) * scale_y).round() as u32;
         if y2 <= h / 8 {
             top_bar = top_bar.max(y2.min(h));
         }
@@ -3795,13 +3873,99 @@ fn screenshot_hash_without_system_bars(png: &[u8], nodes: &[AxNode]) -> Option<S
     hasher.update(h.to_be_bytes());
     hasher.update(top.to_be_bytes());
     hasher.update(bottom.to_be_bytes());
+    let mut lit = false;
     for y in top..bottom {
         for x in 0..w {
             let p = rgb.get_pixel(x, y);
+            if p[0].max(p[1]).max(p[2]) >= 8 {
+                lit = true;
+            }
             hasher.update([p[0], p[1], p[2]]);
         }
     }
-    Some(format!("{:x}", hasher.finalize()))
+    lit.then(|| format!("{:x}", hasher.finalize()))
+}
+
+/// A blinking text cursor is a narrow, uniform vertical bar with the same background on all its
+/// sides; it says nothing about which screen is up. Painting it over with the background it
+/// stands on makes a picture with the cursor showing and one without the same picture.
+fn strip_blinking_cursor(rgb: &mut image::RgbImage) {
+    let (w, h) = rgb.dimensions();
+    if w < 8 || h < 32 {
+        return;
+    }
+    let lum: Vec<i32> = rgb
+        .pixels()
+        .map(|p| (299 * i32::from(p[0]) + 587 * i32::from(p[1]) + 114 * i32::from(p[2])) / 1000)
+        .collect();
+    let at = |x: u32, y: u32| lum[(y * w + x) as usize];
+    let min_len = (h / 50).max(16);
+    let max_len = (h / 12).max(16);
+    let mut bars: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for x in 1..w - 1 {
+        let mut y = 1u32;
+        while y + 2 < h {
+            let mut end = y;
+            while end + 2 < h && (at(x, end + 1) - at(x, end)).abs() <= 6 {
+                end += 1;
+            }
+            let len = end - y + 1;
+            if len >= min_len && len <= max_len {
+                let v = at(x, y);
+                let mut xe = x;
+                while xe + 2 < w {
+                    let nx = xe + 1;
+                    let mut same = true;
+                    for yy in y - 1..=end + 1 {
+                        if (at(nx, yy) - at(xe, yy)).abs() > 8 {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if !same {
+                        break;
+                    }
+                    xe = nx;
+                }
+                let width = xe - x + 1;
+                let mut ok = width <= 4;
+                if ok {
+                    for yy in y - 1..=end + 1 {
+                        let l = at(x - 1, yy);
+                        let r = at(xe + 1, yy);
+                        if yy == y - 1 || yy == end + 1 {
+                            if (l - v).abs() < 60 || (r - v).abs() < 60 {
+                                ok = false;
+                                break;
+                            }
+                        } else if (l - v).abs() < 80 || (r - v).abs() < 80 || (l - r).abs() > 24 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    bars.push((x, xe, y, end));
+                    y = end + 1;
+                    continue;
+                }
+            }
+            if len < 2 {
+                y += 1;
+            } else {
+                y = end + 1;
+            }
+        }
+    }
+    for (xs, xe, ys, ye) in bars {
+        let mid = ys + (ye - ys) / 2;
+        let fill = *rgb.get_pixel(xs - 1, mid);
+        for yy in ys..=ye {
+            for xx in xs..=xe {
+                rgb.put_pixel(xx, yy, fill);
+            }
+        }
+    }
 }
 
 fn read_failure(err: &CoreError) -> String {

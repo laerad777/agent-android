@@ -47,6 +47,21 @@ const WEBAUTHN_FLAG_UP: u8 = 0x01;
 /// WebAuthn authenticatorData User Verified (UV) flag bit.
 const WEBAUTHN_FLAG_UV: u8 = 0x04;
 
+/// How long a screen that changed under an approval is remembered, so a screen that keeps
+/// changing asks the person once more and then stops instead of forever.
+pub const SCREEN_MISMATCH_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// A screen that has stayed the same this long after a refusal may be asked about again.
+pub const SCREEN_STABLE_MS: u64 = 1500;
+
+/// A screen that changed after its approval was given: how many times, which screen was last
+/// refused, and when.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScreenMismatch {
+    count: u8,
+    last_digest: String,
+    last_at_ms: u64,
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1461,6 +1476,14 @@ struct BrokerState {
     /// does not match can say what changed. Kept with the cards; a restart reads the same file.
     #[serde(default)]
     shown_screens: HashMap<String, Vec<String>>,
+    /// `last_asked_screen` as versions before d856132 wrote it into the file: whole screens.
+    /// Read only so that a file that has it is written again without it (masked).
+    #[serde(default, rename = "last_asked_screen", skip_serializing)]
+    legacy_last_asked_screen: Option<Value>,
+    /// Actions whose screen changed after approval, by action digest and package, so that a
+    /// screen that keeps changing does not ask again for ever.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    screen_mismatches: HashMap<String, ScreenMismatch>,
 }
 
 /// Thread-safe, optionally `0600` disk-persisted gateway-enforced human approval broker.
@@ -1508,6 +1531,7 @@ impl ApprovalBroker {
             // A file written by an older program keeps whole screens: mask them and drop the lines
             // of cards that can no longer back a receipt.
             let now_ms = now_epoch_ms();
+            let had_legacy = loaded.legacy_last_asked_screen.take().is_some();
             let before = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
             let keep: HashSet<String> = loaded
                 .cards
@@ -1525,7 +1549,7 @@ impl ApprovalBroker {
             let after = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
             self.state = StdMutex::new(loaded);
             self.disk_path = Some(path.clone());
-            if before != after {
+            if before != after || had_legacy {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = self.persist_to_disk_locked(&st);
             }
@@ -2687,55 +2711,47 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
         )
         .0
     };
-    let codes: Vec<String> = {
-        // A code that stands alone beside its label is still a code: collect 4-8 digit tokens of
-        // the screen when a code label is present and mask them everywhere.
-        let labels = lines.iter().any(|line| {
-            let said = line.replace('\u{1f}', " ");
-            let low = said.to_lowercase();
-            [
-                "인증번호",
-                "보안코드",
-                "확인코드",
-                "인증코드",
-                "otp",
-                "passcode",
-                "verification code",
-                "auth code",
-            ]
-            .iter()
-            .any(|cue| low.contains(cue))
-        });
-        if !labels {
-            Vec::new()
-        } else {
-            let mut found = Vec::new();
-            for line in lines {
-                for part in line.split('\u{1f}') {
-                    for word in part.split(|c: char| !c.is_ascii_digit()) {
-                        if (4..=8).contains(&word.len()) {
-                            found.push(word.to_string());
-                        }
-                    }
-                }
+    // A code label anywhere on the screen makes the 4-8 digit codes beside it codes, whether
+    // they are written in one field, three and three, or a box per digit. A number that is an
+    // amount or a date stays as it is.
+    let labels = lines.iter().any(|line| {
+        line.split('\u{1f}').enumerate().any(|(i, part)| {
+            matches!(i, 0 | 1 | 4) && {
+                let low = part.to_lowercase();
+                [
+                    "인증번호",
+                    "보안코드",
+                    "확인코드",
+                    "인증코드",
+                    "인증",
+                    "코드",
+                    "otp",
+                    "passcode",
+                    "verification code",
+                    "auth code",
+                    "code",
+                ]
+                .iter()
+                .any(|cue| low.contains(cue))
             }
-            found
-        }
-    };
+        })
+    });
     lines
         .iter()
         .map(|line| {
             let mut parts: Vec<String> = line.split('\u{1f}').map(str::to_string).collect();
             // Texts, and the state, which holds what a node says of itself.
+            let is_input = parts
+                .get(5)
+                .is_some_and(|place| place.contains("EditText") || place.starts_with("input|"));
             for i in [0, 1, 4] {
                 if let Some(part) = parts.get_mut(i) {
-                    let mut said = kept(part);
-                    for code in &codes {
-                        if said.contains(code) {
-                            said = said.replace(code, "****");
-                        }
-                    }
-                    *part = said;
+                    let said = if labels {
+                        mask_codes(part.as_str(), is_input)
+                    } else {
+                        part.clone()
+                    };
+                    *part = kept(&said);
                 }
             }
             parts.join("\u{1f}")
@@ -2743,8 +2759,115 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Eight digits or more, dashes and spaces between them or not, are an account, card or resident
-/// number. A date and an amount written beside its currency are left alone; commas group amounts.
+/// Mask the codes of `part` on a screen that names a code: a field that holds a code (4-8 digits,
+/// spaces or dashes between them, or a single box per digit), and the digits beside a code label.
+fn mask_codes(part: &str, is_input: bool) -> String {
+    static RUN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\d(?:[- ]?\d){3,}").expect("code run regex")
+    });
+    let trimmed = part.trim();
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    let only_code_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-');
+    let is_date = if only_code_chars {
+        let month = digits.get(4..6).and_then(|m| m.parse::<u32>().ok());
+        let day = digits.get(6..8).and_then(|d| d.parse::<u32>().ok());
+        (trimmed.len() == 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-')
+            || (digits.len() == 8
+                && (digits.starts_with("19") || digits.starts_with("20"))
+                && month
+                    .zip(day)
+                    .is_some_and(|(m, d)| (1..=12).contains(&m) && (1..=31).contains(&d)))
+    } else {
+        false
+    };
+    if only_code_chars && !is_date && (4..=8).contains(&digits.len()) {
+        // The whole field is the code: "123456", "123 456", "123-456".
+        return part.replace(trimmed, "****");
+    }
+    if is_input
+        && only_code_chars
+        && trimmed.len() == 1
+        && trimmed.chars().all(|c| c.is_ascii_digit())
+    {
+        // A code box with one digit of the code in it.
+        return part.replace(trimmed, "*");
+    }
+    let low = part.to_lowercase();
+    let labelled = [
+        "인증번호",
+        "보안코드",
+        "확인코드",
+        "인증코드",
+        "인증",
+        "코드",
+        "otp",
+        "passcode",
+        "verification code",
+        "auth code",
+        "code",
+    ]
+    .iter()
+    .any(|cue| low.contains(cue));
+    if !labelled {
+        return part.to_string();
+    }
+    RUN.replace_all(part, |found: &regex::Captures<'_>| {
+        let found = found.get(0).expect("the match");
+        let number = found.as_str();
+        let count = number.chars().filter(char::is_ascii_digit).count();
+        let before = part[..found.start()].trim_end();
+        let after = part[found.end()..].trim_start();
+        let month = number
+            .get(5..7)
+            .and_then(|m| m.parse::<u32>().ok())
+            .zip(number.get(8..10).and_then(|d| d.parse::<u32>().ok()));
+        let is_date = month.is_some_and(|(m, d)| (1..=12).contains(&m) && (1..=31).contains(&d));
+        let label = before
+            .trim_end_matches([':', '：', '=', ' '])
+            .to_lowercase();
+        let is_amount = before.ends_with(['₩', '$', '€', '¥'])
+            || after.starts_with(['원', '€', '$'])
+            || [
+                "금액",
+                "잔액",
+                "잔고",
+                "송금",
+                "이체",
+                "결제",
+                "가격",
+                "합계",
+                "총액",
+                "입금",
+                "출금",
+                "수수료",
+                "한도",
+                "상한",
+                "포인트",
+                "amount",
+                "total",
+                "price",
+                "balance",
+                "pay",
+                "send",
+                "transfer",
+            ]
+            .iter()
+            .any(|cue| label.ends_with(cue));
+        let is_amount_or_date = is_amount || is_date || after.starts_with(['년', '월', '일']);
+        if (4..=8).contains(&count) && !is_amount_or_date {
+            "****".to_string()
+        } else {
+            number.to_string()
+        }
+    })
+    .into_owned()
+}
+
+/// Six digits or more, dashes and spaces between them or not, are an account, card or resident
+/// number. A date, a time and an amount written beside its currency, unit, comma or amount label
+/// are left alone; commas group amounts.
 fn masked_numbers(text: &str) -> String {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\d(?:[- ]?\d){5,}").expect("long number regex")
@@ -2756,13 +2879,59 @@ fn masked_numbers(text: &str) -> String {
             let before = text[..found.start()].trim_end();
             let after = text[found.end()..].trim_start();
             let dashes: Vec<usize> = number.match_indices('-').map(|(i, _)| i).collect();
-            // A date, with the hour of a time after it or not; a time; an amount with its currency.
-            let date = dashes == [4, 7] && matches!(number.len(), 10 | 13);
-            let digits = number.chars().filter(char::is_ascii_digit).count();
+            // A date, with the hour of a time after it or not; a time; an amount with its currency
+            // or its label; a compact date such as "20261225".
+            let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+            let month_day = digits
+                .get(4..6)
+                .and_then(|m| m.parse::<u32>().ok())
+                .zip(digits.get(6..8).and_then(|d| d.parse::<u32>().ok()));
+            let compact_date = digits.len() == 8
+                && (digits.starts_with("19") || digits.starts_with("20"))
+                && number
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
+                && month_day.is_some_and(|(m, d)| (1..=12).contains(&m) && (1..=31).contains(&d));
+            let date = (dashes == [4, 7] && matches!(number.len(), 10 | 13)) || compact_date;
+            let digit_count = number.chars().filter(char::is_ascii_digit).count();
+            let label = before
+                .trim_end_matches([':', '：', '=', ' '])
+                .to_lowercase();
+            let amount_label = [
+                "금액",
+                "잔액",
+                "잔고",
+                "송금",
+                "이체",
+                "결제",
+                "가격",
+                "합계",
+                "총액",
+                "입금",
+                "출금",
+                "수수료",
+                "한도",
+                "상한",
+                "포인트",
+                "amount",
+                "total",
+                "price",
+                "balance",
+                "pay",
+                "send",
+                "transfer",
+            ]
+            .iter()
+            .any(|cue| label.ends_with(cue));
             let grouped = before.ends_with(['₩', '$', '€', '¥'])
-                || after.starts_with(['원', '원', '€', '$'])
-                || (number.contains(',') && digits <= 12);
-            if date || grouped || (digits <= 5 && number.contains(':')) {
+                || after.starts_with(['원', '€', '$'])
+                || (number.contains(',') && digit_count <= 12)
+                || amount_label;
+            if date
+                || grouped
+                || (digit_count <= 5 && number.contains(':'))
+                || (digit_count <= 5 && after.starts_with(':'))
+            {
                 return number.to_string();
             }
             let mut left = number.chars().filter(char::is_ascii_digit).count();
@@ -2928,6 +3097,47 @@ impl ApprovalBroker {
         st.shown_screens.insert(kept.clone(), masked_screen(shown));
         let _ = self.persist_to_disk_locked(&st);
         kept
+    }
+
+    /// An approval of this action was presented on a different screen. Returns true when this is
+    /// after an earlier change (or the screen changed once more): the person is not asked again;
+    /// the press is refused until a screen stays still, or a press on one goes through.
+    pub fn note_screen_mismatch(&self, key: &str, now_digest: &str) -> bool {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let now_ms = now_epoch_ms();
+        st.screen_mismatches
+            .retain(|_, m| now_ms.saturating_sub(m.last_at_ms) < SCREEN_MISMATCH_WINDOW_MS);
+        let entry = st.screen_mismatches.entry(key.to_string()).or_default();
+        entry.count = entry.count.saturating_add(1).min(2);
+        entry.last_digest = now_digest.to_string();
+        entry.last_at_ms = now_ms;
+        let terminal = entry.count >= 2;
+        let _ = self.persist_to_disk_locked(&st);
+        terminal
+    }
+
+    /// Whether a fresh card for this action should be refused instead of opened: the screen of an
+    /// action that already changed twice is still changing, or it has not settled yet. A screen
+    /// that has stayed the same for [`SCREEN_STABLE_MS`] may be asked about again.
+    pub fn screen_is_still_changing(&self, key: &str, now_digest: &str) -> bool {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let now_ms = now_epoch_ms();
+        st.screen_mismatches
+            .retain(|_, m| now_ms.saturating_sub(m.last_at_ms) < SCREEN_MISMATCH_WINDOW_MS);
+        st.screen_mismatches.get(key).is_some_and(|m| {
+            m.count >= 2
+                && (m.last_digest != now_digest
+                    || now_ms.saturating_sub(m.last_at_ms) < SCREEN_STABLE_MS)
+        })
+    }
+
+    /// The key a screen mismatch is remembered under.
+    pub fn mismatch_key(action_digest: &str, package: &str) -> String {
+        format!("{action_digest}|{}", package.trim().to_ascii_lowercase())
     }
 
     /// Remember the screen lines a card was asked on, so a press that does not match can name
@@ -3173,6 +3383,16 @@ impl ApprovalBroker {
                     "current_epoch": current_control_epoch,
                 }),
             ));
+        }
+        if st
+            .screen_mismatches
+            .remove(&Self::mismatch_key(
+                &receipt.action_digest,
+                &receipt.package,
+            ))
+            .is_some()
+        {
+            let _ = self.persist_to_disk_locked(&st);
         }
         Ok(VerifiedApprovalReceipt {
             receipt_id: receipt.receipt_id.clone(),

@@ -294,18 +294,30 @@ static SHOWN_TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
         // Relative ages in the past.
         r"(?i)\b(?:\d+|a|an|one)\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|months?|y|years?)\b\.?\s+ago\b",
         r"|\bjust now\b",
-        r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+전",
+        // "3분 전" followed by a word ("전화", "전송") is not an age, and "10:30 후원" is not a
+        // countdown; only the bare age or countdown form is left out. The character after it is
+        // captured so it can be put back; an age at the end of the text captures nothing.
+        r"|(?:(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+전(?:에|은|는|도|부터|까지)?)(?P<keep1>[^\p{Hangul}]|$)",
         r"|\b(?:hace|vor|il y a)\s+\d+\s*(?:s|seg|sek|min|h|std|segundos?|sekunden|secondes?|minutos?|minuten|minutes?|horas?|stunden?|heures?|días?|tagen?|jours?)\b",
         r"|방금(?:\s*전)?|たった今|刚刚",
         r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+前",
         // Countdowns that show seconds.
         r"|(?:ends|expires|resets|starts)\s+in\s+(?:(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)?)*\d+\s*(?:s|secs?|seconds?)\b",
         r"|(?:(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\b\.?\s*)*\d+\s*(?:s|secs?|seconds?)\b\.?\s*)+(?:left|remaining)\b",
-        r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:left|remaining|남음|남았\p{L}*|후)",
-        r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\s*(?:남음|남았\p{L}*|후)",
-        r"|(?:\d+\s*초\s*)+(?:남음|남았\p{L}*|후)",
+        r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:left|remaining)\b",
+        r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:(?:남음|남았\p{L}*|후(?:에|로|까지)?)(?P<keep2>\s*(?:[^\p{Hangul}\s]|$)))",
+        r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\s*(?:(?:남음|남았\p{L}*|후(?:에|로|까지)?)(?P<keep3>[^\p{Hangul}]|$))",
+        r"|(?:\d+\s*초\s*)+(?:(?:남음|남았\p{L}*|후(?:에|로|까지)?)(?P<keep4>[^\p{Hangul}]|$))",
         r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*\d+\s*秒",
         r"|(?:\d+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*\d+\s*秒\s*(?:後|后|남음|남았\p{L}*)",
+        // An elapsed / total position ("0:05 / 1:30"): a player, or a duration range.
+        r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*/\s*\d{1,2}:\d{2}(?::\d{2})?\b",
+        // An in-app clock or stopwatch that shows seconds ticks every second, not once a minute.
+        r"|\b\d{1,2}:\d{2}:\d{2}\b",
+        // A countdown to the second: "00:15" (a zero hour is never a time of day) or a short
+        // "0:15" standing alone. "10:30 송금" or "06:00" is a time of something and stays.
+        r"|\b00:\d{2}\b",
+        r"|(?m)^\s*0:\d{2}\s*$",
     ))
     .expect("ticking text regex")
 });
@@ -428,7 +440,13 @@ fn row_context<'a>(
 
 /// A row without what ticks in it, the dots of "Searching..." included.
 fn kept_with(ticking: &Regex, text: &str) -> String {
-    let rest = ticking.replace_all(text, "");
+    let rest = ticking.replace_all(text, |found: &regex::Captures<'_>| {
+        ["keep1", "keep2", "keep3", "keep4"]
+            .iter()
+            .find_map(|name| found.name(name))
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default()
+    });
     // "30초 (광고)" is the length of a slot, not a countdown.
     let rest = uncounted(&rest, &COUNTDOWN_RE, "⟨초⟩", &['(', '[', '（']);
     // "1,234 / month" is a rate.
@@ -512,7 +530,7 @@ pub(super) fn shown_at(
     target: Option<usize>,
     point: Option<(i32, i32)>,
 ) -> Vec<String> {
-    shown_at_with_height(nodes, named, target, point, None)
+    shown_at_with_height(nodes, named, target, point, None, None)
 }
 
 fn shown_at_with_height(
@@ -521,6 +539,7 @@ fn shown_at_with_height(
     target: Option<usize>,
     point: Option<(i32, i32)>,
     screen_height: Option<i32>,
+    density_dpi: Option<u32>,
 ) -> Vec<String> {
     let steady = |text: &str, desc: &str, hidden: u64| {
         let text = kept_with(&SHOWN_TICKING_RE, text);
@@ -536,12 +555,26 @@ fn shown_at_with_height(
         .filter(|&h| h > 0)
         .unwrap_or_else(|| nodes.iter().map(|n| n.bounds.y2()).max().unwrap_or(0))
         .max(1);
+    // The status bar is 24-32 dp and the navigation bar 48 dp on Android; at a density that
+    // height is in pixels and does not depend on the direction of the display. Without a
+    // density fall back to the observe noise filter's fractions.
+    let (bar_top, bar_bottom) = match density_dpi.filter(|&d| d > 0) {
+        Some(dpi) => {
+            let dp = f64::from(dpi) / 160.0;
+            ((dp * 32.0).round() as i32, (dp * 56.0).round() as i32)
+        }
+        None => {
+            let limit = (f64::from(screen_bottom) * 0.065).round() as i32;
+            (limit, limit)
+        }
+    };
     // Only the two system bars at the very edges are "the system bars"; a system dialog or banner
-    // further in is part of the screen.
-    let bar_limit = (f64::from(screen_bottom) * 0.065).round() as i32;
+    // further in is part of the screen, and so is anything that takes a press.
     let is_bar = |n: &AxNode| {
         n.package == "com.android.systemui"
-            && (n.bounds.y2() <= bar_limit || n.bounds.y >= screen_bottom - bar_limit)
+            && !n.clickable
+            && !n.long_clickable
+            && (n.bounds.y2() <= bar_top || n.bounds.y >= screen_bottom - bar_bottom)
     };
     // The target's name is kept whole: a time on the button itself tells one slot from another.
     // A time on the button itself tells one slot from another; only what ticks is left out.
@@ -594,20 +627,44 @@ fn shown_at_with_height(
         if here && n.text.is_empty() && n.content_desc.is_empty() && !n.resource_id.is_empty() {
             state.push(n.resource_id.clone());
         }
-        let said = steady(&n.text, &n.content_desc, n.masked_identity);
+        // An empty field's placeholder and its error message are words on the screen. A hint is
+        // not shown while the field has text.
+        let shown_text = if n.text.trim().is_empty() && !n.hint.trim().is_empty() {
+            n.hint.as_str()
+        } else {
+            n.text.as_str()
+        };
+        let shown_desc = if n.content_desc.trim().is_empty() && !n.error.trim().is_empty() {
+            n.error.as_str()
+        } else {
+            n.content_desc.as_str()
+        };
+        let said = steady(shown_text, shown_desc, n.masked_identity);
         if let Some((value, _, _)) = steady(&n.state_desc, "", 0) {
             state.push(value);
         }
+        // A link's target is what the press opens; kept with the state, which is masked where a
+        // screen is written to disk.
+        if !n.target_url.trim().is_empty() {
+            state.push(format!("url {}", n.target_url.trim()));
+        }
         if said.is_none()
-            && !(here || over || n.focused || n.checked || !state.is_empty() && n.checkable)
+            && !(here
+                || over
+                || n.focused
+                || n.checked
+                || n.password
+                || !n.target_url.trim().is_empty()
+                || !state.is_empty() && n.checkable)
         {
             return None;
         }
         let (text, desc, hidden) = said.unwrap_or_default();
         // What else tells one node from its twin: role, class, where it lies, which window and
-        // display it belongs to. A different geometry is a different screen, a scrolled one too.
+        // display it belongs to, a password mask and a scroll container. A different geometry is
+        // a different screen, a scrolled one too.
         let place = format!(
-            "{}|{}|{}|{}x{}@{},{}|d={:?}w={:?}l={:?}o={:?}",
+            "{}|{}|{}|{}x{}@{},{}|d={:?}w={:?}l={:?}o={:?}|pw={}|sc={}",
             n.role,
             n.class_name,
             n.package,
@@ -619,6 +676,8 @@ fn shown_at_with_height(
             n.window_id,
             n.window_layer,
             n.drawing_order,
+            n.password,
+            n.scrollable,
         );
         Some(format!(
             "{text}\u{1f}{desc}\u{1f}{hidden}\u{1f}{}\u{1f}{}\u{1f}{place}",
@@ -641,8 +700,9 @@ pub(super) fn shown_for_press(
     ime: Option<AxBounds>,
     screen_height: Option<i32>,
     display_id: Option<u32>,
+    density_dpi: Option<u32>,
 ) -> Vec<String> {
-    let mut lines = shown_at_with_height(nodes, named, target, point, screen_height);
+    let mut lines = shown_at_with_height(nodes, named, target, point, screen_height, density_dpi);
     if let Some(b) = ime {
         // Where the soft keyboard is, when it is not the action's own dismissal.
         lines.push(format!(
