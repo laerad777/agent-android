@@ -1169,7 +1169,7 @@ enum Commands {
         /// MCP server executable (default: sibling `agent-android-mcp`, else `PATH`).
         #[arg(long)]
         binary_path: Option<String>,
-        /// MCP tool profile: full (40 tools) or compact (5 tools).
+        /// MCP tool profile: full (47 tools) or compact (7 tools: observe, act, wait, script, status, pause, estop).
         #[arg(long, default_value = "full")]
         profile: String,
         /// Remove only the agent-android entry.
@@ -1206,7 +1206,7 @@ enum Commands {
         tools: Option<String>,
         #[arg(long, default_value = "gemini")]
         schema_profile: String,
-        /// MCP tool profile: full (40 tools, default) or compact (5 tools).
+        /// MCP tool profile: full (47 tools, default) or compact (7 tools: observe, act, wait, script, status, pause, estop).
         #[arg(long, default_value = "full", env = "AGENT_ANDROID_MCP_PROFILE")]
         profile: String,
         #[arg(long)]

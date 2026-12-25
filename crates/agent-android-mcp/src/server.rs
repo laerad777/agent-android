@@ -1,6 +1,6 @@
 //! Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP `2025-11-25` server
 //! exposing all 47 `android_*` tools (never exposing `resume`, `estop_clear`, or
-//! `quarantine_clear`), or the 5-tool `compact` profile, plus `ui://agent-android/live-mirror`
+//! `quarantine_clear`), or the 7-tool `compact` profile, plus `ui://agent-android/live-mirror`
 //! MCP App resources.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -491,7 +491,7 @@ impl McpServer {
         self
     }
 
-    /// Select the tool profile: `Full` (all 40 tools, default) or `Compact` (5 high-leverage tools).
+    /// Select the tool profile: `Full` (all 47 tools, default) or `Compact` (7 high-leverage tools).
     /// `tools/list` and `tools/call` only expose tools in the active profile.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
@@ -6943,10 +6943,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_full_has_40_and_compact_has_5_and_validate_on_all_profiles() {
+    async fn tools_list_full_has_47_and_compact_has_7_and_validate_on_all_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         for schema in ALL_PROFILES {
-            for (profile, expected) in [(ToolProfile::Full, 47), (ToolProfile::Compact, 5)] {
+            for (profile, expected) in [(ToolProfile::Full, 47), (ToolProfile::Compact, 7)] {
                 let client = Arc::new(AndroidClient::mock(
                     false,
                     false,
@@ -6980,7 +6980,9 @@ mod tests {
                         sorted,
                         [
                             "android_act",
+                            "android_estop",
                             "android_observe",
+                            "android_pause",
                             "android_script",
                             "android_status",
                             "android_wait"
@@ -7000,9 +7002,39 @@ mod tests {
             assert!(!defs.iter().any(|t| t.name.ends_with("quarantine_clear")));
             assert!(validate_catalog(&defs, schema).is_empty(), "{schema:?}");
             let compact = filter_tools_for_profile(defs, "android_", ToolProfile::Compact);
-            assert_eq!(compact.len(), 5);
+            assert_eq!(compact.len(), 7);
             assert!(validate_catalog(&compact, schema).is_empty(), "{schema:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn compact_profile_keeps_pause_and_estop_reachable_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = McpServer::new(client, "android_", None, SchemaProfile::Gemini)
+            .with_tool_profile(ToolProfile::Compact);
+        let paused = srv
+            .call_tool("android_pause", json!({ "reason": "stop" }))
+            .await;
+        assert_ne!(paused.get("isError"), Some(&json!(true)), "{paused}");
+        let status = srv
+            .call_tool("android_estop", json!({ "action": "status" }))
+            .await;
+        assert_ne!(status.get("isError"), Some(&json!(true)), "{status}");
+        let stopped = srv
+            .call_tool("android_estop", json!({ "reason": "stop" }))
+            .await;
+        assert_ne!(stopped.get("isError"), Some(&json!(true)), "{stopped}");
+        let cleared = srv
+            .call_tool("android_estop", json!({ "action": "clear" }))
+            .await;
+        assert_eq!(cleared.get("isError"), Some(&json!(true)), "{cleared}");
     }
 
     #[tokio::test]

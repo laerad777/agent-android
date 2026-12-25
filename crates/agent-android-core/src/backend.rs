@@ -14,10 +14,10 @@ use agent_android_protocol::helper_dex::{
 use agent_android_protocol::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AdbClient, AdbDevice, AppInfo, AudioFormat, AxBounds,
     AxDumpResult, AxNode, CameraInfo, CameraStreamOptions, DeviceStatus, FlagSecureState,
-    ForegroundState, HardwareDecoderPreference, HelperAudioClient,
-    HelperDexClient, HelperStartupTimings, HelperVideoClient, InputAtom, InputAtomOptions,
-    InputFastClient, InputFastEvent, KEYCODE_BACK, KEYCODE_DEL, KEYCODE_ENTER, KEYCODE_PASTE,
-    KeyStroke, MdnsService, NotificationEntry, ProtocolError, PullResult, SCRCPY_REMOTE_SERVER_JAR,
+    ForegroundState, HardwareDecoderPreference, HelperAudioClient, HelperDexClient,
+    HelperStartupTimings, HelperVideoClient, InputAtom, InputAtomOptions, InputFastClient,
+    InputFastEvent, KEYCODE_BACK, KEYCODE_DEL, KEYCODE_ENTER, KEYCODE_PASTE, KeyStroke,
+    MdnsService, NotificationEntry, ProtocolError, PullResult, SCRCPY_REMOTE_SERVER_JAR,
     SCRCPY_SERVER_SHA256, SCRCPY_SERVER_VERSION, ScrcpyStreamClient, ScrcpyStreamOptions,
     ScreenCapture, ScreenGeometry, TouchPlan, UiAutomationOwner, VideoCodec,
     android_key_to_hid_usage, build_ease_in_out_drag, build_keyboard_report, build_mouse_report,
@@ -2134,7 +2134,10 @@ impl AdbBackend {
             match client.send_batch(events, Duration::from_secs(4)).await {
                 Ok(()) => {
                     let displaced = {
-                        self.input_fast_clients.lock().await.insert(target.to_string(), client)
+                        self.input_fast_clients
+                            .lock()
+                            .await
+                            .insert(target.to_string(), client)
                     };
                     if let Some(old) = displaced {
                         old.close().await;
@@ -2192,8 +2195,12 @@ impl AdbBackend {
             let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
             return Err(classify_transport_error("InputFast", err));
         }
-        let displaced =
-            { self.input_fast_clients.lock().await.insert(target.to_string(), client) };
+        let displaced = {
+            self.input_fast_clients
+                .lock()
+                .await
+                .insert(target.to_string(), client)
+        };
         if let Some(old) = displaced {
             old.close().await;
         }
@@ -2684,8 +2691,16 @@ impl AdbBackend {
                 self.tap(from.0, from.1, Some(target), false, duration, display_id)
                     .await?;
             } else {
-                self.swipe(from.0, from.1, to.0, to.1, Some(target), duration, display_id)
-                    .await?;
+                self.swipe(
+                    from.0,
+                    from.1,
+                    to.0,
+                    to.1,
+                    Some(target),
+                    duration,
+                    display_id,
+                )
+                .await?;
             }
         }
         Ok(json!({
@@ -4577,7 +4592,9 @@ impl AndroidBackend for AdbBackend {
             // `uiautomator dump` below only sees the default display.
             return Err(CoreError::coded(
                 "HELPER_UNAVAILABLE",
-                format!("Reading display {id} requires the embedded helper DEX, which is not available."),
+                format!(
+                    "Reading display {id} requires the embedded helper DEX, which is not available."
+                ),
             ));
         }
         if let Some(helper) = helper {
@@ -7155,6 +7172,8 @@ pub(crate) fn sanitize_cdp_target_url(raw_url: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct MockState {
     pub foreground_package: String,
+    /// Activity reported in front; `None` means `<package>/.MainActivity`.
+    pub foreground_activity: Option<String>,
     pub locked: bool,
     pub flag_secure: bool,
     pub in_call: bool,
@@ -7209,6 +7228,7 @@ impl Default for MockState {
         );
         Self {
             foreground_package: "com.android.settings".into(),
+            foreground_activity: None,
             locked: false,
             flag_secure: false,
             in_call: false,
@@ -7342,17 +7362,17 @@ impl AndroidBackend for MockAndroidBackend {
     }
 
     async fn get_foreground_state(&self, _serial: Option<&str>) -> CoreResult<ForegroundState> {
-        let fg = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .foreground_package
-            .clone();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let fg = st.foreground_package.clone();
+        let activity = st
+            .foreground_activity
+            .clone()
+            .unwrap_or_else(|| format!("{fg}/.MainActivity"));
         Ok(ForegroundState {
             primary_package: Some(fg.clone()),
-            primary_activity: Some(format!("{fg}/.MainActivity")),
+            primary_activity: Some(activity.clone()),
             visible_packages: vec![fg.clone()],
-            focused_window: Some(format!("{fg}/.MainActivity")),
+            focused_window: Some(activity),
             focused_package: Some(fg),
             source: "mock".into(),
         })

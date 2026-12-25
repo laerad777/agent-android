@@ -1,5 +1,5 @@
 //! Compile-time MCP tool catalog & parameter schemas for all 47 `android_*` tools
-//! (plus the 5-tool `compact` profile).
+//! (plus the 7-tool `compact` profile).
 //!
 //! `resume`, `estop_clear`, and `quarantine_clear` are intentionally omitted
 //! (strictly local terminal `OPERATOR_ONLY`).
@@ -47,12 +47,13 @@ pub enum ToolProfile {
     /// All 47 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
     #[default]
     Full,
-    /// 5 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`) for small tool budgets.
+    /// 7 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`, `pause`, `estop`) for small tool budgets.
     Compact,
 }
 
 /// Tool suffixes (without prefix) exposed by [`ToolProfile::Compact`].
-pub const COMPACT_TOOL_SUFFIXES: &[&str] = &["observe", "act", "wait", "script", "status"];
+pub const COMPACT_TOOL_SUFFIXES: &[&str] =
+    &["observe", "act", "wait", "script", "status", "pause", "estop"];
 
 impl ToolProfile {
     /// Parse `"full"` / `"compact"` (case-insensitive).

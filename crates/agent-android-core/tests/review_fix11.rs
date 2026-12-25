@@ -197,10 +197,12 @@ async fn a_receipt_does_not_press_a_screen_it_was_not_given_for() {
         assert_eq!(device.presses(), before, "{name} was pressed");
     }
 
-    // The screen it was given for is still pressed: a clock is a tick the rules already drop.
-    device.show(&(approved + &text("14:02", 40)));
+    // A clock in the app stays part of the screen (D10), so a different one asks again.
+    let before = device.presses();
+    device.show(&(approved + &text("15:02", 40)));
     let got = device.act(tap_send(), &receipt).await;
-    assert!(got.is_ok(), "a clock is not another screen: {got:?}");
+    assert!(got.is_err(), "a different clock is another screen: {got:?}");
+    assert_eq!(device.presses(), before);
 }
 
 /// Every way of pressing is held to the same screen.

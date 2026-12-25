@@ -5,13 +5,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AxBounds, AxDumpResult, AxNode, KEYCODE_ESCAPE,
-    KeyStroke, ScreenGeometry,
-    SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
+    AxBounds, AxDumpResult, AxNode, KEYCODE_ESCAPE, KeyStroke, ScreenGeometry, SliderConfig,
+    SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
     resolve_button_keycode, resolve_key_spec, scroll_swipe_coords,
 };
-use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
+use agent_android_vision::{CoordinateSpace, is_blank_screenshot, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::backend::{
@@ -20,15 +20,15 @@ use crate::backend::{
 };
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::{Dispatch, JournalRecordExtras};
-use crate::press_gate::{self, PressAt, Resolved, ScreenPress, mouse_buttons};
 use crate::policy::{
     ApprovalPolicyMode, BlockedAppTapGuard, ControlPolicy, ScreenContent, TapRisk,
-    detect_hidden_secure_keypad, first_risk, inspect_slide_risk, inspect_slider_risk,
-    inspect_tap_risk_with_packages, is_on_silent_web_page, may_press_silent_web_page, screen_content,
-    inspect_untargeted_press_risk, is_sensitive_screen, match_financial_action_label,
-    match_irreversible_destructive_label, focused_control, pressed_control,
-    sensitive_packages_by_area,
+    detect_hidden_secure_keypad, first_risk, focused_control, inspect_slide_risk,
+    inspect_slider_risk, inspect_tap_risk_with_packages, inspect_untargeted_press_risk,
+    is_on_silent_web_page, is_sensitive_screen, match_financial_action_label,
+    match_irreversible_destructive_label, may_press_silent_web_page, pressed_control,
+    screen_content, sensitive_packages_by_area,
 };
+use crate::press_gate::{self, PressAt, Resolved, ScreenPress, mouse_buttons};
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes, redact_text};
 use crate::runtime_paths::validate_mcp_output_path;
 use crate::secrets::{
@@ -49,9 +49,8 @@ type PinnedRef<'a> = (
 impl AndroidClient {
     /// What `req` is aimed at, named for whoever finds it unfinished. Never what it types.
     fn aimed_at(&self, req: &AndroidAction) -> String {
-        let named = |name: &str| {
-            quoted(&redact_text(name, false, RedactionMode::Irreversible, None).0)
-        };
+        let named =
+            |name: &str| quoted(&redact_text(name, false, RedactionMode::Irreversible, None).0);
         if let Some(element_ref) = req.element_ref.as_deref() {
             let (base_ref, _) = parse_generation_pinned_ref(element_ref);
             let observed = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,11 +156,14 @@ impl AndroidClient {
         let mut dispatch = None;
         let aim = self.aimed_at(req);
         self.identify_device(req.serial.as_deref()).await;
-        let mut res = match self.preflight_mutation_for_serial(
-            req.serial.as_deref(),
-            req.control_epoch,
-            req.session_key.as_deref(),
-        ).await {
+        let mut res = match self
+            .preflight_mutation_for_serial(
+                req.serial.as_deref(),
+                req.control_epoch,
+                req.session_key.as_deref(),
+            )
+            .await
+        {
             Ok(recorded) => {
                 dispatch = recorded;
                 if let Some(dispatch) = &dispatch {
@@ -391,10 +393,11 @@ impl AndroidClient {
 
         // Gather live foreground state (read-only) and enforce foreground sensitive/scope gates
         // BEFORE any statusbar/banner/IME touch.
-        let fg_pkgs = match self.backend.get_foreground_state(serial_opt).await {
-            Ok(fg) => fg.visible_packages,
-            Err(_) => Vec::new(),
-        };
+        let fg_state = self.backend.get_foreground_state(serial_opt).await.ok();
+        let fg_pkgs = fg_state
+            .as_ref()
+            .map(|fg| fg.visible_packages.clone())
+            .unwrap_or_default();
         if let Err(err) = self.policy.check_action_preflight(
             &act_name,
             target_package,
@@ -606,7 +609,9 @@ impl AndroidClient {
                 // Always fetch fresh live AX nodes before coordinate taps so `BlockedAppTapGuard`,
                 // `inspect_tap_risk`, `detect_hidden_secure_keypad`, and IME-occlusion guard cannot
                 // be bypassed by stale `last_obs`.
-                let screen = self.read_press_screen(serial_opt, req.display_id, false).await;
+                let screen = self
+                    .read_press_screen(serial_opt, req.display_id, false)
+                    .await;
                 resolved_ax_nodes = screen.nodes;
                 resolved_ime_bounds = screen.ime_bounds;
                 screen_unreadable = screen.unreadable;
@@ -745,7 +750,10 @@ impl AndroidClient {
         }
         if tap_risk.is_none() && (presses_point || clicks) {
             // Two fingers zoom or scroll a page; only one finger presses something on it.
-            let one_finger = req.touch_plan.as_ref().is_none_or(|p| p.pointer_count() < 2);
+            let one_finger = req
+                .touch_plan
+                .as_ref()
+                .is_none_or(|p| p.pointer_count() < 2);
             let on_silent_web_page = (one_finger
                 && resolved_xy
                     .iter()
@@ -758,7 +766,9 @@ impl AndroidClient {
                 .map(TapRisk::screen_unreadable);
         }
         if act_name == "multi_touch"
-            && tap_risk.as_ref().is_none_or(|risk| risk.is_control() && !risk.payment)
+            && tap_risk
+                .as_ref()
+                .is_none_or(|risk| risk.is_control() && !risk.payment)
         {
             let slide = req
                 .touch_plan
@@ -771,7 +781,9 @@ impl AndroidClient {
                 Some(point) => inspect_slider_risk(&resolved_ax_nodes, point),
                 // Without a target the first slider on the screen moves.
                 None => {
-                    let screen = self.read_press_screen(serial_opt, req.display_id, false).await;
+                    let screen = self
+                        .read_press_screen(serial_opt, req.display_id, false)
+                        .await;
                     let sliders = screen
                         .nodes
                         .iter()
@@ -832,8 +844,9 @@ impl AndroidClient {
         // Keys, text and pinches name no target, so the screen has not been read for them yet.
         // A dangerous key (CALL, HEADSETHOOK) is no press to the gate, yet what it does depends on
         // the screen, so its approval is of that screen too.
-        let dangerous =
-            || check_dangerous_key_or_messenger_submit(&act_name, req, &effective_fg_pkgs).is_some();
+        let dangerous = || {
+            check_dangerous_key_or_messenger_submit(&act_name, req, &effective_fg_pkgs).is_some()
+        };
         let unread = if resolved_ax_nodes.is_empty() && (!presses.is_empty() || dangerous()) {
             Some(match seen {
                 Some(screen) => screen,
@@ -857,7 +870,11 @@ impl AndroidClient {
             .filter(|risk| risk.label().is_none())
             .map(|risk| risk.matched.as_str())
             .or(screen_unreadable.as_deref())
-            .or_else(|| unread.as_ref().and_then(|screen| screen.unreadable.as_deref()))
+            .or_else(|| {
+                unread
+                    .as_ref()
+                    .and_then(|screen| screen.unreadable.as_deref())
+            })
         {
             screen_press.unseen(&presses, reason);
         }
@@ -1015,6 +1032,14 @@ impl AndroidClient {
                 | crate::policy::RiskLevel::Block
         ) || tap_risk_triggered
             || dangerous_key_triggered;
+        // D11: under `broker_required`, a screen that could not be read is bound to its package,
+        // activity and the picture without the system bars, so a different one asks again. Without
+        // a usable picture there is nothing a person could approve: the press is refused.
+        let screen_unreadable_now = tap_risk.as_ref().is_some_and(TapRisk::is_unreadable)
+            || screen_unreadable.is_some()
+            || unread
+                .as_ref()
+                .is_some_and(|screen| screen.unreadable.is_some());
         // The screen this read judged. A card asked now remembers it; a receipt presented now is
         // held to it. `shown` leaves out a clock, a battery, an animation frame and a tick.
         let asked_nodes = unread
@@ -1027,12 +1052,68 @@ impl AndroidClient {
                 path.and_then(|path| resolve_node_at_point(nodes, path.from.0, path.from.1).0)
             })
         };
-        let asked_screen = shown_at(
+        let anchor_point = resolved_xy.or_else(|| path.map(|path| path.from));
+        // The system bars are measured against the display, not the tallest node.
+        let screen_height = Some(
+            self.last_obs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|o| o.height as i32)
+                .filter(|&h| h > 0)
+                .unwrap_or(2400),
+        );
+        let req_display = req
+            .touch_plan
+            .as_ref()
+            .and_then(|p| p.display_id)
+            .or(req.display_id);
+        // A keyboard that this action closes is not part of what stays on the screen: what the
+        // press lands on is read again behind it.
+        let dismisses_keyboard = (path.is_some() && req.dismiss_ime.unwrap_or(true))
+            || resolved_xy.is_some_and(|(x, y)| {
+                resolved_ime_bounds.is_some_and(|b| super::helpers::point_in_ax_bounds(x, y, b))
+            });
+        let asked_ime = if dismisses_keyboard {
+            None
+        } else {
+            unread
+                .as_ref()
+                .and_then(|screen| screen.ime_bounds)
+                .or(resolved_ime_bounds)
+        };
+        let mut asked_screen = shown_for_press(
             asked_nodes,
             resolved_target_idx,
             landing(asked_nodes, resolved_target_idx),
-            resolved_xy,
+            anchor_point,
+            &effective_fg_pkgs,
+            asked_ime,
+            screen_height,
+            req_display,
         );
+        let mut asked_unreadable = false;
+        if policy_res.is_ok()
+            && screen_unreadable_now
+            && self.policy.approval_mode == ApprovalPolicyMode::BrokerRequired
+            && (action_is_risky || req.approval_receipt.is_some())
+        {
+            match self
+                .unreadable_screen_binding(
+                    serial_opt,
+                    req.display_id,
+                    fg_state.as_ref(),
+                    asked_nodes,
+                )
+                .await
+            {
+                Ok(line) => {
+                    asked_unreadable = true;
+                    asked_screen.push(line);
+                }
+                Err(err) => policy_res = Err(err),
+            }
+        }
         let asked_screen_digest = self.approval_broker.screen_digest(&asked_screen);
         // What the card says is pressed: the words on the screen there, not the caller's.
         let pressed_name = || {
@@ -1074,7 +1155,11 @@ impl AndroidClient {
                 let changed = if went.is_empty() && came.is_empty() {
                     "the order of the screen, or a number that is not shown".to_string()
                 } else {
-                    format!("went: {}; came: {}", screen_lines(&went), screen_lines(&came))
+                    format!(
+                        "went: {}; came: {}",
+                        screen_lines(&went),
+                        screen_lines(&came)
+                    )
                 };
                 // The receipt is not spent. A card for the screen that is up is opened now, so
                 // the next approval is of that screen.
@@ -1144,7 +1229,9 @@ impl AndroidClient {
                     let summary = if let Some(ref matched) = risk_assessment.matched {
                         format!("Approve '{act_name}' ({matched}) on {pkg_display}")
                     } else if let Some(ref reason) = unread_reason {
-                        format!("Approve '{act_name}' on {pkg_display}, whose screen could not be read ({reason})")
+                        format!(
+                            "Approve '{act_name}' on {pkg_display}, whose screen could not be read ({reason})"
+                        )
                     } else {
                         format!("Approve risky '{act_name}' on {pkg_display}")
                     };
@@ -1590,6 +1677,31 @@ impl AndroidClient {
         // What is pressed is what that second read showed, so that has to pass the gates as well.
         if looked_again {
             let nodes = &resolved_ax_nodes;
+            let judged_ime = if dismisses_keyboard {
+                None
+            } else {
+                resolved_ime_bounds
+            };
+            let mut judged_screen_now = shown_for_press(
+                nodes,
+                resolved_target_idx,
+                landing(nodes, resolved_target_idx),
+                anchor_point,
+                &effective_fg_pkgs,
+                judged_ime,
+                screen_height,
+                req_display,
+            );
+            if asked_unreadable {
+                let fg_now = self.backend.get_foreground_state(serial_opt).await.ok();
+                match self
+                    .unreadable_screen_binding(serial_opt, req.display_id, fg_now.as_ref(), nodes)
+                    .await
+                {
+                    Ok(line) => judged_screen_now.push(line),
+                    Err(err) => return Err(err),
+                }
+            }
             // The acts the first read checks for a keypad.
             if matches!(
                 act_name.as_str(),
@@ -1681,10 +1793,7 @@ impl AndroidClient {
                 .or_else(|| shown_now.risk().cloned());
             let same = first_shown
                 .as_ref()
-                .is_some_and(|first| {
-                    let lands = landing(nodes, resolved_target_idx);
-                    *first == shown_at(nodes, resolved_target_idx, lands, resolved_xy)
-                });
+                .is_some_and(|first| *first == judged_screen_now);
 
             // The label gates and the block lists, for what is named there now.
             let mut label = if act_name == "press_button" {
@@ -1760,10 +1869,7 @@ impl AndroidClient {
                 judge_second(risk.clone(), same)?;
             }
             // A receipt is of one screen, risky words on the next one or not.
-            let lands = landing(nodes, resolved_target_idx);
-            if req.approval_receipt.is_some()
-                && shown_at(nodes, resolved_target_idx, lands, resolved_xy) != asked_screen
-            {
+            if req.approval_receipt.is_some() && judged_screen_now != asked_screen {
                 return Err(CoreError::policy(
                     "APPROVAL_RECEIPT_REQUIRED",
                     "The screen read again before the press is not the one that was approved. Nothing was pressed: send the action again to get an approval card for this screen.",
@@ -2177,7 +2283,11 @@ impl AndroidClient {
                     CoreError::coded("INVALID_PARAMS", "uhid_key requires `key`.")
                 })?;
                 let stroke = resolve_key_spec(key)?;
-                let count = if single_press_only { 1 } else { req.count.unwrap_or(1) };
+                let count = if single_press_only {
+                    1
+                } else {
+                    req.count.unwrap_or(1)
+                };
                 self.backend
                     .uhid_key(
                         &stroke,
@@ -2226,12 +2336,11 @@ impl AndroidClient {
                                     Ok((ax, _)) => (&ax.nodes[..], None),
                                     Err(err) => (&[][..], Some(read_failure(err))),
                                 };
-                                path.risk(nodes, unread)
-                                    .or_else(|| {
-                                        press_gate::inspect(nodes, &presses)
-                                            .repeat_risk(effective_confirm)
-                                            .cloned()
-                                    })
+                                path.risk(nodes, unread).or_else(|| {
+                                    press_gate::inspect(nodes, &presses)
+                                        .repeat_risk(effective_confirm)
+                                        .cloned()
+                                })
                             })
                             .flatten();
                         if let Ok((ax, _)) = dump {
@@ -2372,7 +2481,11 @@ impl AndroidClient {
                     CoreError::coded("INVALID_PARAMS", "press_key requires `key`.")
                 })?;
                 let stroke = resolve_key_spec(key)?;
-                let count = if single_press_only { 1 } else { req.count.unwrap_or(1) };
+                let count = if single_press_only {
+                    1
+                } else {
+                    req.count.unwrap_or(1)
+                };
                 self.backend
                     .press_key(
                         &stroke,
@@ -2687,6 +2800,62 @@ impl AndroidClient {
         }
     }
 
+    /// D11: what an approval of an unreadable screen is bound to: the package, the activity and
+    /// a hash of the picture without the system bars. A screen that cannot be pictured or is
+    /// black because the app protects it is refused, not approved: a person has to do it on the
+    /// phone.
+    async fn unreadable_screen_binding(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+        fg: Option<&agent_android_protocol::ForegroundState>,
+        nodes: &[AxNode],
+    ) -> CoreResult<String> {
+        let refused = || {
+            CoreError::policy(
+                "SCREEN_UNREADABLE",
+                "This screen cannot be read or pictured here, so the person must do it on the phone.",
+            )
+        };
+        let capture = self
+            .backend
+            .capture_screen(serial, true, display_id, Some(Duration::from_secs(5)))
+            .await
+            .map_err(|_| refused())?;
+        if capture.capture_blocked
+            || capture.flag_secure
+            || capture.png_bytes.is_empty()
+            || is_blank_screenshot(&capture.png_bytes)
+        {
+            return Err(refused());
+        }
+        let picture =
+            screenshot_hash_without_system_bars(&capture.png_bytes, nodes).ok_or_else(refused)?;
+        let package = fg
+            .and_then(|f| {
+                f.focused_package
+                    .clone()
+                    .or_else(|| f.primary_package.clone())
+            })
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .find(|n| !n.package.trim().is_empty() && n.package != "com.android.systemui")
+                    .map(|n| n.package.clone())
+            })
+            .unwrap_or_default();
+        let activity = fg
+            .and_then(|f| {
+                f.primary_activity
+                    .clone()
+                    .or_else(|| f.focused_window.clone())
+            })
+            .unwrap_or_default();
+        Ok(format!(
+            "\u{1f}\u{1f}0\u{1f}{package}\u{1f}unreadable package={package} activity={activity} picture={picture}"
+        ))
+    }
+
     /// Where a swipe, drag or scroll goes.
     async fn gesture_path(
         &self,
@@ -2714,7 +2883,10 @@ impl AndroidClient {
                     ));
                 }
             };
-            match self.resolve_scroll_container_bounds(req, serial, geom).await? {
+            match self
+                .resolve_scroll_container_bounds(req, serial, geom)
+                .await?
+            {
                 Some(bounds) => scoped_container_swipe_coords(direction, bounds, scrolls)?,
                 None if scrolls => scroll_swipe_coords(direction, geom)?,
                 None => directional_swipe_coords(direction, geom)?,
@@ -2812,15 +2984,13 @@ impl AndroidClient {
         let unreadable = screen.unreadable.clone();
         let sensitive_screen = unreadable.is_some() || is_sensitive_screen(nodes);
         let risk = match path {
-            None => inspect_untargeted_press_risk(nodes, true)
-                .or_else(|| {
-                    unreadable
-                        .or_else(|| {
-                            may_press_silent_web_page(nodes, true)
-                                .then(|| SILENT_WEB_PAGE.to_string())
-                        })
-                        .map(TapRisk::screen_unreadable)
-                }),
+            None => inspect_untargeted_press_risk(nodes, true).or_else(|| {
+                unreadable
+                    .or_else(|| {
+                        may_press_silent_web_page(nodes, true).then(|| SILENT_WEB_PAGE.to_string())
+                    })
+                    .map(TapRisk::screen_unreadable)
+            }),
             Some(path) => path.risk(nodes, unreadable),
         };
         let control = match path {
@@ -2930,11 +3100,13 @@ impl AndroidClient {
         dispatch: &mut Option<Dispatch>,
     ) -> CoreResult<Value> {
         self.identify_device(req.serial.as_deref()).await;
-        *dispatch = self.preflight_mutation_for_serial(
-            req.serial.as_deref(),
-            req.control_epoch,
-            req.session_key.as_deref(),
-        ).await?;
+        *dispatch = self
+            .preflight_mutation_for_serial(
+                req.serial.as_deref(),
+                req.control_epoch,
+                req.session_key.as_deref(),
+            )
+            .await?;
         if let Some(dispatch) = dispatch {
             let field = format!("the field of secret {}", quoted(req.alias.trim()));
             dispatch.describe("fill_secret", &field);
@@ -3580,12 +3752,65 @@ pub(super) struct PressScreen {
 
 pub(super) const SILENT_WEB_PAGE: &str = "the web page there exposes no content";
 
+/// SHA-256 over the decoded pixels rows that lie between the system bars: the status bar at the
+/// top and the navigation bar at the bottom, from the system UI nodes if they are known, else the
+/// fractions the observe noise filter uses. `None` when the picture cannot be decoded.
+fn screenshot_hash_without_system_bars(png: &[u8], nodes: &[AxNode]) -> Option<String> {
+    let image = image::load_from_memory(png).ok()?;
+    let rgb = image.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let cut = ((f64::from(h) * 0.065).round() as u32).max(1);
+    let mut top = (f64::from(h) * 0.065).round() as u32;
+    let mut bottom = h.saturating_sub(cut);
+    let mut top_bar = 0u32;
+    let mut bottom_bar = h;
+    for n in nodes.iter().filter(|n| n.package == "com.android.systemui") {
+        if n.bounds.width <= 0 || n.bounds.height <= 0 {
+            continue;
+        }
+        let y = n.bounds.y.max(0) as u32;
+        let y2 = n.bounds.y2().max(0) as u32;
+        if y2 <= h / 8 {
+            top_bar = top_bar.max(y2.min(h));
+        }
+        if y >= h.saturating_sub(h / 8) {
+            bottom_bar = bottom_bar.min(y.min(h));
+        }
+    }
+    if top_bar > 0 {
+        top = top.max(top_bar);
+    }
+    if bottom_bar < h {
+        bottom = bottom.min(bottom_bar);
+    }
+    if top >= bottom {
+        top = 0;
+        bottom = h;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(w.to_be_bytes());
+    hasher.update(h.to_be_bytes());
+    hasher.update(top.to_be_bytes());
+    hasher.update(bottom.to_be_bytes());
+    for y in top..bottom {
+        for x in 0..w {
+            let p = rgb.get_pixel(x, y);
+            hasher.update([p[0], p[1], p[2]]);
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 fn read_failure(err: &CoreError) -> String {
     format!("{}: {err}", err.code())
 }
 
 fn cut_short(dump: &AxDumpResult) -> Option<String> {
-    dump.truncated.then(|| "the list of controls was cut short".to_string())
+    dump.truncated
+        .then(|| "the list of controls was cut short".to_string())
 }
 
 /// Resolved end points of a swipe, drag or scroll.
@@ -3623,7 +3848,10 @@ impl GesturePath {
 
 fn resolved_gesture(gesture: Option<CoreResult<GesturePath>>) -> CoreResult<GesturePath> {
     gesture.unwrap_or_else(|| {
-        Err(CoreError::coded("INVALID_PARAMS", "The gesture has no path."))
+        Err(CoreError::coded(
+            "INVALID_PARAMS",
+            "The gesture has no path.",
+        ))
     })
 }
 
@@ -3635,7 +3863,10 @@ fn touch_plan_slide_risk(
     let mut started: Vec<(u8, (i32, i32))> = Vec::new();
     plan.steps.iter().find_map(|step| {
         let point = (step.x, step.y);
-        match started.iter().find(|(finger, _)| *finger == step.pointer_id) {
+        match started
+            .iter()
+            .find(|(finger, _)| *finger == step.pointer_id)
+        {
             Some(&(_, from)) if from != point => {
                 let sideways = from.0.abs_diff(point.0) >= from.1.abs_diff(point.1);
                 inspect_slide_risk(nodes, from, point, sideways)
@@ -3748,10 +3979,18 @@ fn estimate_pct_along_geometry(geom: SliderGeometry, pt: (i32, i32)) -> f64 {
 /// Package that `launch_app` would start: the one of `component` when that is given, because it is
 /// what `am start -n` runs. `None` for a bare link.
 fn launch_target(req: &AndroidAction) -> CoreResult<Option<String>> {
-    let package = req.package.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let package = req
+        .package
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
     // The backend starts friendly names ("설정") under the same package.
     let package = package.map(|p| {
-        if p.contains('.') { p } else { resolve_app_alias(p).unwrap_or(p) }
+        if p.contains('.') {
+            p
+        } else {
+            resolve_app_alias(p).unwrap_or(p)
+        }
     });
     let Some(component) = req.component.as_deref() else {
         return Ok(package.map(str::to_string));
@@ -4007,14 +4246,21 @@ fn action_kind_from_android_action(
             }
         }
         "press_key" | "uhid_key" => {
-            let key = req.key.as_deref().or(req.button.as_deref()).unwrap_or("").trim();
+            let key = req
+                .key
+                .as_deref()
+                .or(req.button.as_deref())
+                .unwrap_or("")
+                .trim();
             match resolve_key_spec(key) {
                 Ok(stroke) => key_action(
                     stroke.keycode,
                     // Key aliases and casing press the same key; fingerprint only the effect.
                     format!("key:{}:meta:{}", stroke.keycode, stroke.metastate),
                 ),
-                Err(_) => ActionKind::KeyPress { key: key.to_string() },
+                Err(_) => ActionKind::KeyPress {
+                    key: key.to_string(),
+                },
             }
         }
         "uhid_mouse" => {
@@ -4036,7 +4282,9 @@ fn action_kind_from_android_action(
             match launch_target(req).ok().flatten() {
                 Some(package) => ActionKind::OpenApp { package },
                 // A link names no app; the URI policy has already judged it.
-                None => ActionKind::Command { name: act_name.to_string() },
+                None => ActionKind::Command {
+                    name: act_name.to_string(),
+                },
             }
         }
         "back" => ActionKind::Back,

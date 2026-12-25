@@ -1503,9 +1503,33 @@ impl ApprovalBroker {
     /// `mirror`, and `agent-android approve` CLI) via an atomic `0600` JSON file.
     pub fn with_disk_path(mut self, path: PathBuf) -> Self {
         if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(loaded) = serde_json::from_slice::<BrokerState>(&bytes)
+            && let Ok(mut loaded) = serde_json::from_slice::<BrokerState>(&bytes)
         {
+            // A file written by an older program keeps whole screens: mask them and drop the lines
+            // of cards that can no longer back a receipt.
+            let now_ms = now_epoch_ms();
+            let before = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
+            let keep: HashSet<String> = loaded
+                .cards
+                .values()
+                .filter(|c| !c.is_expired_at(now_ms))
+                .map(|c| c.screen_digest.clone())
+                .filter(|d| !d.is_empty())
+                .collect();
+            loaded
+                .shown_screens
+                .retain(|digest, _| keep.contains(digest));
+            for lines in loaded.shown_screens.values_mut() {
+                *lines = masked_screen(lines);
+            }
+            let after = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
             self.state = StdMutex::new(loaded);
+            self.disk_path = Some(path.clone());
+            if before != after {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.persist_to_disk_locked(&st);
+            }
+            return self;
         }
         self.disk_path = Some(path);
         self
@@ -1532,6 +1556,11 @@ impl ApprovalBroker {
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(key) = <[u8; 32]>::try_from(bytes)
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
             return Some(key);
         }
         let key = fresh_random_32();
@@ -2106,11 +2135,12 @@ impl ApprovalBroker {
         } else {
             None
         };
+        let summary = masked_screen(&[summary.into()]).join("");
         let card = ApprovalCard {
             card_id: card_id.clone(),
             binding,
             binding_digest,
-            summary: summary.into(),
+            summary,
             created_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(ttl * 1000),
             status: ApprovalCardStatus::Pending,
@@ -2657,6 +2687,41 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
         )
         .0
     };
+    let codes: Vec<String> = {
+        // A code that stands alone beside its label is still a code: collect 4-8 digit tokens of
+        // the screen when a code label is present and mask them everywhere.
+        let labels = lines.iter().any(|line| {
+            let said = line.replace('\u{1f}', " ");
+            let low = said.to_lowercase();
+            [
+                "인증번호",
+                "보안코드",
+                "확인코드",
+                "인증코드",
+                "otp",
+                "passcode",
+                "verification code",
+                "auth code",
+            ]
+            .iter()
+            .any(|cue| low.contains(cue))
+        });
+        if !labels {
+            Vec::new()
+        } else {
+            let mut found = Vec::new();
+            for line in lines {
+                for part in line.split('\u{1f}') {
+                    for word in part.split(|c: char| !c.is_ascii_digit()) {
+                        if (4..=8).contains(&word.len()) {
+                            found.push(word.to_string());
+                        }
+                    }
+                }
+            }
+            found
+        }
+    };
     lines
         .iter()
         .map(|line| {
@@ -2664,7 +2729,13 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
             // Texts, and the state, which holds what a node says of itself.
             for i in [0, 1, 4] {
                 if let Some(part) = parts.get_mut(i) {
-                    *part = kept(part);
+                    let mut said = kept(part);
+                    for code in &codes {
+                        if said.contains(code) {
+                            said = said.replace(code, "****");
+                        }
+                    }
+                    *part = said;
                 }
             }
             parts.join("\u{1f}")
@@ -2676,7 +2747,7 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
 /// number. A date and an amount written beside its currency are left alone; commas group amounts.
 fn masked_numbers(text: &str) -> String {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\d(?:[- ]?\d){7,}").expect("long number regex")
+        regex::Regex::new(r"\d(?:[- ]?\d){5,}").expect("long number regex")
     });
     NUMBER
         .replace_all(text, |found: &regex::Captures<'_>| {
@@ -2685,9 +2756,13 @@ fn masked_numbers(text: &str) -> String {
             let before = text[..found.start()].trim_end();
             let after = text[found.end()..].trim_start();
             let dashes: Vec<usize> = number.match_indices('-').map(|(i, _)| i).collect();
-            // A date, with the hour of a time after it or not.
+            // A date, with the hour of a time after it or not; a time; an amount with its currency.
             let date = dashes == [4, 7] && matches!(number.len(), 10 | 13);
-            if date || before.ends_with(['₩', '$', '€', '¥']) || after.starts_with('원') {
+            let digits = number.chars().filter(char::is_ascii_digit).count();
+            let grouped = before.ends_with(['₩', '$', '€', '¥'])
+                || after.starts_with(['원', '원', '€', '$'])
+                || (number.contains(',') && digits <= 12);
+            if date || grouped || (digits <= 5 && number.contains(':')) {
                 return number.to_string();
             }
             let mut left = number.chars().filter(char::is_ascii_digit).count();
@@ -2890,7 +2965,9 @@ impl ApprovalBroker {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
-        st.shown_screens.get(digest).cloned()
+        st.shown_screens
+            .get(digest)
+            .map(|lines| masked_screen(lines))
     }
 
     /// Convert an operator-approved card into a single-use, HMAC-bound [`ApprovalReceipt`].

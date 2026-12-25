@@ -286,6 +286,30 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("ticking text regex")
 });
 
+/// Text that changes by itself while a screen stands still: how long ago something was, and
+/// countdowns that show seconds. Clocks, times of something, dates and day counts stay on the
+/// screen, so a different one is a different screen and asks again.
+static SHOWN_TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // Relative ages in the past.
+        r"(?i)\b(?:\d+|a|an|one)\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|months?|y|years?)\b\.?\s+ago\b",
+        r"|\bjust now\b",
+        r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+전",
+        r"|\b(?:hace|vor|il y a)\s+\d+\s*(?:s|seg|sek|min|h|std|segundos?|sekunden|secondes?|minutos?|minuten|minutes?|horas?|stunden?|heures?|días?|tagen?|jours?)\b",
+        r"|방금(?:\s*전)?|たった今|刚刚",
+        r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+前",
+        // Countdowns that show seconds.
+        r"|(?:ends|expires|resets|starts)\s+in\s+(?:(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)?)*\d+\s*(?:s|secs?|seconds?)\b",
+        r"|(?:(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\b\.?\s*)*\d+\s*(?:s|secs?|seconds?)\b\.?\s*)+(?:left|remaining)\b",
+        r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:left|remaining|남음|남았\p{L}*|후)",
+        r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\s*(?:남음|남았\p{L}*|후)",
+        r"|(?:\d+\s*초\s*)+(?:남음|남았\p{L}*|후)",
+        r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*\d+\s*秒",
+        r"|(?:\d+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*\d+\s*秒\s*(?:後|后|남음|남았\p{L}*)",
+    ))
+    .expect("ticking text regex")
+});
+
 /// Countdowns to the second. These and the viewer counts read like other things too ("30초 광고",
 /// "¥19秒杀", "2명 관람권"), so they tick only as `uncounted` says.
 static COUNTDOWN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -403,22 +427,24 @@ fn row_context<'a>(
 }
 
 /// A row without what ticks in it, the dots of "Searching..." included.
+fn kept_with(ticking: &Regex, text: &str) -> String {
+    let rest = ticking.replace_all(text, "");
+    // "30초 (광고)" is the length of a slot, not a countdown.
+    let rest = uncounted(&rest, &COUNTDOWN_RE, "⟨초⟩", &['(', '[', '（']);
+    // "1,234 / month" is a rate.
+    let rest = uncounted(&rest, &VIEWERS_RE, "⟨명⟩", &['/']);
+    if rest.chars().any(char::is_alphanumeric) {
+        rest.trim()
+            .trim_end_matches(['.', '…', '‥'])
+            .trim_end()
+            .to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn lasting(row: &Row<'_>) -> Vec<(String, String, u64)> {
-    let kept = |text: &str| {
-        let rest = TICKING_RE.replace_all(text, "");
-        // "30초 (광고)" is the length of a slot, not a countdown.
-        let rest = uncounted(&rest, &COUNTDOWN_RE, "⟨초⟩", &['(', '[', '（']);
-        // "1,234 / month" is a rate.
-        let rest = uncounted(&rest, &VIEWERS_RE, "⟨명⟩", &['/']);
-        if rest.chars().any(char::is_alphanumeric) {
-            rest.trim()
-                .trim_end_matches(['.', '…', '‥'])
-                .trim_end()
-                .to_string()
-        } else {
-            String::new()
-        }
-    };
+    let kept = |text: &str| kept_with(&TICKING_RE, text);
     let mut row: Vec<_> = row
         .iter()
         .map(|&(text, desc, hidden)| (kept(text), kept(desc), hidden))
@@ -486,15 +512,67 @@ pub(super) fn shown_at(
     target: Option<usize>,
     point: Option<(i32, i32)>,
 ) -> Vec<String> {
-    let steady = |text: &str, desc: &str, hidden: u64| lasting(&vec![(text, desc, hidden)]).pop();
+    shown_at_with_height(nodes, named, target, point, None)
+}
+
+fn shown_at_with_height(
+    nodes: &[AxNode],
+    named: Option<usize>,
+    target: Option<usize>,
+    point: Option<(i32, i32)>,
+    screen_height: Option<i32>,
+) -> Vec<String> {
+    let steady = |text: &str, desc: &str, hidden: u64| {
+        let text = kept_with(&SHOWN_TICKING_RE, text);
+        let desc = kept_with(&SHOWN_TICKING_RE, desc);
+        let hidden = if hidden == 0 { 0 } else { hidden };
+        if text.is_empty() && desc.is_empty() && hidden == 0 {
+            None
+        } else {
+            Some((text, desc, hidden))
+        }
+    };
+    let screen_bottom = screen_height
+        .filter(|&h| h > 0)
+        .unwrap_or_else(|| nodes.iter().map(|n| n.bounds.y2()).max().unwrap_or(0))
+        .max(1);
+    // Only the two system bars at the very edges are "the system bars"; a system dialog or banner
+    // further in is part of the screen.
+    let bar_limit = (f64::from(screen_bottom) * 0.065).round() as i32;
+    let is_bar = |n: &AxNode| {
+        n.package == "com.android.systemui"
+            && (n.bounds.y2() <= bar_limit || n.bounds.y >= screen_bottom - bar_limit)
+    };
     // The target's name is kept whole: a time on the button itself tells one slot from another.
-    let label = named.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
+    // A time on the button itself tells one slot from another; only what ticks is left out.
+    let label = named
+        .and_then(|i| nodes.get(i))
+        .map(|n| kept_with(&SHOWN_TICKING_RE, &n.label));
     let texts = nodes.iter().enumerate().filter_map(|(i, n)| {
+        if is_bar(n) {
+            return None;
+        }
         let here = target == Some(i);
+        // A window on top of the press point, scrollable/clickable or the system's own, counts even
+        // when it has no words. A system window that is not one of the two bars counts wherever it
+        // is: a dialog on top can take a key or focus too.
         let over = !n.is_ime
+            && !here
+            && point.is_some_and(|(x, y)| point_in_ax_bounds(x, y, n.bounds))
+            && (n.package == "com.android.systemui" || n.clickable || n.long_clickable);
+        let system_dialog = !n.is_ime
             && n.package == "com.android.systemui"
-            && point.is_some_and(|(x, y)| point_in_ax_bounds(x, y, n.bounds));
-        if !(here || over || n.focused || (!n.is_ime && n.package != "com.android.systemui")) {
+            && !is_bar(n)
+            && (n.clickable
+                || n.long_clickable
+                || !n.text.trim().is_empty()
+                || !n.content_desc.trim().is_empty());
+        if !(here
+            || over
+            || system_dialog
+            || n.focused
+            || (!n.is_ime && n.package != "com.android.systemui"))
+        {
             return None;
         }
         let mut state: Vec<String> = Vec::new();
@@ -526,13 +604,94 @@ pub(super) fn shown_at(
             return None;
         }
         let (text, desc, hidden) = said.unwrap_or_default();
+        // What else tells one node from its twin: role, class, where it lies, which window and
+        // display it belongs to. A different geometry is a different screen, a scrolled one too.
+        let place = format!(
+            "{}|{}|{}|{}x{}@{},{}|d={:?}w={:?}l={:?}o={:?}",
+            n.role,
+            n.class_name,
+            n.package,
+            n.bounds.width,
+            n.bounds.height,
+            n.bounds.x,
+            n.bounds.y,
+            n.display_id,
+            n.window_id,
+            n.window_layer,
+            n.drawing_order,
+        );
         Some(format!(
-            "{text}\u{1f}{desc}\u{1f}{hidden}\u{1f}{}\u{1f}{}",
+            "{text}\u{1f}{desc}\u{1f}{hidden}\u{1f}{}\u{1f}{}\u{1f}{place}",
             n.package,
             state.join(" ")
         ))
     });
     label.into_iter().chain(texts).collect()
+}
+
+/// [`shown_at`] with the context a press is judged in: the apps in front and the soft keyboard,
+/// which the nodes alone need not carry. A screen with a keyboard open is not one without.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shown_for_press(
+    nodes: &[AxNode],
+    named: Option<usize>,
+    target: Option<usize>,
+    point: Option<(i32, i32)>,
+    foreground: &[String],
+    ime: Option<AxBounds>,
+    screen_height: Option<i32>,
+    display_id: Option<u32>,
+) -> Vec<String> {
+    let mut lines = shown_at_with_height(nodes, named, target, point, screen_height);
+    if let Some(b) = ime {
+        // Where the soft keyboard is, when it is not the action's own dismissal.
+        lines.push(format!(
+            "\u{1f}\u{1f}0\u{1f}{}\u{1f}ime {}x{}@{},{}",
+            "", b.width, b.height, b.x, b.y
+        ));
+    }
+    // The keyboard is a window on the screen like any other: its keys and where it lies are part
+    // of what is up, so a screen with it is not one without.
+    let mut keyboard: Vec<String> = nodes
+        .iter()
+        .filter(|n| n.is_ime)
+        .map(|n| {
+            let said = kept_with(&SHOWN_TICKING_RE, &n.text);
+            format!(
+                "{said}\u{1f}{}\u{1f}0\u{1f}{}\u{1f}keyboard|{}x{}@{},{}",
+                kept_with(&SHOWN_TICKING_RE, &n.content_desc),
+                n.package,
+                n.bounds.width,
+                n.bounds.height,
+                n.bounds.x,
+                n.bounds.y
+            )
+        })
+        .collect();
+    if !keyboard.is_empty() {
+        keyboard.sort_unstable();
+        keyboard.dedup();
+        lines.extend(keyboard);
+    }
+    let mut lead = Vec::new();
+    let mut fg: Vec<String> = foreground
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    fg.sort_unstable();
+    fg.dedup();
+    if !fg.is_empty() {
+        lead.push(format!(
+            "\u{1f}\u{1f}0\u{1f}{}\u{1f}foreground",
+            fg.join(",")
+        ));
+    }
+    if let Some(display) = display_id {
+        lead.push(format!("\u{1f}\u{1f}0\u{1f}{}\u{1f}display {display}", ""));
+    }
+    lead.extend(lines);
+    lead
 }
 
 /// How many are left in stock, which counts down by itself.

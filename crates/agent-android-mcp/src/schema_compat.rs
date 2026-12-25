@@ -424,7 +424,7 @@ mod tests {
                 "profile {profile:?} reported schema violations: {violations:?}",
             );
             let compact = filter_tools_for_profile(catalog, "android_", ToolProfile::Compact);
-            assert_eq!(compact.len(), 5);
+            assert_eq!(compact.len(), 7);
             let compact_violations = validate_catalog(&compact, profile);
             assert!(
                 compact_violations.is_empty(),
