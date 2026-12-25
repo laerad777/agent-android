@@ -1,0 +1,8 @@
+[package]
+name = "android-action-replay-guard"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency deterministic Android UI action replay validator, loop detector, sensitive-screen policy engine, and masked ring-buffer audit log."
+
+[dependencies]

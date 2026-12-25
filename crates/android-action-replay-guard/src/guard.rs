@@ -1,0 +1,247 @@
+//! Integrated fail-closed action guard: sequence validation, sensitive-screen
+//! policy, loop detection, and masked bounded audit logging.
+
+use crate::action::{ActionEvent, ActionKind, ScreenContext};
+use crate::audit::{AuditKind, AuditLog};
+use crate::loop_detect::{LoopDetector, LoopKind, LoopPolicy};
+use crate::policy::{BlockReason, PolicyDecision, PolicyEngine};
+use crate::sequence::{SequenceConfig, SequenceValidator, SequenceViolation};
+
+/// Configuration for [`ActionGuard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardConfig {
+    pub sequence: SequenceConfig,
+    pub loops: LoopPolicy,
+    pub audit_capacity: usize,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            sequence: SequenceConfig::default(),
+            loops: LoopPolicy::default(),
+            audit_capacity: 256,
+        }
+    }
+}
+
+/// Why the guard blocked an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardReason {
+    Sequence(SequenceViolation),
+    Policy(BlockReason),
+    Loop(LoopKind),
+}
+
+impl GuardReason {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Sequence(v) => v.describe(),
+            Self::Policy(v) => v.describe(),
+            Self::Loop(v) => v.describe(),
+        }
+    }
+}
+
+/// Deterministic guard verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardDecision {
+    allowed: bool,
+    reasons: Vec<GuardReason>,
+}
+
+impl GuardDecision {
+    pub fn allow() -> Self {
+        Self {
+            allowed: true,
+            reasons: Vec::new(),
+        }
+    }
+
+    pub fn block(reasons: Vec<GuardReason>) -> Self {
+        Self {
+            allowed: false,
+            reasons,
+        }
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        self.allowed
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        !self.allowed
+    }
+
+    pub fn reasons(&self) -> &[GuardReason] {
+        &self.reasons
+    }
+}
+
+/// Stateful action guard.
+#[derive(Debug, Clone)]
+pub struct ActionGuard {
+    sequence: SequenceValidator,
+    loops: LoopDetector,
+    policy: PolicyEngine,
+    audit: AuditLog,
+    allowed_count: u64,
+    blocked_count: u64,
+}
+
+impl Default for ActionGuard {
+    fn default() -> Self {
+        Self::new(GuardConfig::default())
+    }
+}
+
+impl ActionGuard {
+    pub fn new(config: GuardConfig) -> Self {
+        Self {
+            sequence: SequenceValidator::new(config.sequence),
+            loops: LoopDetector::new(config.loops),
+            policy: PolicyEngine::new(),
+            audit: AuditLog::new(config.audit_capacity),
+            allowed_count: 0,
+            blocked_count: 0,
+        }
+    }
+
+    pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    pub fn allowed_count(&self) -> u64 {
+        self.allowed_count
+    }
+
+    pub fn blocked_count(&self) -> u64 {
+        self.blocked_count
+    }
+
+    pub fn policy(&self) -> &PolicyEngine {
+        &self.policy
+    }
+
+    /// Evaluate one event against screen context.
+    ///
+    /// Sequence state advances only for structurally valid, monotonic events.
+    /// Policy-blocked events do not feed the loop detector because they are
+    /// never executed.
+    pub fn process(&mut self, event: &ActionEvent, screen: &ScreenContext) -> GuardDecision {
+        if let Err(violations) = self.sequence.validate(event) {
+            self.blocked_count = self.blocked_count.saturating_add(1);
+            let detail = violations
+                .iter()
+                .map(SequenceViolation::describe)
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.audit.record(
+                event.timestamp_ms,
+                AuditKind::SequenceBlock,
+                &format!(
+                    "BLOCK sequence seq={} action={} reason={}",
+                    event.sequence,
+                    summarize_action(&event.action),
+                    detail
+                ),
+            );
+            return GuardDecision::block(
+                violations.into_iter().map(GuardReason::Sequence).collect(),
+            );
+        }
+
+        match self.policy.evaluate(screen, &event.action) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Block { reasons } => {
+                self.blocked_count = self.blocked_count.saturating_add(1);
+                let detail = reasons
+                    .iter()
+                    .map(BlockReason::describe)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.audit.record(
+                    event.timestamp_ms,
+                    AuditKind::PolicyBlock,
+                    &format!(
+                        "BLOCK policy seq={} package={} action={} reason={}",
+                        event.sequence,
+                        screen.package,
+                        summarize_action(&event.action),
+                        detail
+                    ),
+                );
+                return GuardDecision::block(
+                    reasons.into_iter().map(GuardReason::Policy).collect(),
+                );
+            }
+        }
+
+        if let Some(loop_kind) = self.loops.observe(&event.action) {
+            self.blocked_count = self.blocked_count.saturating_add(1);
+            self.audit.record(
+                event.timestamp_ms,
+                AuditKind::LoopBlock,
+                &format!(
+                    "BLOCK loop seq={} package={} action={} reason={}",
+                    event.sequence,
+                    screen.package,
+                    summarize_action(&event.action),
+                    loop_kind.describe()
+                ),
+            );
+            return GuardDecision::block(vec![GuardReason::Loop(loop_kind)]);
+        }
+
+        self.allowed_count = self.allowed_count.saturating_add(1);
+        self.audit.record(
+            event.timestamp_ms,
+            AuditKind::Allowed,
+            &format!(
+                "ALLOW seq={} package={} action={}",
+                event.sequence,
+                screen.package,
+                summarize_action(&event.action)
+            ),
+        );
+        GuardDecision::allow()
+    }
+}
+
+/// Audit-safe action summary. Never logs raw text input.
+pub fn summarize_action(action: &ActionKind) -> String {
+    match action {
+        ActionKind::Tap { x, y } => format!("Tap({x},{y})"),
+        ActionKind::TapNode { node_id, label } => {
+            format!(
+                "TapNode({node_id}, label={})",
+                label.as_deref().unwrap_or("-")
+            )
+        }
+        ActionKind::Swipe {
+            from,
+            to,
+            duration_ms,
+        } => format!(
+            "Swipe(({},{})->({},{}), {}ms)",
+            from.0, from.1, to.0, to.1, duration_ms
+        ),
+        ActionKind::TextInput { field, text } => format!(
+            "TextInput(field={}, len={})",
+            field.as_deref().unwrap_or("-"),
+            text.chars().count()
+        ),
+        ActionKind::KeyPress { key } => format!("KeyPress({key})"),
+        ActionKind::Scroll { dx, dy } => format!("Scroll({dx},{dy})"),
+        ActionKind::OpenApp { package } => format!("OpenApp({package})"),
+        ActionKind::Back => "Back".to_string(),
+        ActionKind::Home => "Home".to_string(),
+        ActionKind::Recents => "Recents".to_string(),
+        ActionKind::Wait { ms } => format!("Wait({ms}ms)"),
+    }
+}
