@@ -26,6 +26,7 @@ pub mod privacy;
 pub mod qa_harness;
 pub mod quarantine;
 pub mod runtime_paths;
+pub mod safety_wiring;
 pub mod scripting;
 pub mod secrets;
 pub mod selector;

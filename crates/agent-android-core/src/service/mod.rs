@@ -585,6 +585,7 @@ pub struct AndroidClient {
         android_ilux_cutover::runtime::IluxRuntime,
         android_ilux_cutover::runtime::RuntimeConfigError,
     >,
+    device_action_guards: Arc<Mutex<HashMap<String, DeviceActionGuardState>>>,
     #[cfg(test)]
     skip_lineage_check_for_test: bool,
 }
@@ -751,6 +752,7 @@ impl AndroidClient {
             approval_broker,
             aoa_pool: Arc::new(Mutex::new(HashMap::new())),
             ilux_runtime: android_ilux_cutover::runtime::IluxRuntime::from_env(),
+            device_action_guards: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             skip_lineage_check_for_test: false,
         }
@@ -1225,6 +1227,44 @@ impl AndroidClient {
     fn eff_serial<'a>(&'a self, override_serial: Option<&'a str>) -> Option<&'a str> {
         override_serial.or(self.serial.as_deref())
     }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DeviceActionGuardState {
+    pub(super) guard: android_execution_kernel::replay::ActionGuard,
+    pub(super) next_seq: u64,
+    pub(super) last_ts_ms: u64,
+}
+
+impl DeviceActionGuardState {
+    pub(super) fn new(config: android_execution_kernel::replay::GuardConfig) -> Self {
+        Self {
+            guard: android_execution_kernel::replay::ActionGuard::new(config),
+            next_seq: 1,
+            last_ts_ms: 0,
+        }
+    }
+}
+
+pub(super) fn fnv64_meta(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub(super) fn verified_screen_context(
+    fg_pkgs: &[String],
+) -> android_execution_kernel::replay::ScreenContext {
+    let pkg = fg_pkgs
+        .iter()
+        .find(|p| android_execution_kernel::replay::policy::is_financial_package(p))
+        .or_else(|| fg_pkgs.iter().find(|p| !p.trim().is_empty()))
+        .map(String::as_str)
+        .unwrap_or("");
+    android_execution_kernel::replay::ScreenContext::new(pkg)
 }
 
 fn is_hid_input_action(action: &str) -> bool {

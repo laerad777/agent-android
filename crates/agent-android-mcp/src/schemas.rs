@@ -1,4 +1,4 @@
-//! Compile-time MCP tool catalog & parameter schemas for all 40 `android_*` tools
+//! Compile-time MCP tool catalog & parameter schemas for all 47 `android_*` tools
 //! (plus the 5-tool `compact` profile).
 //!
 //! `resume`, `estop_clear`, and `quarantine_clear` are intentionally omitted
@@ -44,7 +44,7 @@ pub struct McpToolExecution {
 /// Which subset of the catalog `tools/list` exposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolProfile {
-    /// All 40 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
+    /// All 47 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
     #[default]
     Full,
     /// 5 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`) for small tool budgets.
@@ -186,6 +186,12 @@ pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
         ),
         "steering" => ("Inspect human steering queue", A::read_only(false)),
         "ilux_purchase_gate" => ("Evaluate ilux 1-won purchase gate", A::read_only(false)),
+        "mux_simulate" => ("Run offline mux simulation", A::read_only(false)),
+        "mux_lease" => ("Inspect or manage ADB mux lease", A::mutating(false, true, false)),
+        "screen_diff" => ("Diff synthetic AX screen trees", A::read_only(true)),
+        "screen_guard" => ("Evaluate sensitive screen guard", A::read_only(true)),
+        "action_guard" => ("Evaluate action replay and loop guard", A::read_only(true)),
+        "purchase_preflight" => ("Evaluate exact-won purchase preflight", A::read_only(true)),
         _ => ("Android tool", A::mutating(true, false, true)),
     }
 }
@@ -906,13 +912,129 @@ pub struct IluxPurchaseGateParams {
     pub request_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MuxSimulateParams {
+    /// Synthetic device serials to simulate.
+    pub devices: Vec<String>,
+    /// Number of synthetic tasks to enqueue.
+    pub tasks: u32,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+    /// Priority aging interval in milliseconds.
+    pub aging_ms: u64,
+    /// Breaker cooldown in milliseconds.
+    pub cooldown_ms: u64,
+    /// Breaker failure threshold.
+    pub failure_threshold: u32,
+    /// Lease TTL in milliseconds.
+    pub ttl_ms: u64,
+    /// Include redacted audit ring entries in output.
+    #[serde(default)]
+    pub audit: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MuxLeaseParams {
+    /// Lease operation: status | acquire | release | renew.
+    pub operation: String,
+    /// Explicit target device serial (no implicit fallback).
+    pub serial: String,
+    /// Optional lease owner label.
+    pub owner: Option<String>,
+    /// Optional lease TTL in milliseconds.
+    pub ttl_ms: Option<u64>,
+    /// Optional lease directory (must be confined to private runtime dir).
+    pub lease_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenDiffParams {
+    /// Before AX tree JSON.
+    pub before_json: Value,
+    /// After AX tree JSON.
+    pub after_json: Value,
+    /// Run SensitiveScreenGuard on the after tree.
+    #[serde(default = "default_true_bool")]
+    pub guard: bool,
+    /// Redact displayed/exported text (cannot be disabled).
+    #[serde(default = "default_true_bool")]
+    pub redact: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenGuardParams {
+    /// Screen text/node signals to evaluate.
+    pub signals: Vec<String>,
+    /// Optional foreground Android package name.
+    pub package: Option<String>,
+    /// Optional foreground Android activity name.
+    pub activity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ActionGuardParams {
+    /// Synthetic ActionEvent JSON objects.
+    pub events: Vec<Value>,
+    /// Synthetic ScreenContext JSON object.
+    pub screen: Value,
+    /// Optional GuardConfig JSON object.
+    pub config: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PurchasePreflightParams {
+    /// Target settlement amount in won (integer i64 widened to i128).
+    pub target_amount_won: i64,
+    /// Observed UI pay button amount after discount in won.
+    pub ui_pay_button_after_discount_won: i64,
+    /// Optional listed price in won.
+    pub listed_price_won: Option<i64>,
+    /// Optional card discount in basis points.
+    pub discount_bp: Option<u32>,
+    /// Optional fixed card discount in won.
+    pub discount_fixed_won: Option<i64>,
+    /// Optional max card discount cap in won.
+    pub discount_max_won: Option<i64>,
+    /// Optional minimum spend for card discount in won.
+    pub discount_min_spend_won: Option<i64>,
+    /// Buyer identifier.
+    pub buyer_id: String,
+    /// Explicit device serial.
+    pub device_serial: String,
+    /// Optional card last 4 digits.
+    pub card_last4: Option<String>,
+    /// Optional card label.
+    pub card_label: Option<String>,
+    /// Whether safe number checkbox is checked.
+    pub safe_number_checked: bool,
+    /// Observed quantity.
+    pub quantity: u32,
+    /// Expected quantity.
+    pub expected_quantity: u32,
+    /// Selected SKU option.
+    pub selected_option: String,
+    /// Expected SKU option.
+    pub expected_option: String,
+    /// Campaign identifier.
+    pub campaign_id: String,
+    /// SKU option identifier.
+    pub sku_option: String,
+    /// Monotonic line sequence number.
+    pub line_seq: u64,
+}
+
 fn schema_of<T: JsonSchema>(profile: SchemaProfile) -> Value {
     let raw = serde_json::to_value(schema_for!(T))
         .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
     normalize_schema_for_profile(&raw, profile)
 }
 
-/// Build all 40 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
+/// Build all 47 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
 pub fn build_tool_definitions_for_profile(
     prefix: &str,
     control_enabled: bool,
@@ -980,6 +1102,12 @@ pub fn build_tool_definitions_for_profile(
         t("estop", "Trigger Emergency Stop (`trigger`, pauses AI, releases control_lock & active inputs) or inspect status (`status`); `clear` is OPERATOR_ONLY and refused.".into(), schema_of::<EstopParams>(profile)),
         t("steering", "Inspect queued human-in-the-loop steering guidance (`action=\"peek\"`, read-only; `push` is OPERATOR_ONLY).".into(), schema_of::<SteeringParams>(profile)),
         t("ilux_purchase_gate", "Evaluate checkout proof against trusted purchase intent using the exact 1-won ilux purchase gate (off|shadow|primary, read-only).".into(), schema_of::<IluxPurchaseGateParams>(profile)),
+        t("mux_simulate", "Run deterministic offline multi-device scheduler, lease, and breaker simulation with redacted audit output (read-only).".into(), schema_of::<MuxSimulateParams>(profile)),
+        t("mux_lease", format!("Inspect (`status`) or manage (`acquire`/`release`/`renew`) a per-serial ADB mux lease routed through the single effective lease authority. ({ctrl_note})"), schema_of::<MuxLeaseParams>(profile)),
+        t("screen_diff", "Diff two synthetic Accessibility trees and optionally evaluate SensitiveScreenGuard with mandatory redaction (read-only).".into(), schema_of::<ScreenDiffParams>(profile)),
+        t("screen_guard", "Evaluate synthetic screen signals, package, and activity against the fail-closed SensitiveScreenGuard policy (read-only).".into(), schema_of::<ScreenGuardParams>(profile)),
+        t("action_guard", "Evaluate synthetic ActionEvent and ScreenContext sequences against replay, policy, and loop-breaker guards (read-only).".into(), schema_of::<ActionGuardParams>(profile)),
+        t("purchase_preflight", "Run pure exact-won purchase preflight (ExactWonGate, BuyerPolicy, in-memory IdempotencyLedger) without initiating payment (read-only).".into(), schema_of::<PurchasePreflightParams>(profile)),
     ]
 }
 

@@ -1,5 +1,5 @@
 //! Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP `2025-11-25` server
-//! exposing all 41 `android_*` tools (never exposing `resume`, `estop_clear`, or
+//! exposing all 47 `android_*` tools (never exposing `resume`, `estop_clear`, or
 //! `quarantine_clear`), or the 5-tool `compact` profile, plus `ui://agent-android/live-mirror`
 //! MCP App resources.
 
@@ -34,23 +34,23 @@ use crate::oauth::{
     parse_token_request, parse_urlencoded_pairs,
 };
 use crate::resources::{
-    FrameLeaseManager, LIVE_MIRROR_RESOURCE_URI, LeasedFrame, McpResourceContent,
-    PrivacyCurtainGate, build_live_mirror_resource_content, list_mcp_resource_templates,
-    list_mcp_resources,
+    FrameLeaseManager, LIVE_MIRROR_RESOURCE_URI, LeasedFrame, MUX_STATUS_RESOURCE_URI,
+    McpResourceContent, PrivacyCurtainGate, SAFETY_AUDIT_RESOURCE_URI,
+    build_live_mirror_resource_content, list_mcp_resource_templates, list_mcp_resources,
 };
 use crate::schema_compat::{SchemaProfile, validate_catalog};
 use crate::schemas::{
-    ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams,
-    ClientElicitationCaps, ConnectParams, ControlLockParams, DevicesParams, DiagnoseParams,
-    DndParams, DoctorParams, ElicitationError, ElicitationOutcome, ElicitationSchema,
-    EmptySessionParams, EstopParams, EvalParams, FillSecretParams, FindParams, FlowParams,
-    IluxPurchaseGateParams, LogcatParams, ManageWorkflowsParams, McpToolDefinition, ObserveParams,
-    OtgParams, PauseParams,
-    PullParams, PushParams, QaParams, RELATED_TASK_META_KEY, ReadParams, RecordParams,
-    ScriptParams, SteeringParams, TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry,
-    TaskSnapshot, ToolProfile, VdisplayParams, VisionDagParams, VisualAssertParams,
-    VisualQueryParams, WaitAuthParams, WaitParams, WaitReadyParams,
-    build_elicitation_complete_notification, build_form_elicitation_request,
+    ActParams, ActionGuardParams, AppsParams, AudioListenParams, AxParams, BatchParams,
+    BenchParams, ClientElicitationCaps, ConnectParams, ControlLockParams, DevicesParams,
+    DiagnoseParams, DndParams, DoctorParams, ElicitationError, ElicitationOutcome,
+    ElicitationSchema, EmptySessionParams, EstopParams, EvalParams, FillSecretParams, FindParams,
+    FlowParams, IluxPurchaseGateParams, LogcatParams, ManageWorkflowsParams, McpToolDefinition,
+    MuxLeaseParams, MuxSimulateParams, ObserveParams, OtgParams, PauseParams, PullParams,
+    PurchasePreflightParams, PushParams, QaParams, RELATED_TASK_META_KEY, ReadParams, RecordParams,
+    ScreenDiffParams, ScreenGuardParams, ScriptParams, SteeringParams, TASK_LIST_PAGE_SIZE,
+    TaskError, TaskOutcome, TaskRegistry, TaskSnapshot, ToolProfile, VdisplayParams,
+    VisionDagParams, VisualAssertParams, VisualQueryParams, WaitAuthParams, WaitParams,
+    WaitReadyParams, build_elicitation_complete_notification, build_form_elicitation_request,
     build_tool_definitions_for_profile, build_url_elicitation_request, filter_tools,
     filter_tools_for_profile, parse_elicitation_result, tool_supports_task,
 };
@@ -169,6 +169,8 @@ pub struct McpServer {
     event_log: Mutex<VecDeque<Arc<SseEvent>>>,
     next_event_id: AtomicU64,
     sse_tx: broadcast::Sender<Arc<SseEvent>>,
+    safety_audit: Arc<Mutex<android_core_platform::BoundedAuditRing>>,
+    safety_audit_seq: AtomicU64,
 }
 
 impl McpServer {
@@ -225,7 +227,28 @@ impl McpServer {
             event_log: Mutex::new(VecDeque::new()),
             next_event_id: AtomicU64::new(1),
             sse_tx,
+            safety_audit: Arc::new(Mutex::new(
+                android_core_platform::BoundedAuditRing::new(512),
+            )),
+            safety_audit_seq: AtomicU64::new(1),
         }
+    }
+
+    fn record_safety_audit(&self, suffix: &str, ok: bool) {
+        let seq_num = self.safety_audit_seq.fetch_add(1, Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(seq_num);
+        let mut ring = lock_recover(&self.safety_audit, "safety_audit");
+        let last_ms = ring.iter().last().map(|e| e.timestamp.get()).unwrap_or(0);
+        let mono_ms = now_ms.max(last_ms);
+        let msg = format!("mcp:{suffix} ok={ok}");
+        let _ = ring.push(
+            android_core_platform::ActionSeq::new(seq_num),
+            android_core_platform::MonotonicMs::new(mono_ms),
+            &msg,
+        );
     }
 
     /// Bind the weak self-reference required to run task-augmented `tools/call` in the
@@ -913,7 +936,53 @@ impl McpServer {
                         }
                     });
                 };
-                if uri != LIVE_MIRROR_RESOURCE_URI {
+                if uri == LIVE_MIRROR_RESOURCE_URI {
+                    let content = self.read_live_mirror_resource().await;
+                    Ok(json!({ "contents": [content] }))
+                } else if uri == MUX_STATUS_RESOURCE_URI {
+                    let mode = std::env::var(agent_android_core::ENV_ILUX_CORE_MODE)
+                        .unwrap_or_else(|_| "off".to_string());
+                    let authority = if mode.trim().eq_ignore_ascii_case("primary") {
+                        "ilux_primary"
+                    } else {
+                        "local_mux_lease"
+                    };
+                    let body = json!({
+                        "authority": authority,
+                        "mode": mode,
+                        "default_ttl_ms": 30_000,
+                        "breaker": "idle",
+                        "live_adb_queried": false,
+                    });
+                    Ok(json!({
+                        "contents": [McpResourceContent {
+                            uri: MUX_STATUS_RESOURCE_URI.to_string(),
+                            mime_type: "application/json".to_string(),
+                            text: serde_json::to_string(&body).unwrap_or_default(),
+                        }]
+                    }))
+                } else if uri == SAFETY_AUDIT_RESOURCE_URI {
+                    let redactor = android_core_platform::Redactor::new();
+                    let entries: Vec<Value> = {
+                        let ring = lock_recover(&self.safety_audit, "safety_audit (read)");
+                        ring.iter()
+                            .map(|e| {
+                                json!({
+                                    "seq": e.seq.get(),
+                                    "timestamp_ms": e.timestamp.get(),
+                                    "message": redactor.redact(e.message.as_str()),
+                                })
+                            })
+                            .collect()
+                    };
+                    Ok(json!({
+                        "contents": [McpResourceContent {
+                            uri: SAFETY_AUDIT_RESOURCE_URI.to_string(),
+                            mime_type: "application/json".to_string(),
+                            text: serde_json::to_string(&entries).unwrap_or_default(),
+                        }]
+                    }))
+                } else {
                     return json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -923,8 +992,6 @@ impl McpServer {
                         }
                     });
                 }
-                let content = self.read_live_mirror_resource().await;
-                Ok(json!({ "contents": [content] }))
             }
             "tools/call" => {
                 let name = params
@@ -1401,9 +1468,13 @@ impl McpServer {
                     }));
                 }
                 let is_err = payload.get("ok").and_then(Value::as_bool) == Some(false);
+                self.record_safety_audit(suffix, !is_err);
                 json!({ "content": content, "isError": is_err })
             }
-            Err(err) => tool_error_result(&err),
+            Err(err) => {
+                self.record_safety_audit(suffix, false);
+                tool_error_result(&err)
+            }
         }
     }
 
@@ -1472,6 +1543,15 @@ impl McpServer {
                     .unwrap_or(false);
                 matches!(op.as_str(), "acquire" | "renew" | "preempt" | "release")
                     || (matches!(op.as_str(), "wait" | "watch") && auto_acquire)
+            }
+            "mux_lease" => {
+                let op = args
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
+                matches!(op.as_str(), "acquire" | "release" | "renew")
             }
             "connect" => {
                 let op = args
@@ -1716,7 +1796,17 @@ impl McpServer {
         // workflows stay server-scoped, and JUnit / flow files honor local MCP confinement.
         if matches!(
             base,
-            "script" | "manage_workflows" | "flow" | "bench" | "ilux_purchase_gate"
+            "script"
+                | "manage_workflows"
+                | "flow"
+                | "bench"
+                | "ilux_purchase_gate"
+                | "mux_simulate"
+                | "mux_lease"
+                | "screen_diff"
+                | "screen_guard"
+                | "action_guard"
+                | "purchase_preflight"
         ) {
             return None;
         }
@@ -3361,6 +3451,155 @@ impl McpServer {
                     )
                 })??;
                 Ok((serde_json::to_value(report)?, None))
+            }
+            "mux_simulate" => {
+                let p: MuxSimulateParams = serde_json::from_value(args)?;
+                let params = agent_android_core::safety_wiring::MuxSimulateParams {
+                    devices: p.devices,
+                    tasks: p.tasks.min(100_000),
+                    seed: p.seed,
+                    aging_ms: p.aging_ms,
+                    cooldown_ms: p.cooldown_ms,
+                    failure_threshold: p.failure_threshold,
+                    ttl_ms: p.ttl_ms,
+                    include_audit: p.audit,
+                };
+                let out = tokio::task::spawn_blocking(move || {
+                    agent_android_core::safety_wiring::run_mux_simulation(&params)
+                })
+                .await
+                .map_err(|err| {
+                    CoreError::coded("INTERNAL", format!("mux_simulate task join failed: {err}"))
+                })??;
+                Ok((out, None))
+            }
+            "mux_lease" => {
+                let p: MuxLeaseParams = serde_json::from_value(args)?;
+                let lease_dir = p.lease_dir.map(PathBuf::from);
+                let ttl_ms = p.ttl_ms.unwrap_or(30_000);
+                let session_key = self.resolve_session_key(None);
+                let report = self.client.mux_lease_op(
+                    &p.operation,
+                    &p.serial,
+                    p.owner.as_deref(),
+                    ttl_ms,
+                    lease_dir.as_deref(),
+                    session_key.as_deref(),
+                    false,
+                    true,
+                )?;
+                Ok((serde_json::to_value(report)?, None))
+            }
+            "screen_diff" => {
+                let p: ScreenDiffParams = serde_json::from_value(args)?;
+                if !p.redact {
+                    return Err(CoreError::policy(
+                        "REDACTION_REQUIRED",
+                        "Redaction cannot be disabled on screen_diff.",
+                    ));
+                }
+                let before =
+                    agent_android_core::safety_wiring::parse_ax_tree_json(&p.before_json)?;
+                let after = agent_android_core::safety_wiring::parse_ax_tree_json(&p.after_json)?;
+                let out = agent_android_core::safety_wiring::run_screen_diff(
+                    &before, &after, p.guard, false,
+                );
+                Ok((out, None))
+            }
+            "screen_guard" => {
+                let p: ScreenGuardParams = serde_json::from_value(args)?;
+                let out = agent_android_core::safety_wiring::run_screen_guard(
+                    p.package.as_deref(),
+                    p.activity.as_deref(),
+                    &p.signals,
+                    None,
+                );
+                Ok((out, None))
+            }
+            "action_guard" => {
+                let p: ActionGuardParams = serde_json::from_value(args)?;
+                let screen =
+                    agent_android_core::safety_wiring::parse_screen_context_json(&p.screen)?;
+                let mut pairs = Vec::with_capacity(p.events.len());
+                for ev_val in &p.events {
+                    let ev = agent_android_core::safety_wiring::parse_action_event_json(ev_val)?;
+                    pairs.push((ev, screen.clone()));
+                }
+                let cfg = agent_android_core::safety_wiring::parse_guard_config_json(
+                    p.config.as_ref(),
+                    256,
+                );
+                let out = agent_android_core::safety_wiring::run_action_guard_check(&pairs, cfg);
+                Ok((out, None))
+            }
+            "purchase_preflight" => {
+                let p: PurchasePreflightParams = serde_json::from_value(args).map_err(|_| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Invalid purchase_preflight parameters (unknown or out-of-range fields are rejected).",
+                    )
+                })?;
+                let discount = if let Some(bp) = p.discount_bp {
+                    let mut d = android_execution_kernel::purchase::CardDiscount::bp(bp);
+                    if let Some(m) = p.discount_max_won {
+                        d = d.with_max(i128::from(m));
+                    }
+                    if let Some(ms) = p.discount_min_spend_won {
+                        d = d.with_min_spend(i128::from(ms));
+                    }
+                    Some(d)
+                } else if let Some(fixed) = p.discount_fixed_won {
+                    let mut d = android_execution_kernel::purchase::CardDiscount::fixed(i128::from(fixed));
+                    if let Some(ms) = p.discount_min_spend_won {
+                        d = d.with_min_spend(i128::from(ms));
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                let line_key = android_execution_kernel::purchase::LineKey::new(
+                    &p.campaign_id,
+                    &p.buyer_id,
+                    &p.sku_option,
+                    p.line_seq,
+                )
+                .map_err(|e| CoreError::coded("INVALID_PARAMS", e.to_string()))?;
+                let req = android_execution_kernel::purchase::PreflightRequest {
+                    line_key: &line_key,
+                    amount: android_execution_kernel::purchase::ExactWonRequest {
+                        target_amount_won: i128::from(p.target_amount_won),
+                        ui_pay_button_after_card_discount_won: i128::from(
+                            p.ui_pay_button_after_discount_won,
+                        ),
+                        listed_price_won: p.listed_price_won.map(i128::from),
+                        discount,
+                        ui_pay_button_before_discount_won: None,
+                    },
+                    buyer: android_execution_kernel::purchase::BuyerGateRequest {
+                        buyer_id: &p.buyer_id,
+                        device_serial: &p.device_serial,
+                        card_last4: p.card_last4.as_deref(),
+                        card_label: p.card_label.as_deref(),
+                        safe_number_checked: p.safe_number_checked,
+                        quantity: p.quantity,
+                        expected_quantity: p.expected_quantity,
+                        selected_option: &p.selected_option,
+                        expected_option: &p.expected_option,
+                    },
+                };
+                let policy = android_execution_kernel::purchase::BuyerPolicy::builtin_default();
+                let out = agent_android_core::safety_wiring::run_purchase_preflight(
+                    &req,
+                    &policy,
+                    None,
+                    None,
+                    None,
+                    self.client.runtime_dir(),
+                    true,
+                    false,
+                    true,
+                )?;
+                Ok((out, None))
             }
             other => Err(CoreError::coded(
                 "UNKNOWN_TOOL",
@@ -5687,7 +5926,7 @@ mod tests {
             Some(tmp.path()),
         ));
         let srv = McpServer::new(client, "android_", None, SchemaProfile::Gemini);
-        assert_eq!(srv.tools().len(), 41);
+        assert_eq!(srv.tools().len(), 47);
 
         let act_res = srv
             .call_tool("android_act", json!({ "action": "home" }))
@@ -5815,7 +6054,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(defs.len(), 41);
+            assert_eq!(defs.len(), 47);
             assert!(validate_catalog(&defs, profile).is_empty(), "{profile:?}");
         }
     }
@@ -5845,7 +6084,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 41);
+        assert_eq!(tools.len(), 47);
         let mut read_only = Vec::new();
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -6560,7 +6799,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(defs.len(), 41);
+            assert_eq!(defs.len(), 47);
             assert!(defs.iter().all(|t| !t.name.ends_with("resume")));
             assert!(defs.iter().all(|t| !t.name.ends_with("estop_clear")));
             assert!(defs.iter().all(|t| !t.name.ends_with("quarantine_clear")));
@@ -6595,7 +6834,7 @@ mod tests {
     async fn tools_list_full_has_40_and_compact_has_5_and_validate_on_all_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         for schema in ALL_PROFILES {
-            for (profile, expected) in [(ToolProfile::Full, 41), (ToolProfile::Compact, 5)] {
+            for (profile, expected) in [(ToolProfile::Full, 47), (ToolProfile::Compact, 5)] {
                 let client = Arc::new(AndroidClient::mock(
                     false,
                     false,
@@ -6643,7 +6882,7 @@ mod tests {
             }
             // Full-catalog builder: 41 tools, no `resume`/`estop_clear`/`quarantine_clear`, zero violations.
             let defs = build_tool_definitions_for_profile("android_", true, schema);
-            assert_eq!(defs.len(), 41);
+            assert_eq!(defs.len(), 47);
             assert!(!defs.iter().any(|t| t.name.ends_with("resume")));
             assert!(!defs.iter().any(|t| t.name.ends_with("estop_clear")));
             assert!(!defs.iter().any(|t| t.name.ends_with("quarantine_clear")));
@@ -7678,7 +7917,7 @@ mod tests {
             .await
             .unwrap();
         let resources = list["result"]["resources"].as_array().unwrap();
-        assert_eq!(resources.len(), 1);
+        assert_eq!(resources.len(), 3);
         assert_eq!(resources[0]["uri"], "ui://agent-android/live-mirror");
         assert_eq!(resources[0]["mimeType"], "text/html;profile=mcp-app");
 
