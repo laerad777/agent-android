@@ -169,7 +169,7 @@ pub struct ApprovalCard {
     pub requires_passkey: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_challenge_id: Option<String>,
-    /// SHA-256 hex of the screen the gate judged when it asked. Empty when the card was made
+    /// [`ApprovalBroker::screen_digest`] of the screen the gate judged when it asked. Empty when the card was made
     /// without a screen. Copied into the receipt, which the MAC then covers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub screen_digest: String,
@@ -1461,10 +1461,6 @@ struct BrokerState {
     /// does not match can say what changed. Kept with the cards; a restart reads the same file.
     #[serde(default)]
     shown_screens: HashMap<String, Vec<String>>,
-    /// The screen the gate judged the last time it asked, kept so a receipt minted for that ask
-    /// records the same lines.
-    #[serde(default)]
-    last_asked_screen: Option<Vec<String>>,
 }
 
 /// Thread-safe, optionally `0600` disk-persisted gateway-enforced human approval broker.
@@ -1478,6 +1474,8 @@ pub struct ApprovalBroker {
     disk_path: Option<PathBuf>,
     state: StdMutex<BrokerState>,
     digest_key: OnceLock<[u8; 32]>,
+    /// The screen the gate judged last, for a receipt minted by hand. Never written to disk.
+    last_asked_screen: StdMutex<Option<Vec<String>>>,
 }
 
 impl Default for ApprovalBroker {
@@ -1496,6 +1494,7 @@ impl ApprovalBroker {
             verifier: Arc::new(P256Es256Verifier::default()),
             disk_path: None,
             digest_key: OnceLock::new(),
+            last_asked_screen: StdMutex::new(None),
             state: StdMutex::new(BrokerState::default()),
         }
     }
@@ -1538,6 +1537,18 @@ impl ApprovalBroker {
         let key = fresh_random_32();
         write_private_bytes(&path, &key).ok()?;
         Some(key)
+    }
+
+    /// Digest of the screen an approval is given for: the lines the gate judged, ticks left out,
+    /// in the order the tree draws them. Keyed: the lines hold the account numbers that are masked
+    /// where they are kept, which a plain hash would give away to anyone who tries them all.
+    pub fn screen_digest(&self, shown: &[String]) -> String {
+        let mut bytes = b"agent-android.approval-screen.v1\0".to_vec();
+        for line in shown {
+            bytes.extend_from_slice(&(line.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        self.keyed_digest(&bytes)
     }
 
     /// The binding of one call.
@@ -1993,6 +2004,8 @@ impl ApprovalBroker {
                     c.status == ApprovalCardStatus::Pending
                         && !c.is_expired_at(now_ms)
                         && c.binding_digest == want_digest
+                        // A card is of the screen it was asked on, not of a later one.
+                        && c.screen_digest == screen_digest
                 })
                 .cloned()
             {
@@ -2632,16 +2645,64 @@ pub fn approval_action_digest(binding: &ApprovalBinding, package: &str) -> Strin
     hex_encode(&hasher.finalize())
 }
 
-/// SHA-256 hex of the screen an approval was given for: the lines the gate judged, ticks left out,
-/// in the order the tree draws them.
-pub fn approval_screen_digest(shown: &[String]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"agent-android.approval-screen.v1\0");
-    for line in shown {
-        hasher.update((line.len() as u64).to_be_bytes());
-        hasher.update(line.as_bytes());
-    }
-    hex_encode(&hasher.finalize())
+/// `lines` as they may be kept and shown: of a long number only the last four digits, and nothing
+/// that reads as personal data. The digest is taken of the lines as they were.
+pub fn masked_screen(lines: &[String]) -> Vec<String> {
+    let kept = |text: &str| {
+        crate::privacy::redact_text(
+            &masked_numbers(text),
+            false,
+            crate::privacy::RedactionMode::Irreversible,
+            None,
+        )
+        .0
+    };
+    lines
+        .iter()
+        .map(|line| {
+            let mut parts: Vec<String> = line.split('\u{1f}').map(str::to_string).collect();
+            // Texts, and the state, which holds what a node says of itself.
+            for i in [0, 1, 4] {
+                if let Some(part) = parts.get_mut(i) {
+                    *part = kept(part);
+                }
+            }
+            parts.join("\u{1f}")
+        })
+        .collect()
+}
+
+/// Eight digits or more, dashes and spaces between them or not, are an account, card or resident
+/// number. A date and an amount written beside its currency are left alone; commas group amounts.
+fn masked_numbers(text: &str) -> String {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\d(?:[- ]?\d){7,}").expect("long number regex")
+    });
+    NUMBER
+        .replace_all(text, |found: &regex::Captures<'_>| {
+            let found = found.get(0).expect("the match");
+            let number = found.as_str();
+            let before = text[..found.start()].trim_end();
+            let after = text[found.end()..].trim_start();
+            let dashes: Vec<usize> = number.match_indices('-').map(|(i, _)| i).collect();
+            // A date, with the hour of a time after it or not.
+            let date = dashes == [4, 7] && matches!(number.len(), 10 | 13);
+            if date || before.ends_with(['₩', '$', '€', '¥']) || after.starts_with('원') {
+                return number.to_string();
+            }
+            let mut left = number.chars().filter(char::is_ascii_digit).count();
+            number
+                .chars()
+                .map(|c| {
+                    if !c.is_ascii_digit() {
+                        return c;
+                    }
+                    left -= 1;
+                    if left < 4 { c } else { '*' }
+                })
+                .collect()
+        })
+        .into_owned()
 }
 
 /// What changed between the screen an approval was given for and the screen up now: the lines that
@@ -2674,7 +2735,7 @@ pub struct ApprovalReceipt {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub mac_b64url: String,
-    /// SHA-256 hex of the screen the approval was given for. Absent on a receipt from before.
+    /// [`ApprovalBroker::screen_digest`] of the screen approved. Absent on a receipt from before.
     #[serde(default)]
     pub screen_digest: String,
 }
@@ -2757,27 +2818,28 @@ impl ApprovalBroker {
         key.to_vec()
     }
 
-    /// The screen the gate judged last time it asked for a card, so a receipt minted by hand for
-    /// that ask is of the same screen.
+    /// The screen the gate judged last time it was asked, so a receipt minted by hand for that ask
+    /// is of the same screen.
     pub fn last_asked_screen(&self) -> Option<Vec<String>> {
-        let _gate = self.acquire_disk_gate().ok();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
-        st.last_asked_screen.clone()
+        let last = self
+            .last_asked_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        last.clone()
     }
 
     pub fn remember_last_screen(&self, shown: &[String]) {
-        let _gate = self.acquire_disk_gate().ok();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
-        st.last_asked_screen = Some(shown.to_vec());
-        let _ = self.persist_to_disk_locked(&st);
+        let mut last = self
+            .last_asked_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Some(shown.to_vec());
     }
 
     /// Remember the screen a pending or decided card was asked on. A card that already has a
     /// screen keeps it. Returns the digest now on the card.
     pub fn remember_screen(&self, card_id: &str, shown: &[String]) -> String {
-        let digest = approval_screen_digest(shown);
+        let digest = self.screen_digest(shown);
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
@@ -2788,7 +2850,7 @@ impl ApprovalBroker {
             card.screen_digest = digest;
         }
         let kept = card.screen_digest.clone();
-        st.shown_screens.insert(kept.clone(), shown.to_vec());
+        st.shown_screens.insert(kept.clone(), masked_screen(shown));
         let _ = self.persist_to_disk_locked(&st);
         kept
     }
@@ -2796,16 +2858,30 @@ impl ApprovalBroker {
     /// Remember the screen lines a card was asked on, so a press that does not match can name
     /// what changed. The digest on the card is unchanged.
     pub fn note_shown(&self, card_id: &str, shown: &[String]) {
+        // Before the gate below: the key is read under it.
+        let of_shown = self.screen_digest(shown);
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
         let Some(digest) = st.cards.get(card_id).map(|card| card.screen_digest.clone()) else {
             return;
         };
-        if digest.is_empty() {
+        if digest != of_shown {
             return;
         }
-        st.shown_screens.insert(digest, shown.to_vec());
+        // Lines of cards that can no longer back a receipt are dropped.
+        let now_ms = now_epoch_ms();
+        let BrokerState {
+            cards,
+            shown_screens,
+            ..
+        } = &mut *st;
+        shown_screens.retain(|kept, _| {
+            cards
+                .values()
+                .any(|c| c.screen_digest == *kept && !c.is_expired_at(now_ms))
+        });
+        st.shown_screens.insert(digest, masked_screen(shown));
         let _ = self.persist_to_disk_locked(&st);
     }
 

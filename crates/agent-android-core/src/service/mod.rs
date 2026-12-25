@@ -1090,6 +1090,11 @@ impl AndroidClient {
         }
     }
 
+    /// The control epoch a press is checked against, for whoever mints an approval receipt.
+    pub fn current_control_epoch(&self) -> CoreResult<u64> {
+        self.effective_current_epoch()
+    }
+
     pub(super) fn effective_current_epoch(&self) -> CoreResult<u64> {
         if self.is_ilux_primary()? {
             crate::ilux_cutover::primary_current_epoch(self.control_lock.directory())

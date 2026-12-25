@@ -2,7 +2,7 @@
 //!
 //! Contract
 //!
-//! Fields. An `ApprovalReceipt` carries `screen_digest`: SHA-256 hex of
+//! Fields. An `ApprovalReceipt` carries `screen_digest`: a keyed digest (HMAC-SHA256) of
 //! `agent-android.approval-screen.v1` over the screen the gate judged when it asked for
 //! approval. That screen is `shown`: the target's name, then every text, description and hidden
 //! digest of the app, ticks left out, in the order the tree draws them. A target named by a

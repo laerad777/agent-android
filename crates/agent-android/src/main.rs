@@ -884,9 +884,10 @@ enum Commands {
         /// Target Android package to bind into the issued `ApprovalReceipt` when approving.
         #[arg(long)]
         package: Option<String>,
-        /// Control epoch to bind into the issued `ApprovalReceipt` when approving.
-        #[arg(long, default_value_t = 0)]
-        epoch: u64,
+        /// Control epoch to bind into the issued `ApprovalReceipt` when approving (default: the
+        /// current one).
+        #[arg(long)]
+        epoch: Option<u64>,
     },
     /// Exclusive multi-worker control lock: status | acquire | renew (extend TTL, same control_epoch) | preempt (take over an expired/stale lock with a fresh control_epoch) | release | wait.
     Lock {
@@ -1796,15 +1797,13 @@ async fn run_cli(mut cli: Cli) -> i32 {
                         ) {
                             if let Some(obj) = params.as_object_mut() {
                                 if let Some(ref tok) = cli.approval_token {
-                                    obj.entry("approval_token".to_string())
-                                        .or_insert_with(|| Value::String(tok.clone()));
+                                    fill_absent(obj, "approval_token", Value::String(tok.clone()));
                                 }
                                 if let Some(raw_rcpt) = cli.approval_receipt.as_deref() {
                                     match parse_cli_approval_receipt(Some(raw_rcpt)) {
                                         Ok(Some(rcpt)) => {
                                             if let Ok(v) = serde_json::to_value(rcpt) {
-                                                obj.entry("approval_receipt".to_string())
-                                                    .or_insert(v);
+                                                fill_absent(obj, "approval_receipt", v);
                                             }
                                         }
                                         Ok(None) => {}
@@ -2103,6 +2102,8 @@ fn enforce_cli_local_control(cli: &Cli) -> CoreResult<()> {
                 "start_accessory" | "key" | "mouse" | "abs_touch" | "tap"
             )
         }
+        // The daemon that keeps the log capture may have control the caller does not.
+        Commands::Logcat { action, .. } if action.trim().eq_ignore_ascii_case("start") => true,
         // P0-CL-01: `record start` captures the screen; `stop` / `status` stay read-only.
         Commands::Record { action, .. } if action.trim().eq_ignore_ascii_case("start") => true,
         Commands::Mux { command } => match command {
@@ -2132,6 +2133,15 @@ fn has_strict_local_override(cli: &Cli) -> bool {
         || cli.strict_block
         || cli.direct_adb
         || cli.approval_mode.is_some()
+}
+
+/// Set `key` unless the request already says something there; a request serialized from a struct
+/// carries `null` for what it does not have.
+fn fill_absent(obj: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
+    let slot = obj.entry(key.to_string()).or_insert(Value::Null);
+    if slot.is_null() {
+        *slot = value;
+    }
 }
 
 fn parse_cli_approval_receipt(
@@ -4634,7 +4644,11 @@ async fn dispatch_command(
                         if let Some(pkg) =
                             package.as_deref().map(str::trim).filter(|p| !p.is_empty())
                         {
-                            Some(broker.issue_receipt_for_card(cid, pkg, *epoch)?)
+                            let epoch = match epoch {
+                                Some(epoch) => *epoch,
+                                None => client.current_control_epoch()?,
+                            };
+                            Some(broker.issue_receipt_for_card(cid, pkg, epoch)?)
                         } else {
                             None
                         }

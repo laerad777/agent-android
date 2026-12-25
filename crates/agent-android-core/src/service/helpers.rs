@@ -446,11 +446,20 @@ fn amounts(row: &[(String, String, u64)]) -> (Vec<Cow<'_, str>>, Vec<u64>) {
 
 /// The texts of `lines` a person can read, so an error can say what changed.
 pub(super) fn screen_lines(lines: &[String]) -> String {
-    let readable: Vec<&str> = lines
+    let readable: Vec<String> = lines
         .iter()
         .filter_map(|line| {
-            let text = line.split('\u{1f}').next().unwrap_or(line).trim();
-            (!text.is_empty()).then_some(text)
+            let mut parts = line.split('\u{1f}');
+            let text = parts.next().unwrap_or("").trim();
+            let desc = parts.next().unwrap_or("").trim();
+            let state = parts.nth(2).unwrap_or("").trim();
+            let name = if text.is_empty() { desc } else { text };
+            match (name.is_empty(), state.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(name.to_string()),
+                (true, false) => Some(format!("(no text) [{state}]")),
+                (false, false) => Some(format!("{name} [{state}]")),
+            }
         })
         .collect();
     if readable.is_empty() {
@@ -461,21 +470,68 @@ pub(super) fn screen_lines(lines: &[String]) -> String {
 }
 
 /// What an approval of a press was given for: the target's name and every text of the screen as it
-/// is drawn, ticks left out. A sum need not name its currency, a recipient holds no number, and two
-/// rows may trade places. The banners and bars of the system are not the screen's.
+/// is drawn, ticks left out, each with its app and its state, and which one the press lands on. A
+/// sum need not name its currency, a recipient holds no number, two rows may trade places and a
+/// choice may move without a word changing. The banners and bars of the system are not the
+/// screen's, unless the press or the focus is there.
 pub fn shown(nodes: &[AxNode], target: Option<usize>) -> Vec<String> {
-    let label = target.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
-    let texts = nodes
-        .iter()
-        .filter(|n| !n.is_ime && n.package != "com.android.systemui")
-        .flat_map(|n| {
-            lasting(&vec![(
-                n.text.as_str(),
-                n.content_desc.as_str(),
-                n.masked_identity,
-            )])
-        })
-        .map(|(text, desc, hidden)| format!("{text}\u{1f}{desc}\u{1f}{hidden}"));
+    shown_at(nodes, target, target, None)
+}
+
+/// [`shown`] of a press that lands on `target`: the node the request names (`named`), or the one a
+/// gesture starts on. With it goes whatever of the system lies over `point`.
+pub(super) fn shown_at(
+    nodes: &[AxNode],
+    named: Option<usize>,
+    target: Option<usize>,
+    point: Option<(i32, i32)>,
+) -> Vec<String> {
+    let steady = |text: &str, desc: &str, hidden: u64| lasting(&vec![(text, desc, hidden)]).pop();
+    // The target's name is kept whole: a time on the button itself tells one slot from another.
+    let label = named.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
+    let texts = nodes.iter().enumerate().filter_map(|(i, n)| {
+        let here = target == Some(i);
+        let over = !n.is_ime
+            && n.package == "com.android.systemui"
+            && point.is_some_and(|(x, y)| point_in_ax_bounds(x, y, n.bounds));
+        if !(here || over || n.focused || (!n.is_ime && n.package != "com.android.systemui")) {
+            return None;
+        }
+        let mut state: Vec<String> = Vec::new();
+        if over {
+            state.push("over".to_string());
+        }
+        for (on, name) in [
+            (here, "target"),
+            (n.focused, "focused"),
+            (n.checked, "checked"),
+            (n.selected, "selected"),
+            (!n.enabled, "disabled"),
+        ] {
+            if on {
+                state.push(name.to_string());
+            }
+        }
+        // An icon with no words is known by the app's own name for it.
+        if here && n.text.is_empty() && n.content_desc.is_empty() && !n.resource_id.is_empty() {
+            state.push(n.resource_id.clone());
+        }
+        let said = steady(&n.text, &n.content_desc, n.masked_identity);
+        if let Some((value, _, _)) = steady(&n.state_desc, "", 0) {
+            state.push(value);
+        }
+        if said.is_none()
+            && !(here || over || n.focused || n.checked || !state.is_empty() && n.checkable)
+        {
+            return None;
+        }
+        let (text, desc, hidden) = said.unwrap_or_default();
+        Some(format!(
+            "{text}\u{1f}{desc}\u{1f}{hidden}\u{1f}{}\u{1f}{}",
+            n.package,
+            state.join(" ")
+        ))
+    });
     label.into_iter().chain(texts).collect()
 }
 

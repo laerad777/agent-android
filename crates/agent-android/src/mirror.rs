@@ -1225,7 +1225,7 @@ async fn route(req: &Request, shared: &Shared) -> Response {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string);
-                            let ep = st.get("control_epoch").and_then(Value::as_u64).unwrap_or(0);
+                            let ep = shared.client.current_control_epoch().unwrap_or(0);
                             (explicit_package.or(fg), explicit_epoch.unwrap_or(ep))
                         } else {
                             (explicit_package, explicit_epoch.unwrap_or(0))

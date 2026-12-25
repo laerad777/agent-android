@@ -213,11 +213,29 @@ struct TypedSecrets {
     values: Arc<Mutex<Vec<ZeroizingSecret>>>,
     /// Where the [`SecretField`] lists are.
     runtime_dir: Arc<OnceLock<PathBuf>>,
+    /// Holds the key of the runtime directory, under which hidden text is told apart.
+    keys: Arc<OnceLock<crate::approval::ApprovalBroker>>,
 }
 
 impl TypedSecrets {
     fn bind(&self, runtime_dir: &Path) {
         let _ = self.runtime_dir.set(runtime_dir.to_path_buf());
+    }
+
+    /// [`masked_identity`] that every program on this runtime directory computes alike: an
+    /// approval asked by one is pressed by another.
+    fn identity(&self, node: &AxNode) -> u64 {
+        let Some(dir) = self.runtime_dir.get() else {
+            return masked_identity(node);
+        };
+        let value = (!is_entry(node)).then_some((&node.text, &node.label));
+        let said = serde_json::to_vec(&(value, &node.content_desc, &node.hint)).unwrap_or_default();
+        let keys = self.keys.get_or_init(|| {
+            crate::approval::ApprovalBroker::default()
+                .with_disk_path(dir.join(crate::approval::APPROVALS_FILENAME))
+        });
+        let digest = keys.keyed_digest(&said);
+        u64::from_str_radix(&digest[..16], 16).unwrap_or(0) | 1
     }
 
     fn remember(&self, value: &str) {
@@ -303,7 +321,7 @@ impl TypedSecrets {
                             && f.package == node.package
                             && f.resource_id == node.resource_id
                     }));
-            let identity = masked_identity(node);
+            let identity = self.identity(node);
             let clickable = node.clickable;
             let mut echo = false;
             let mut relabel = field;

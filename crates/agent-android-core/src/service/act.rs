@@ -830,7 +830,11 @@ impl AndroidClient {
             ),
         };
         // Keys, text and pinches name no target, so the screen has not been read for them yet.
-        let unread = if resolved_ax_nodes.is_empty() && !presses.is_empty() {
+        // A dangerous key (CALL, HEADSETHOOK) is no press to the gate, yet what it does depends on
+        // the screen, so its approval is of that screen too.
+        let dangerous =
+            || check_dangerous_key_or_messenger_submit(&act_name, req, &effective_fg_pkgs).is_some();
+        let unread = if resolved_ax_nodes.is_empty() && (!presses.is_empty() || dangerous()) {
             Some(match seen {
                 Some(screen) => screen,
                 None => {
@@ -946,7 +950,7 @@ impl AndroidClient {
         let tap_risk_triggered = tap_risk.is_some();
         let unread_reason = tap_risk
             .as_ref()
-            .filter(|risk| risk.label().is_none())
+            .filter(|risk| risk.is_unreadable())
             .map(|risk| risk.matched.clone());
         // Additionally enforce AX container/child scope & Settings toggles when `!effective_confirm`
         if policy_res.is_ok()
@@ -1016,8 +1020,37 @@ impl AndroidClient {
         let asked_nodes = unread
             .as_ref()
             .map_or(&resolved_ax_nodes, |screen| &screen.nodes);
-        let asked_screen = shown(asked_nodes, resolved_target_idx);
-        let asked_screen_digest = crate::approval::approval_screen_digest(&asked_screen);
+        // Where the press lands is part of the screen: the node under the point, or the one a
+        // gesture starts on.
+        let landing = |nodes: &[AxNode], target: Option<usize>| {
+            target.or_else(|| {
+                path.and_then(|path| resolve_node_at_point(nodes, path.from.0, path.from.1).0)
+            })
+        };
+        let asked_screen = shown_at(
+            asked_nodes,
+            resolved_target_idx,
+            landing(asked_nodes, resolved_target_idx),
+            resolved_xy,
+        );
+        let asked_screen_digest = self.approval_broker.screen_digest(&asked_screen);
+        // What the card says is pressed: the words on the screen there, not the caller's.
+        let pressed_name = || {
+            let node = landing(asked_nodes, resolved_target_idx)
+                .and_then(|i| asked_nodes.get(i))
+                .or_else(|| {
+                    presses_focused_control(&act_name, req)
+                        .then(|| asked_nodes.iter().find(|n| n.focused))
+                        .flatten()
+                });
+            let key = req.key.as_deref().or(req.button.as_deref());
+            let mut said = key.map(|k| format!(", key {k}")).unwrap_or_default();
+            if let Some(name) = node.and_then(node_display_label) {
+                let name = crate::approval::masked_screen(&[name.to_string()]).concat();
+                said.push_str(&format!(", pressing \"{name}\""));
+            }
+            said
+        };
         self.approval_broker.remember_last_screen(&asked_screen);
         // A receipt covers the screen it was given for, and no other. Checked before the receipt
         // is consumed, so a mismatch asks again instead of burning it. One minted before a screen
@@ -1032,16 +1065,17 @@ impl AndroidClient {
                     "This approval has no screen. It was given before the screen was recorded, so it cannot be pressed. Ask again for the screen that is up.",
                 ));
             } else if receipt.screen_digest != asked_screen_digest {
+                let now = crate::approval::masked_screen(&asked_screen);
                 let (went, came) = self
                     .approval_broker
                     .shown_for(&receipt.screen_digest)
-                    .map(|approved| crate::approval::screen_change(&approved, &asked_screen))
-                    .unwrap_or_else(|| (Vec::new(), asked_screen.clone()));
-                let changed = format!(
-                    "went: {}; came: {}",
-                    screen_lines(&went),
-                    screen_lines(&came)
-                );
+                    .map(|approved| crate::approval::screen_change(&approved, &now))
+                    .unwrap_or_else(|| (Vec::new(), now.clone()));
+                let changed = if went.is_empty() && came.is_empty() {
+                    "the order of the screen, or a number that is not shown".to_string()
+                } else {
+                    format!("went: {}; came: {}", screen_lines(&went), screen_lines(&came))
+                };
                 // The receipt is not spent. A card for the screen that is up is opened now, so
                 // the next approval is of that screen.
                 let fresh_args = approval_args(req);
@@ -1054,7 +1088,10 @@ impl AndroidClient {
                     &lease_id,
                     &act_name,
                     &fresh_args,
-                    format!("Approve '{act_name}' on the screen that is up now"),
+                    format!(
+                        "Approve '{act_name}' on the screen that is up now{} ({changed})",
+                        pressed_name()
+                    ),
                     None,
                     false,
                     &asked_screen_digest,
@@ -1111,6 +1148,7 @@ impl AndroidClient {
                     } else {
                         format!("Approve risky '{act_name}' on {pkg_display}")
                     };
+                    let summary = summary + &pressed_name();
                     // The card remembers the screen this read judged, so the receipt minted from
                     // it can be held to that screen on the later call that presses.
                     let card = self.approval_broker.find_or_request_approval_for_screen(
@@ -1643,7 +1681,10 @@ impl AndroidClient {
                 .or_else(|| shown_now.risk().cloned());
             let same = first_shown
                 .as_ref()
-                .is_some_and(|first| *first == shown(nodes, resolved_target_idx));
+                .is_some_and(|first| {
+                    let lands = landing(nodes, resolved_target_idx);
+                    *first == shown_at(nodes, resolved_target_idx, lands, resolved_xy)
+                });
 
             // The label gates and the block lists, for what is named there now.
             let mut label = if act_name == "press_button" {
@@ -1717,6 +1758,16 @@ impl AndroidClient {
             }
             if let Some(risk) = &risk {
                 judge_second(risk.clone(), same)?;
+            }
+            // A receipt is of one screen, risky words on the next one or not.
+            let lands = landing(nodes, resolved_target_idx);
+            if req.approval_receipt.is_some()
+                && shown_at(nodes, resolved_target_idx, lands, resolved_xy) != asked_screen
+            {
+                return Err(CoreError::policy(
+                    "APPROVAL_RECEIPT_REQUIRED",
+                    "The screen read again before the press is not the one that was approved. Nothing was pressed: send the action again to get an approval card for this screen.",
+                ));
             }
 
             // The guards against pressing twice count what is pressed now.
