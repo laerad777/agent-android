@@ -1153,6 +1153,22 @@ impl AndroidClient {
             }
         }
 
+        let guard_serial = match req.serial.as_deref() {
+            Some(s) => s.trim().to_string(),
+            None => self.effective_quarantine_serial(None),
+        };
+        let mut guard_screen = super::verified_screen_context(&effective_fg_pkgs);
+        let guard_action = action_kind_from_android_action(&act_name, req, resolved_xy);
+        let is_escape = matches!(
+            guard_action,
+            android_execution_kernel::replay::ActionKind::Home
+                | android_execution_kernel::replay::ActionKind::Back
+        );
+        if (!self.policy.strict_block || is_escape) && !guard_screen.package.trim().is_empty() {
+            guard_screen.package = "com.android.policy_exempt".to_string();
+        }
+        self.fence_device_action_auto(&guard_serial, guard_action, &guard_screen)?;
+
         let exec_res: CoreResult<Value> = match act_name.as_str() {
             "tap" | "double_tap" | "long_press" => {
                 let (x, y) = resolved_xy.ok_or_else(|| {
@@ -2753,6 +2769,103 @@ fn resolve_node_at_point(
         .map(ToString::to_string);
 
     (smallest_idx, label, package)
+}
+
+fn action_kind_from_android_action(
+    act_name: &str,
+    req: &AndroidAction,
+    resolved_xy: Option<(i32, i32)>,
+) -> android_execution_kernel::replay::ActionKind {
+    use android_execution_kernel::replay::ActionKind;
+    match act_name {
+        "tap" | "double_tap" | "long_press" => {
+            if let Some((x, y)) = resolved_xy {
+                ActionKind::Tap { x, y }
+            } else if let Some(ref r) = req.element_ref {
+                ActionKind::TapNode {
+                    node_id: r.clone(),
+                    label: None,
+                }
+            } else if req.selector.is_some() {
+                ActionKind::TapNode {
+                    node_id: "selector".to_string(),
+                    label: None,
+                }
+            } else {
+                ActionKind::Tap { x: -1, y: -1 }
+            }
+        }
+        "swipe" | "drag" | "pinch" | "set_slider" => {
+            let x1 = req.x.unwrap_or(0.0).round() as i32;
+            let y1 = req.y.unwrap_or(0.0).round() as i32;
+            let x2 = req.x2.unwrap_or(f64::from(x1)).round() as i32;
+            let y2 = req.y2.unwrap_or(f64::from(y1)).round() as i32;
+            let duration_ms = (req.duration.unwrap_or(0.25) * 1000.0).round().max(0.0) as u32;
+            ActionKind::Swipe {
+                from: (x1, y1),
+                to: (x2, y2),
+                duration_ms,
+            }
+        }
+        "scroll" => ActionKind::Scroll {
+            dx: req.dx.unwrap_or(0),
+            dy: req.dy.unwrap_or(0),
+        },
+        "fill" | "type_text" => {
+            let raw = req.text.as_deref().unwrap_or("");
+            let text_meta = if raw.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "meta:{:016x}:len={}",
+                    super::fnv64_meta(raw.as_bytes()),
+                    raw.chars().count()
+                )
+            };
+            ActionKind::TextInput {
+                field: req.element_ref.clone(),
+                text: text_meta,
+            }
+        }
+        "press_button" => {
+            let btn = req
+                .button
+                .as_deref()
+                .or(req.key.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match btn.as_str() {
+                "home" => ActionKind::Home,
+                "back" => ActionKind::Back,
+                _ => ActionKind::KeyPress { key: btn },
+            }
+        }
+        "press_key" | "uhid_key" => ActionKind::KeyPress {
+            key: req
+                .key
+                .as_deref()
+                .or(req.button.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        },
+        "uhid_mouse" => ActionKind::Scroll {
+            dx: req.dx.unwrap_or(0),
+            dy: req.dy.unwrap_or(0),
+        },
+        "multi_touch" => ActionKind::Tap { x: 0, y: 0 },
+        "launch_app" => ActionKind::OpenApp {
+            package: req.package.clone().unwrap_or_default(),
+        },
+        "back" => ActionKind::Back,
+        "home" => ActionKind::Home,
+        "rotate" | "vdisplay" | "display_power" | "terminate_app" | "push_file" | "dnd"
+        | "open_notifications" => ActionKind::KeyPress {
+            key: format!("sys:{act_name}"),
+        },
+        _ => ActionKind::KeyPress { key: String::new() },
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,14 @@
+[package]
+name = "agent-android-adb-mux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+publish = false
+description = "Zero-external-dependency ADB multiplexer: fair priority scheduling, atomic PID leases with stale reclamation, per-device health breaker, and redacted JSONL audit."
+
+[dependencies]
+android-core-platform.workspace = true
+
+[lints]
+workspace = true

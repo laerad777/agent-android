@@ -1,0 +1,14 @@
+[package]
+name = "android-execution-kernel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+publish = false
+description = "Zero-external-dependency execution safety: exact-won purchase gate, buyer policy, idempotency ledger, UI triage, action replay guard, and loop breaker."
+
+[dependencies]
+android-core-platform.workspace = true
+
+[lints]
+workspace = true

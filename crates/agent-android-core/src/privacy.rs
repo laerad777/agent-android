@@ -720,7 +720,7 @@ fn encode_base36_5(mut n: u32) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
-/// Apply canonical `android_ilux_cutover::redaction::redact` as a complementary scrub pass
+/// Apply canonical `android_core_platform::redaction::Redactor` as a complementary scrub pass
 /// while preserving negative-cue-suppressed order/tracking numbers (e.g. `주문번호 4532015112830366`).
 fn apply_canonical_ilux_redaction(input: &str) -> String {
     let mut protected: Vec<(usize, usize, String)> = Vec::new();
@@ -729,8 +729,9 @@ fn apply_canonical_ilux_redaction(input: &str) -> String {
             protected.push((m.start(), m.end(), m.as_str().to_string()));
         }
     }
+    let redactor = android_core_platform::redaction::Redactor::new();
     if protected.is_empty() {
-        return android_ilux_cutover::redaction::redact(input).into_owned();
+        return redactor.redact(input);
     }
     let mut masked_in = String::with_capacity(input.len());
     let mut last = 0usize;
@@ -746,7 +747,7 @@ fn apply_canonical_ilux_redaction(input: &str) -> String {
         last = end;
     }
     masked_in.push_str(&input[last..]);
-    let mut scrubbed = android_ilux_cutover::redaction::redact(&masked_in).into_owned();
+    let mut scrubbed = redactor.redact(&masked_in);
     for (tok, orig) in tokens {
         scrubbed = scrubbed.replace(&tok, &orig);
     }
