@@ -173,7 +173,10 @@ async fn independent_masks_cover_the_persisted_card_and_screen() {
             continue;
         }
         let forbidden: Vec<_> = forbidden.split('/').collect();
-        for (which, surface) in [("persisted file", persisted), ("card error", error.to_json_envelope().to_string()), ("card summary", card.summary), ("mask", plain)] {
+        // Opaque card IDs/digests and numeric expiry timestamps can coincidentally
+        // contain a short synthetic code. Inspect only the human-facing error text.
+        let human_error = error.to_string().replace(&card.card_id, "<card>");
+        for (which, surface) in [("persisted file", persisted), ("card error", human_error), ("card summary", card.summary), ("mask", plain)] {
             if forbidden.iter().any(|token| surface.contains(token)) { failures.push(format!("{case}: exposed in {which}")); }
         }
         assert_eq!(device.presses(), 0, "{case}");
