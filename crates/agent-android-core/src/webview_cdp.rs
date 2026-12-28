@@ -453,7 +453,7 @@ fn normalize_cdp_role(raw_role: &str) -> String {
         "menuitem" | "menuitemcheckbox" | "menuitemradio" => "menuitem".into(),
         "heading" => "heading".into(),
         "image" | "img" => "image".into(),
-        "statictext" | "inlineTextBox" | "inlinetextbox" | "paragraph" => "text".into(),
+        "statictext" | "inlinetextbox" | "paragraph" => "text".into(),
         other if !other.is_empty() => other.to_string(),
         _ => "element".into(),
     }
@@ -935,6 +935,26 @@ Num       RefCount Protocol Flags    Type St Inode Path
                 viewport_offset: (0, 0),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn chrome_inline_text_boxes_are_extracted_as_text() {
+        let policy = WebViewCdpPolicy::default();
+        let ctx = WebViewCdpContext {
+            package: "com.example.reader".into(),
+            url: "https://example.com/article".into(),
+            flag_secure: false,
+            viewport_offset: (0, 0),
+        };
+        // Blink's Accessibility agent emits the internal role name (no `k` enum prefix).
+        let nodes = r#"{"result":{"nodes":[{"nodeId":"8","ignored":false,
+            "role":{"type":"internalRole","value":"InlineTextBox"},
+            "name":{"type":"computedString","value":"Article summary"},
+            "bounds":{"x":20,"y":40,"width":200,"height":18}}]}}"#;
+        let elements = extract_cdp_ax_elements(nodes, &policy, &ctx).unwrap();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].role, "text");
+        assert!(!elements[0].clickable);
     }
 
     #[test]
