@@ -688,7 +688,7 @@ fn shown_at_on_display(
         }
     };
     let is_bar = |n: &AxNode| geometry.is_some_and(|g| is_passive_system_bar(n, g));
-    let label = named.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
+    let label = named.and_then(|i| nodes.get(i)).filter(|n| !n.password).map(|n| n.label.clone());
     let texts = nodes.iter().enumerate().filter_map(|(i, n)| {
         let here = target == Some(i);
         if !here && !point.is_some_and(|(x, y)| point_in_ax_bounds(x, y, n.bounds)) && is_bar(n) {
@@ -735,18 +735,15 @@ fn shown_at_on_display(
         if here && n.text.is_empty() && n.content_desc.is_empty() && !n.resource_id.is_empty() {
             state.push(n.resource_id.clone());
         }
+        if n.password {
+            state.push("password field".to_string());
+        }
         let shown_text = if n.text.trim().is_empty() {
             &n.hint
         } else {
             &n.text
         };
-        let said = steady(
-            shown_text,
-            &n.content_desc,
-            n.masked_identity,
-            n,
-            here || over,
-        );
+        let said = steady(shown_text, &n.content_desc, n.masked_identity, n, here || over);
         for (kind, text) in [
             ("state", &n.state_desc),
             ("error", &n.error),
@@ -821,9 +818,10 @@ pub(super) fn shown_for_press(
         .filter(|n| n.is_ime)
         .map(|n| {
             let said = n.text.trim();
+            let desc = n.content_desc.trim();
+            let state = if n.password { "password field" } else { "" };
             format!(
-                "{said}\u{1f}{}\u{1f}0\u{1f}{}\u{1f}keyboard|{}x{}@{},{}",
-                n.content_desc.trim(),
+                "{said}\u{1f}{desc}\u{1f}0\u{1f}{}\u{1f}{state}\u{1f}keyboard|{}x{}@{},{}",
                 n.package,
                 n.bounds.width,
                 n.bounds.height,

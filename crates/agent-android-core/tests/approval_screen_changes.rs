@@ -522,7 +522,7 @@ async fn codes_never_reach_refusals_cards_or_disk_but_amounts_and_dates_do() {
         text("인증번호를 입력하세요", 200)
             + &text(code, 350)
             + &text(total, 500)
-            + &text("20261225", 660)
+            + &text("Date: 20261225", 660)
             + &node(
                 "Button",
                 &format!(r#"text="송금 {code}" clickable="true""#),
@@ -627,7 +627,7 @@ fn loading_legacy_whole_screen_removes_it_and_keeps_human_readable_values() {
     for keep in [
         "2026-12-25",
         "2026.12.25",
-        "20261225",
+        "Date: 20261225",
         "2026년 12월 25일",
         "12:30",
         "금액 500000",

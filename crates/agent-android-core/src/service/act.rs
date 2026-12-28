@@ -29,7 +29,7 @@ use crate::policy::{
     screen_content, sensitive_packages_by_area,
 };
 use crate::press_gate::{self, PressAt, Resolved, ScreenPress, mouse_buttons};
-use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes, redact_text};
+use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
 use crate::secrets::{
     SecretAccessScope, ZeroizingSecret, alias_packages_env_name, validate_secret_alias,
@@ -47,32 +47,21 @@ type PinnedRef<'a> = (
 );
 
 impl AndroidClient {
-    /// What `req` is aimed at, named for whoever finds it unfinished. Never what it types.
+    /// Describe unfinished work without copying a selector, label or observed credential to disk.
     fn aimed_at(&self, req: &AndroidAction) -> String {
-        let named =
-            |name: &str| quoted(&redact_text(name, false, RedactionMode::Irreversible, None).0);
-        if let Some(element_ref) = req.element_ref.as_deref() {
-            let (base_ref, _) = parse_generation_pinned_ref(element_ref);
-            let observed = self.last_obs.lock().unwrap_or_else(|e| e.into_inner());
-            let label = observed
-                .iter()
-                .flat_map(|o| &o.elements)
-                .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
-                .map(|e| named(&e.label));
-            return format!("{element_ref} {}", label.unwrap_or_default());
+        if req.element_ref.is_some() {
+            return "an element reference".into();
         }
-        if let Some(selector) = &req.selector {
-            let text = selector.as_str().map(str::to_string);
-            let text = text.unwrap_or_else(|| selector.to_string());
-            return format!("selector {}", named(&text));
+        if req.selector.is_some() {
+            return "an accessibility selector".into();
         }
-        if let Some(label) = &req.label {
-            return named(label);
+        if req.label.is_some() {
+            return "an accessibility label".into();
         }
         match (req.x, req.y, &req.key, &req.button, &req.package) {
             (Some(x), Some(y), ..) => format!("point ({x}, {y})"),
-            (_, _, Some(key), ..) => format!("key {key}"),
-            (_, _, _, Some(button), _) => format!("button {button}"),
+            (_, _, Some(key), ..) => resolve_key_spec(key).map_or_else(|_| "a key".into(), |k| format!("key {}", k.canonical)),
+            (_, _, _, Some(_), _) => "a hardware button".into(),
             (.., Some(package)) => package.clone(),
             _ => "the current screen".to_string(),
         }
@@ -1127,6 +1116,8 @@ impl AndroidClient {
         let is_code_screen = crate::approval::screen_has_code_cue(&asked_screen);
         // What the card says is pressed: the words on the screen there, not the caller's.
         let pressed_name = || {
+            // Screen context can identify a value as a credential even when the node
+            // itself has no password flag (e.g. an OTP duplicated on a button).
             let node = landing(asked_nodes, resolved_target_idx)
                 .and_then(|i| asked_nodes.get(i))
                 .or_else(|| {
@@ -1135,9 +1126,14 @@ impl AndroidClient {
                         .flatten()
                 });
             let key = req.key.as_deref().or(req.button.as_deref());
-            let mut said = key.map(|k| format!(", key {k}")).unwrap_or_default();
-            if let Some(name) = node.and_then(node_display_label) {
-                let name = crate::approval::mask_approval_text(name, is_code_screen);
+            let mut said = key.and_then(|k| resolve_key_spec(k).ok())
+                .map(|k| format!(", key {}", k.canonical)).unwrap_or_default();
+            if let Some(name) = node.filter(|n| !n.password).and_then(node_display_label) {
+                let name = if is_code_screen && crate::approval::label_may_repeat_credential(name, &asked_screen) {
+                    "****".to_string()
+                } else {
+                    crate::approval::mask_approval_text(name, is_code_screen)
+                };
                 said.push_str(&format!(", pressing \"{name}\""));
             }
             said
@@ -1256,7 +1252,11 @@ impl AndroidClient {
                         expected_pkg
                     };
                     let summary = if let Some(matched) = &risk_assessment.matched {
-                        let matched = crate::approval::mask_approval_text(matched, is_code_screen);
+                        let matched = if crate::approval::label_may_repeat_credential(matched, &asked_screen) {
+                            "****".to_string()
+                        } else {
+                            crate::approval::mask_approval_text(matched, is_code_screen)
+                        };
                         format!("Approve '{act_name}' ({matched}) on {pkg_display}")
                     } else if let Some(ref reason) = unread_reason {
                         format!(
@@ -1433,13 +1433,12 @@ impl AndroidClient {
             Err(CoreError::policy_with_details(
                 code,
                 format!(
-                    "Action '{act_name}' was not sent: the screen read again before the press is risky ({}: {:?}). {next}",
-                    risk.kind, risk.matched
+                    "Action '{act_name}' was not sent: the screen read again before the press is risky ({}). {next}",
+                    risk.kind
                 ),
                 json!({
                     "approval_mode": self.policy.approval_mode.as_str(),
                     "risk_kind": risk.kind,
-                    "matched": risk.matched,
                     "package": risk.package,
                 }),
             ))

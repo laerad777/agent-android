@@ -2719,8 +2719,8 @@ fn code_cue() -> &'static regex::Regex {
             r"(?i)(?:인증\s*(?:번호|코드)|보안\s*(?:번호|코드)|확인\s*코드|",
             r"본인\s*확인\s*(?:번호|코드)|승인\s*(?:번호|코드)|비밀\s*번호|",
             r"(?:일\s*회용|일\s*회\s*사용)\s*(?:번호|비밀번호|코드)|",
-            r"(?-u:\b)(?:otp|one[- ]time (?:code|password|pin)|passcode|pin|cvv|cvc|",
-            r"(?:verification|security|authentication|auth|confirmation|2fa|mfa|login|access)\s+code)(?-u:\b))",
+            r"(?-u:\b)(?:otp|one[- ]time (?:code|password|pin)|password|passcode|pin|cvv|cvc|",
+            r"(?:verification|security|authentication|auth|approval|confirmation|backup|recovery|2fa|mfa|login|access)\s+code)(?-u:\b))",
         ))
         .unwrap()
     });
@@ -2743,11 +2743,26 @@ fn visible_fields(line: &str) -> impl Iterator<Item = &str> {
         .filter_map(|(i, text)| matches!(i, 0 | 1 | 4).then_some(text))
 }
 
-fn short_security_code(text: &str) -> bool {
-    static CUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?-u:\b)(?:security\s+code|cvv|cvc)(?-u:\b)").unwrap()
-    });
-    CUE.is_match(text)
+/// A value may be alphabetic or contain punctuation. A label followed by a delimiter
+/// is much stronger evidence than the same word occurring in a sentence.
+fn assigned_credential(text: &str) -> Option<&str> {
+    let tail = code_cue().find(text)?.end();
+    let value = text[tail..].trim_start().strip_prefix([':', '：', '='])?.trim_start();
+    (!value.is_empty()).then_some(value)
+}
+
+fn password_label(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "password" | "new password" | "password field" | "비밀번호" | "비밀 번호")
+}
+
+fn standalone_code(text: &str) -> bool {
+    let text = text.trim();
+    let digits = decimal_count(text);
+    let letters = text.chars().filter(|c| c.is_ascii_uppercase()).count();
+    digits >= 1 && letters >= 1 && digits + letters >= 4 && text.chars().all(|c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'
+    }) && !text.ends_with("GB")
 }
 
 fn decimal_count(text: &str) -> usize {
@@ -2764,58 +2779,50 @@ fn decimal_matches(text: &str) -> regex::Matches<'static, '_> {
 /// a label and neighbouring digit boxes are handled together, including non-editable boxes.
 pub fn masked_screen(lines: &[String]) -> Vec<String> {
     let code_screen = screen_has_code_cue(lines);
-    let three_digit_security = code_screen
-        && lines
-            .iter()
-            .any(|line| visible_fields(line).any(short_security_code));
-    // Adjacent numeric-only nodes can be a split field even if each is too short to be a code.
-    // Treat consecutive boxes as a group, not isolated counts with descriptive words.
+    let mut password_value_next = false;
+    // Numeric-only nodes can be a split field even with a label between boxes.
+    // Do not classify counts with descriptive words as digit boxes.
     let short_box = |line: &str| {
-        visible_fields(line)
-            .find(|field| !field.trim().is_empty())
-            .map_or(0, |field| {
-                let field = field.trim();
-                let count = decimal_count(field);
-                if (1..=3).contains(&count) && field.chars().count() == count {
-                    count
-                } else {
-                    0
-                }
-            })
+        visible_fields(line).any(|field| {
+            let field = field.trim();
+            let count = field.chars().count();
+            (1..=3).contains(&count) && count == decimal_count(field)
+        })
     };
-    let mut boxes_remaining = 0;
+    let split_boxes = code_screen && lines.iter().filter(|line| short_box(line)).take(2).count() > 1;
     lines
         .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let digit_box = code_screen
-                && if boxes_remaining != 0 {
-                    boxes_remaining -= 1;
-                    true
-                } else if short_box(line) != 0 {
-                    let mut digits = 0;
-                    let count = lines[index..]
-                        .iter()
-                        .map(|line| short_box(line))
-                        .take_while(|&count| count != 0)
-                        .inspect(|&count| digits += count)
-                        .count();
-                    if count > 1 && digits >= 4 {
-                        boxes_remaining = count - 1;
-                        true
-                    } else {
-                        three_digit_security && short_box(line) == 3
-                    }
-                } else {
-                    false
-                };
+        .map(|line| {
             let visible = drop_comparison_tag(line);
+            let fields = || visible_fields(visible);
+            let structural = visible.split('\u{1f}').nth(4).is_some_and(|state| {
+                state.split(" state:").next().is_some_and(|flags| flags.contains("password field"))
+            });
+            let password_label_here = fields().any(password_label);
+            let password_value = !password_label_here && password_value_next && fields().any(|s| !s.trim().is_empty());
+            if password_label_here || password_value {
+                password_value_next = password_label_here;
+            }
+            let digit_box = code_screen && (split_boxes || fields().any(|field| {
+                let field = field.trim();
+                field.chars().count() == 3 && decimal_count(field) == 3
+            }));
             let mut safe = visible
                 .split('\u{1f}')
                 .enumerate()
                 .map(|(i, text)| {
+                    if structural && matches!(i, 0 | 1 | 4) && !text.trim().is_empty() {
+                        return "****".to_string();
+                    }
                     if matches!(i, 0 | 1 | 4) {
-                        mask_approval_text_inner(text, code_screen, digit_box)
+                        let masked = mask_approval_text_inner(text, code_screen, digit_box);
+                        if password_value && masked == text && !text.trim().is_empty()
+                            && !is_explicit_quantity(text)
+                        {
+                            "****".to_string()
+                        } else {
+                            masked
+                        }
                     } else {
                         text.to_string()
                     }
@@ -2828,6 +2835,26 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn is_explicit_quantity(text: &str) -> bool {
+    static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:수량|qty|quantity)\s*:?\s*\d+\s*(?:개|items?)?$").unwrap()
+    });
+    QUANTITY.is_match(text.trim())
+}
+
+pub(crate) fn label_may_repeat_credential(label: &str, lines: &[String]) -> bool {
+    let mut after_password_label = false;
+    for line in lines {
+        for field in visible_fields(line).map(str::trim).filter(|s| !s.is_empty()) {
+            if after_password_label && !password_label(field) && label.contains(field) {
+                return true;
+            }
+            after_password_label = password_label(field);
+        }
+    }
+    false
+}
+
 pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
     let trimmed = text.trim();
     let digits = decimal_count(trimmed);
@@ -2836,6 +2863,21 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
 }
 
 fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool) -> String {
+    if let Some(value) = assigned_credential(text) {
+        return format!("{}****", &text[..text.len() - value.len()]);
+    }
+    if code_screen && standalone_code(text) {
+        return "****".to_string();
+    }
+    // Only join comma/slash groups if no currency/amount context identifies these
+    // digits as an amount. Do not run the normal mask on a code one group at a time.
+    let text_trimmed = text.trim();
+    let digits = decimal_count(text_trimmed);
+    if code_screen && text_trimmed.contains([',', '/']) && digits >= 4
+        && text_trimmed.chars().filter(|c| !c.is_whitespace() && !",/".contains(*c)).count() == digits
+    {
+        return "****".to_string();
+    }
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\p{Nd}(?:[\p{Zs}\t.\-‐‑–－\u{200B}-\u{200D}\u{2060}]*\p{Nd})*").unwrap()
     });
@@ -2909,12 +2951,14 @@ fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool) -> S
                     .trim_end_matches(':')
                     .ends_with(|c: char| c.is_ascii_digit()))
             && digits <= 2;
-        if (amount || date || date_unit || time) && !explicit_code {
+        let bare_compact_date = code_screen && date_part == text.trim()
+            && date_part.len() == 8 && date_part.bytes().all(|b| b.is_ascii_digit());
+        if (amount || date && !bare_compact_date || date_unit || time) && !explicit_code {
             return number.to_string();
         }
         if digit_box && digits <= 3
             || explicit_code && digits >= 3
-            || code_screen && (4..=8).contains(&digits)
+            || code_screen && digits >= 4
         {
             return "****".to_string();
         }

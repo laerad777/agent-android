@@ -129,7 +129,8 @@ fn a_press_whose_answer_was_lost_is_named() {
 }
 
 fn assert_names_the_press(refusal: &str) {
-    for said in ["SESSION_TAINTED", "`tap`", "selector 'Place order'"] {
+    for said in ["SESSION_TAINTED", "`tap`", "an accessibility selector"] {
         assert!(refusal.contains(said), "{said}: {refusal}");
     }
+    assert!(!refusal.contains("Place order"), "selector value reached the journal: {refusal}");
 }
