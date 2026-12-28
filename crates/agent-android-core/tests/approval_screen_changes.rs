@@ -448,6 +448,34 @@ async fn black_content_with_visible_system_bars_is_not_approvable() {
 }
 
 #[tokio::test]
+async fn an_unidentified_pixel_header_is_part_of_the_approved_screen() {
+    let device = Device::new();
+    let frame = |changed: bool| {
+        let mut picture = image::RgbaImage::from_pixel(270, 600, image::Rgba([228, 229, 231, 255]));
+        for (_, y, pixel) in picture.enumerate_pixels_mut() {
+            if y < 22 {
+                *pixel = image::Rgba([88, 104, 121, 255]);
+            }
+        }
+        if changed {
+            picture.put_pixel(210, 10, image::Rgba([10, 20, 30, 255]));
+        }
+        png(picture)
+    };
+    let show = |changed| {
+        let mut state = device.backend.state.lock().unwrap();
+        state.mock_ax_fail = true;
+        state.mock_png_override = Some(frame(changed));
+    };
+    let action = json!({"action": "tap", "x": 540, "y": 950});
+    show(false);
+    let approval = device.approve(&device.ask(&action).await);
+    show(true);
+    assert_eq!(device.act(&action, Some(&approval)).await.unwrap_err()["error"], "APPROVAL_RECEIPT_REQUIRED");
+    assert_eq!(device.presses(), 0);
+}
+
+#[tokio::test]
 async fn a_pixel_only_vertical_stroke_is_not_assumed_to_be_a_caret() {
     let value = json!({"action": "tap", "x": 540, "y": 950});
     let frame = |caret: bool, content_x: u32| {

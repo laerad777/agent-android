@@ -3864,9 +3864,8 @@ pub(super) struct PressScreen {
 
 pub(super) const SILENT_WEB_PAGE: &str = "the web page there exposes no content";
 
-/// Check the app area for a protected black capture, then bind its pixels. When AX does not
-/// identify the system bars, infer a band only when an edge strip is visually separated from
-/// the content. Do not discard the edges of an ordinary full-bleed app screenshot.
+/// Check the app area for a protected black capture, then bind its pixels. Only AX identifies
+/// strips that can be excluded from the binding; an inferred strip is for black detection only.
 fn screenshot_hash_without_system_bars(
     png: &[u8],
     nodes: &[AxNode],
@@ -3904,8 +3903,15 @@ fn screenshot_hash_without_system_bars(
             })
             .unwrap_or(0)
     };
-    let top = top.unwrap_or_else(|| strip(to_px(48.0 * dpi), false));
-    let bottom = bottom.unwrap_or_else(|| h - strip(to_px(64.0 * dpi), true));
+    // A uniform edge strip is evidence for black-capture detection only. Without an
+    // identified System UI window, a full-width app header can look exactly the same.
+    let bright_top = top.unwrap_or_else(|| strip(to_px(48.0 * dpi), false));
+    let bright_bottom = bottom.unwrap_or_else(|| h - strip(to_px(64.0 * dpi), true));
+    if bright_top >= bright_bottom {
+        return None;
+    }
+    let top = top.unwrap_or(0);
+    let bottom = bottom.unwrap_or(h);
     if top >= bottom {
         return None;
     }
@@ -3923,29 +3929,24 @@ fn screenshot_hash_without_system_bars(
     });
     // An isolated vertical stroke can be a caret, a character or part of a drawn value.
     // A screenshot alone cannot distinguish them, so bind all pixels in the app area.
-    let app = image::imageops::crop_imm(&rgba, 0, top, w, bottom - top).to_image();
-    let lit = app
-        .pixels()
+    let stride = w as usize * 4;
+    let lit = rgba.as_raw()[bright_top as usize * stride..bright_bottom as usize * stride]
+        .as_chunks::<4>().0.iter()
         .filter(|p| {
             p[3] != 0
                 && (299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])) >= 8000
         })
         .count();
-    if lit * 100 <= app.width() as usize * app.height() as usize * 2 {
+    if lit * 100 <= w as usize * (bright_bottom - bright_top) as usize * 2 {
         return None;
     }
     let mut hasher = Sha256::new();
     for dim in [w, h, top, bottom] {
         hasher.update(dim.to_be_bytes());
     }
-    let stride = w as usize * 4;
-    if top_clickable {
-        hasher.update(&rgba.as_raw()[..top as usize * stride]);
-    }
-    hasher.update(app.as_raw());
-    if bottom_clickable {
-        hasher.update(&rgba.as_raw()[bottom as usize * stride..]);
-    }
+    let first = if top_clickable { 0 } else { top };
+    let last = if bottom_clickable { h } else { bottom };
+    hasher.update(&rgba.as_raw()[first as usize * stride..last as usize * stride]);
     Some(format!("{:x}", hasher.finalize()))
 }
 
