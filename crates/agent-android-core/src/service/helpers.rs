@@ -512,15 +512,86 @@ pub(super) fn shown_at(
     target: Option<usize>,
     point: Option<(i32, i32)>,
 ) -> Vec<String> {
-    shown_at_with_height(nodes, named, target, point, None)
+    shown_at_on_display(nodes, named, target, point, None)
 }
 
-fn shown_at_with_height(
+/// Only identified, passive system chrome can be ignored. `window_bounds`, when it
+/// describes an edge strip on this display, is the measured bar extent. Some dump
+/// transports expose no window bounds; allow known chrome within a conservative
+/// density-scaled edge band in that case. Never infer a bar from its height alone.
+pub(super) fn is_passive_system_bar(n: &AxNode, g: ScreenGeometry) -> bool {
+    if n.package != "com.android.systemui"
+        || n.clickable
+        || n.long_clickable
+        || n.focused
+        || n.checkable
+        || n.scrollable
+        || n.is_ime
+        || n.bounds.width <= 0
+        || n.bounds.height <= 0
+    {
+        return false;
+    }
+    let Some(id) = n.resource_id.strip_prefix("com.android.systemui:id/") else {
+        return false;
+    };
+    let (w, h) = (g.width as i32, g.height as i32);
+    let dp = |value: i32| (f64::from(value) * f64::from(g.density_dpi) / 160.0).round() as i32;
+    let b = n.bounds;
+    let contains = |a: AxBounds| a.x <= b.x && a.y <= b.y && a.x2() >= b.x2() && a.y2() >= b.y2();
+    let on_display = b.x >= 0 && b.y >= 0 && b.x2() <= w && b.y2() <= h;
+    if !on_display {
+        return false;
+    }
+    let window = n
+        .window_bounds
+        .filter(|a| a.width > 0 && a.height > 0 && a.width <= w && a.height <= h && contains(*a));
+    let at_top = || {
+        n.window_bounds.map_or_else(
+            || b.y2() <= dp(48).min(h / 4),
+            |_| window.is_some_and(|a| a.y == 0 && a.width >= w / 2 && a.height < h / 4),
+        )
+    };
+    match id {
+        "battery" => {
+            n.text
+                .trim()
+                .strip_suffix('%')
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|v| v <= 100)
+                && at_top()
+        }
+        "clock" | "status_bar_clock" => {
+            // A clock description may include the date, but a notice/action is not a clock.
+            static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?i)^(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?$")
+                    .unwrap()
+            });
+            (n.class_name == "android.widget.TextView"
+                || n.class_name == "com.android.systemui.statusbar.policy.Clock")
+                && CLOCK.is_match(n.text.trim())
+                && at_top()
+        }
+        "navigation_bar" | "navigation_bar_frame" | "navigation_handle" | "home_handle" => {
+            // A passive gesture handle can also be on a side in landscape.
+            n.text.trim().is_empty()
+                && n.content_desc.trim().is_empty()
+                && (window.is_some_and(|a| {
+                    (a.y2() == h && a.width >= w / 2 && a.height < h / 4)
+                        || ((a.x == 0 || a.x2() == w) && a.height >= h / 2 && a.width < w / 4)
+                }) || b.y >= h - dp(64).min(h / 4)
+                    || (w > h && (b.x2() <= dp(64).min(w / 4) || b.x >= w - dp(64).min(w / 4))))
+        }
+        _ => false,
+    }
+}
+
+fn shown_at_on_display(
     nodes: &[AxNode],
     named: Option<usize>,
     target: Option<usize>,
     point: Option<(i32, i32)>,
-    screen_height: Option<i32>,
+    geometry: Option<ScreenGeometry>,
 ) -> Vec<String> {
     let steady = |text: &str, desc: &str, hidden: u64| {
         let text = kept_with(&SHOWN_TICKING_RE, text);
@@ -532,27 +603,17 @@ fn shown_at_with_height(
             Some((text, desc, hidden))
         }
     };
-    let screen_bottom = screen_height
-        .filter(|&h| h > 0)
-        .unwrap_or_else(|| nodes.iter().map(|n| n.bounds.y2()).max().unwrap_or(0))
-        .max(1);
-    // Only the two system bars at the very edges are "the system bars"; a system dialog or banner
-    // further in is part of the screen.
-    let bar_limit = (f64::from(screen_bottom) * 0.065).round() as i32;
-    let is_bar = |n: &AxNode| {
-        n.package == "com.android.systemui"
-            && (n.bounds.y2() <= bar_limit || n.bounds.y >= screen_bottom - bar_limit)
-    };
+    let is_bar = |n: &AxNode| geometry.is_some_and(|g| is_passive_system_bar(n, g));
     // The target's name is kept whole: a time on the button itself tells one slot from another.
     // A time on the button itself tells one slot from another; only what ticks is left out.
     let label = named
         .and_then(|i| nodes.get(i))
         .map(|n| kept_with(&SHOWN_TICKING_RE, &n.label));
     let texts = nodes.iter().enumerate().filter_map(|(i, n)| {
-        if is_bar(n) {
+        let here = target == Some(i);
+        if !here && !point.is_some_and(|(x, y)| point_in_ax_bounds(x, y, n.bounds)) && is_bar(n) {
             return None;
         }
-        let here = target == Some(i);
         // A window on top of the press point, scrollable/clickable or the system's own, counts even
         // when it has no words. A system window that is not one of the two bars counts wherever it
         // is: a dialog on top can take a key or focus too.
@@ -639,10 +700,16 @@ pub(super) fn shown_for_press(
     point: Option<(i32, i32)>,
     foreground: &[String],
     ime: Option<AxBounds>,
-    screen_height: Option<i32>,
+    geometry: Option<ScreenGeometry>,
     display_id: Option<u32>,
 ) -> Vec<String> {
-    let mut lines = shown_at_with_height(nodes, named, target, point, screen_height);
+    let mut lines = shown_at_on_display(nodes, named, target, point, geometry);
+    if let Some(g) = geometry {
+        lines.push(format!(
+            "\u{1f}\u{1f}0\u{1f}\u{1f}display {}x{} dpi={} rotation={}",
+            g.width, g.height, g.density_dpi, g.rotation
+        ));
+    }
     if let Some(b) = ime {
         // Where the soft keyboard is, when it is not the action's own dismissal.
         lines.push(format!(

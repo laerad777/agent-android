@@ -1,0 +1,304 @@
+//! Follow-up checks on the second integration branch: display-dependent system bars, ticks inside
+//! words, an all-black picture with drawn bars, spaced or boxed codes, and readable amounts/dates.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_android_core::policy::ApprovalPolicyMode;
+use agent_android_core::{
+    AndroidAction, AndroidClient, ApprovalDecisionKind, ApprovalReceipt, MockAndroidBackend,
+    ObserveOptions,
+};
+use agent_android_protocol::ScreenGeometry;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const APP: &str = "com.example.shop";
+const W: [i32; 4] = [40, 900, 1040, 1000];
+
+fn node_of(package: &str, class: &str, attrs: &str, [x1, y1, x2, y2]: [i32; 4]) -> String {
+    format!(
+        r#"<node class="android.widget.{class}" package="{package}" enabled="true" {attrs} bounds="[{x1},{y1}][{x2},{y2}]" />"#
+    )
+}
+
+fn node(class: &str, attrs: &str, bounds: [i32; 4]) -> String {
+    node_of(APP, class, attrs, bounds)
+}
+
+fn text(label: &str, y: i32) -> String {
+    node(
+        "TextView",
+        &format!(r#"text="{label}""#),
+        [40, y, 640, y + 80],
+    )
+}
+
+fn screen(extra: &str) -> String {
+    extra.to_string()
+        + &text("받는 분 김민수", 300)
+        + &text("₩50,000", 500)
+        + &node("Button", r#"text="송금" clickable="true""#, W)
+}
+
+fn system_ui(class: &str, attrs: &str, bounds: [i32; 4]) -> String {
+    node_of("com.android.systemui", class, attrs, bounds)
+}
+
+struct Device {
+    client: AndroidClient,
+    backend: Arc<MockAndroidBackend>,
+    _runtime: TempDir,
+}
+
+impl Device {
+    fn new() -> Self {
+        let runtime = TempDir::new().unwrap();
+        let backend = Arc::new(MockAndroidBackend::new());
+        backend.state.lock().unwrap().foreground_package = APP.into();
+        let client = AndroidClient::with_backend(
+            backend.clone(),
+            Some("REVIEW-INT-2-FOLLOWUP".into()),
+            true,
+            false,
+            false,
+            None,
+            runtime.path().to_path_buf(),
+        )
+        .with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+        Self {
+            client,
+            backend,
+            _runtime: runtime,
+        }
+    }
+
+    fn show(&self, nodes: &str) {
+        self.backend.state.lock().unwrap().custom_ax_xml =
+            Some(format!(r#"<hierarchy rotation="0">{nodes}</hierarchy>"#));
+    }
+
+    fn presses(&self) -> usize {
+        self.backend
+            .state
+            .lock()
+            .unwrap()
+            .action_log
+            .iter()
+            .filter(|sent| sent["action"] != "collapse_statusbar" && sent["keycode"] != 111)
+            .count()
+    }
+
+    async fn act(&self, value: &Value, receipt: Option<&ApprovalReceipt>) -> Result<(), Value> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut value = value.clone();
+        value["session_key"] = json!("sess");
+        if let Some(r) = receipt {
+            value["approval_receipt"] = serde_json::to_value(r).unwrap();
+        }
+        let action: AndroidAction = serde_json::from_value(value).unwrap();
+        self.client
+            .act(&action)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_json_envelope())
+    }
+
+    async fn ask(&self, value: &Value) -> String {
+        let r = self.act(value, None).await.unwrap_err();
+        r["details"]["card_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no card: {r}"))
+            .to_string()
+    }
+
+    fn approve(&self, card: &str) -> ApprovalReceipt {
+        let b = self.client.approval_broker();
+        b.decide(card, ApprovalDecisionKind::AllowOnce, "operator", None)
+            .unwrap();
+        b.issue_receipt_for_card(card, APP, 0).unwrap()
+    }
+
+    async fn swapped(&self, value: &Value, a: &str, b: &str) -> Result<(), Value> {
+        self.show(a);
+        let receipt = self.approve(&self.ask(value).await);
+        self.show(b);
+        self.act(value, Some(&receipt)).await
+    }
+}
+
+/// A landscape status bar clock is left out (a clock asks no more at 90 degrees), while a system
+/// dialog an inch below it still counts wherever the press lands.
+#[tokio::test]
+async fn a_landscape_bar_is_a_bar_and_a_dialog_below_it_is_not() {
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    let landscape = || {
+        let device = Device::new();
+        device.backend.state.lock().unwrap().geometry = ScreenGeometry::new(2400, 1080, 420, 90);
+        device
+    };
+    // The status bar clock at 420 dpi is about 112 px tall in landscape too.
+    let clock = |said: &str| {
+        screen("")
+            + &system_ui(
+                "TextView",
+                &format!(r#"text="{said}" resource-id="com.android.systemui:id/clock""#),
+                [20, 0, 300, 112],
+            )
+    };
+    let device = landscape();
+    device
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        device
+            .swapped(&value, &clock("12:34"), &clock("12:35"))
+            .await
+            .is_ok(),
+        "a landscape status bar clock is not part of the screen"
+    );
+    assert_eq!(device.presses(), 1);
+
+    // A heads-up notification or dialog sits just below the bar: its words are the screen's.
+    let notice = |said: &str| {
+        screen("")
+            + &system_ui(
+                "TextView",
+                &format!(r#"text="{said}""#),
+                [300, 100, 700, 140],
+            )
+    };
+    let device = landscape();
+    device
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        device
+            .swapped(&value, &notice("수신 허용"), &notice("거절"))
+            .await
+            .is_err(),
+        "a system notice below the status bar was dropped as a bar"
+    );
+    assert_eq!(device.presses(), 0);
+
+    // A clickable system button at the top edge is never a bar, even inside the bar's height.
+    let button = |said: &str| {
+        screen("")
+            + &system_ui(
+                "Button",
+                &format!(r#"text="{said}" clickable="true""#),
+                [300, 5, 700, 60],
+            )
+    };
+    let device = landscape();
+    device
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        device
+            .swapped(&value, &button("허용"), &button("거부"))
+            .await
+            .is_err(),
+        "a clickable system button at the top edge was dropped as a bar"
+    );
+    assert_eq!(device.presses(), 0);
+
+    // An app's own node drawn over the status bar is never a bar either.
+    let app_over_bar =
+        |said: &str| screen("") + &node("TextView", &format!(r#"text="{said}""#), [40, 5, 640, 60]);
+    let device = landscape();
+    device
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        device
+            .swapped(
+                &value,
+                &app_over_bar("잔액 50,000원"),
+                &app_over_bar("잔액 60,000원")
+            )
+            .await
+            .is_err(),
+        "an app node over the status bar is part of the screen"
+    );
+    assert_eq!(device.presses(), 0);
+}
+
+/// The bars of a second display are measured on that display, not on the primary one.
+#[tokio::test]
+async fn a_system_dialog_on_a_second_display_is_not_a_bar() {
+    let device = Device::new();
+    {
+        let mut st = device.backend.state.lock().unwrap();
+        st.vdisplay_geometries
+            .insert(2, ScreenGeometry::new(1080, 1080, 480, 0));
+    }
+    device
+        .client
+        .observe(&ObserveOptions::default())
+        .await
+        .unwrap();
+    let value = json!({"action": "tap", "x": 540, "y": 950, "display_id": 2});
+    let dialog = |said: &str| {
+        screen("")
+            + &system_ui(
+                "Button",
+                &format!(r#"text="{said}" clickable="true""#),
+                [100, 15, 900, 120],
+            )
+    };
+    assert!(
+        device
+            .swapped(&value, &dialog("허용"), &dialog("거부"))
+            .await
+            .is_err(),
+        "a dialog on the second display was measured against the primary display's height"
+    );
+    assert_eq!(device.presses(), 0);
+}
+
+/// The window's actual top edge strip can be taller than the fallback band.
+#[tokio::test]
+async fn measured_inset_on_secondary_display_and_unidentified_system_text() {
+    let value = json!({"action": "tap", "x": 540, "y": 950, "display_id": 2});
+    for (id, expected_press) in [
+        ("com.android.systemui:id/clock", true),
+        ("com.android.systemui:id/notification", false),
+    ] {
+        let device = Device::new();
+        device
+            .backend
+            .state
+            .lock()
+            .unwrap()
+            .vdisplay_geometries
+            .insert(2, ScreenGeometry::new(1700, 1080, 320, 90));
+        let top = |said: &str| {
+            screen("")
+                + &system_ui(
+                    "TextView",
+                    &format!(
+                        r#"text="{said}" resource-id="{id}" window-bounds="[0,0][1700,160]" display-id="2""#
+                    ),
+                    [20, 0, 300, 155],
+                )
+        };
+        assert_eq!(
+            device
+                .swapped(&value, &top("12:34"), &top("12:35"))
+                .await
+                .is_ok(),
+            expected_press,
+            "{id}"
+        );
+        assert_eq!(device.presses(), usize::from(expected_press));
+    }
+}

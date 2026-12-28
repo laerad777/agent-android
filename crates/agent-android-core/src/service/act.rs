@@ -1053,21 +1053,18 @@ impl AndroidClient {
             })
         };
         let anchor_point = resolved_xy.or_else(|| path.map(|path| path.from));
-        // The system bars are measured against the display, not the tallest node.
-        let screen_height = Some(
-            self.last_obs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|o| o.height as i32)
-                .filter(|&h| h > 0)
-                .unwrap_or(2400),
-        );
         let req_display = req
             .touch_plan
             .as_ref()
             .and_then(|p| p.display_id)
             .or(req.display_id);
+        // Neither the previous observation nor the primary display describes this press.
+        // If geometry is unavailable, keep all system UI rather than guessing.
+        let press_geometry = self
+            .backend
+            .get_geometry(serial_opt, req_display)
+            .await
+            .ok();
         // A keyboard that this action closes is not part of what stays on the screen: what the
         // press lands on is read again behind it.
         let dismisses_keyboard = (path.is_some() && req.dismiss_ime.unwrap_or(true))
@@ -1089,7 +1086,7 @@ impl AndroidClient {
             anchor_point,
             &effective_fg_pkgs,
             asked_ime,
-            screen_height,
+            press_geometry,
             req_display,
         );
         let mut asked_unreadable = false;
@@ -1689,7 +1686,10 @@ impl AndroidClient {
                 anchor_point,
                 &effective_fg_pkgs,
                 judged_ime,
-                screen_height,
+                self.backend
+                    .get_geometry(serial_opt, req_display)
+                    .await
+                    .ok(),
                 req_display,
             );
             if asked_unreadable {

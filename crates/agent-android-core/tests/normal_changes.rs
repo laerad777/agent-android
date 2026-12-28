@@ -107,18 +107,38 @@ async fn normal_changes_between_approval_and_press() {
         cases.push((
             bar(
                 "com.android.systemui",
-                &format!(r#"text="{}:{:02}""#, 12 + i, 34),
+                &format!(
+                    r#"resource-id="com.android.systemui:id/clock" text="{}:{:02}""#,
+                    12 + i,
+                    34
+                ),
             ) + &base(""),
             bar(
                 "com.android.systemui",
-                &format!(r#"text="{}:{:02}""#, 12 + i, 35),
+                &format!(
+                    r#"resource-id="com.android.systemui:id/clock" text="{}:{:02}""#,
+                    12 + i,
+                    35
+                ),
             ) + &base(""),
         ));
     }
     for i in 0..4 {
         cases.push((
-            bar("com.android.systemui", &format!(r#"text="{}%""#, 80 - i)) + &base(""),
-            bar("com.android.systemui", &format!(r#"text="{}%""#, 79 - i)) + &base(""),
+            bar(
+                "com.android.systemui",
+                &format!(
+                    r#"resource-id="com.android.systemui:id/battery" text="{}%""#,
+                    80 - i
+                ),
+            ) + &base(""),
+            bar(
+                "com.android.systemui",
+                &format!(
+                    r#"resource-id="com.android.systemui:id/battery" text="{}%""#,
+                    79 - i
+                ),
+            ) + &base(""),
         ));
     }
     for i in 0..15 {

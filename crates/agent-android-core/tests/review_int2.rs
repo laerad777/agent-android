@@ -595,7 +595,7 @@ async fn times_that_mean_something_are_part_of_the_screen() {
         node_of(
             "com.android.systemui",
             "TextView",
-            &format!(r#"text="{clock}""#),
+            &format!(r#"resource-id="com.android.systemui:id/clock" text="{clock}""#),
             [40, 10, 200, 80],
         ) + &screen("₩50,000")
     };

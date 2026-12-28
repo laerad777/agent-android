@@ -446,6 +446,7 @@ pub fn parse_uiautomator_dump_with_options(
             drawing_order: attr_i32(&attrs, "drawing-order"),
             display_id: attr_i32(&attrs, "display-id"),
             window_id: attr_i32(&attrs, "window-id"),
+            window_bounds: attrs.get("window-bounds").and_then(|b| parse_bounds(b).ok()),
             role_desc,
             web_role,
             heading,
