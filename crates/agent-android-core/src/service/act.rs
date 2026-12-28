@@ -460,6 +460,12 @@ impl AndroidClient {
         // The ref, its element, and the screen it was observed on, for another look.
         let mut pinned_el_for_banner_recheck: Option<PinnedRef> = None;
         let mut multi_touch_points: Vec<(i32, i32)> = Vec::new();
+        let req_display = req
+            .touch_plan
+            .as_ref()
+            .and_then(|p| p.display_id)
+            .or(req.display_id);
+        let mut live_geometry = None;
 
         if matches!(
             act_name.as_str(),
@@ -602,6 +608,7 @@ impl AndroidClient {
                 let geom = self
                     .press_display_geometry(serial_opt, req.display_id)
                     .await?;
+                live_geometry = Some(geom);
                 let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
                 let (pt, _phys_pt) = resolve_rotated_point(rx, ry, space, geom)?;
                 resolved_xy = Some(pt);
@@ -676,7 +683,8 @@ impl AndroidClient {
                     }
                 }
             } else if let (Some(rx), Some(ry)) = (req.x, req.y) {
-                let geom = self.backend.get_geometry(serial_opt, eff_display).await?;
+                let geom = self.press_display_geometry(serial_opt, eff_display).await?;
+                live_geometry = Some(geom);
                 let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
                 let (pt, _) = resolve_rotated_point(rx, ry, space, geom)?;
                 resolved_xy = Some(pt);
@@ -698,14 +706,19 @@ impl AndroidClient {
         // so banking overlays are blocked even when mCurrentFocus is another window.
         let mut effective_fg_pkgs = fg_pkgs.clone();
         if !resolved_ax_nodes.is_empty() {
-            let (sw, sh) = self
+            if live_geometry.is_none() && req_display.is_some_and(|id| id != 0)
+                && (act_name != "uhid_mouse" || mouse_buttons(req) != 0 || req.wheel.unwrap_or(0) != 0 || req.pan.unwrap_or(0) != 0)
+            {
+                live_geometry = Some(self.press_display_geometry(serial_opt, req_display).await?);
+            }
+            let (sw, sh) = live_geometry.map(|g| (g.width, g.height)).unwrap_or_else(|| self
                 .last_obs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|o| (o.width, o.height))
                 .filter(|&(w, h)| w > 0 && h > 0)
-                .unwrap_or((1080, 2400));
+                .unwrap_or((1080, 2400)));
             for (pkg, _ratio) in
                 sensitive_packages_by_area(&self.policy, &resolved_ax_nodes, sw, sh, 0.15)
             {
@@ -796,7 +809,9 @@ impl AndroidClient {
         }
         // Resolved once, so that the path sent is the path that was checked.
         let gesture = if matches!(act_name.as_str(), "swipe" | "drag" | "scroll") {
-            Some(self.gesture_path(&act_name, req, serial_opt).await)
+            let geom = self.press_display_geometry(serial_opt, req.display_id).await?;
+            live_geometry = Some(geom);
+            Some(self.gesture_path(&act_name, req, serial_opt, geom).await)
         } else {
             None
         };
@@ -812,18 +827,22 @@ impl AndroidClient {
             control = press.control;
             seen = press.screen;
         }
-        let geometry = if matches!(act_name.as_str(), "pinch" | "uhid_mouse") {
-            self.backend
-                .get_geometry(serial_opt, req.display_id)
-                .await
-                .ok()
+        let geometry = if act_name == "pinch" || (act_name == "uhid_mouse" && (
+            mouse_buttons(req) != 0 || req.wheel.unwrap_or(0) != 0 || req.pan.unwrap_or(0) != 0
+        )) {
+            let geom = match live_geometry {
+                Some(geom) => geom,
+                None => self.press_display_geometry(serial_opt, req.display_id).await?,
+            };
+            live_geometry = Some(geom);
+            Some(geom)
         } else {
             None
         };
-        let pinch_center = match geometry {
-            Some(geom) if act_name == "pinch" => Some(pinch_center_of(req, geom)?),
-            _ => None,
-        };
+        let pinch_center = geometry
+            .filter(|_| act_name == "pinch")
+            .map(|geom| pinch_center_of(req, geom))
+            .transpose()?;
         // A slide that the checks above call a press is one, however far it goes.
         let slid = matches!(act_name.as_str(), "swipe" | "drag")
             && tap_risk.as_ref().is_some_and(TapRisk::is_control);
@@ -1052,17 +1071,17 @@ impl AndroidClient {
             })
         };
         let anchor_point = resolved_xy.or_else(|| path.map(|path| path.from));
-        let req_display = req
-            .touch_plan
-            .as_ref()
-            .and_then(|p| p.display_id)
-            .or(req.display_id);
-        // Neither the previous observation nor the primary display describes this press.
-        // If geometry is unavailable, keep all system UI rather than guessing.
-        let press_geometry = self
-            .press_display_geometry(serial_opt, req_display)
-            .await
-            .ok();
+        let binds_approval = self.policy.approval_mode == ApprovalPolicyMode::BrokerRequired
+            && (action_is_risky || req.approval_receipt.is_some());
+        let press_geometry = if policy_res.is_ok() && (binds_approval
+            || (req_display.is_some_and(|id| id != 0) && !presses.is_empty())) {
+            Some(match live_geometry {
+                Some(geometry) => geometry,
+                None => self.press_display_geometry(serial_opt, req_display).await?,
+            })
+        } else {
+            None
+        };
         // A keyboard that this action closes is not part of what stays on the screen: what the
         // press lands on is read again behind it.
         let dismisses_keyboard = (path.is_some() && req.dismiss_ime.unwrap_or(true))
@@ -1448,8 +1467,12 @@ impl AndroidClient {
                 Some(st) => Some(st),
                 None => self.backend.get_status(serial_opt).await.ok(),
             };
-            if let Some(st) = st_opt {
-                let geom = st.geometry;
+            // State can still report cosmetic defaults; never use those to send a swipe.
+            // A primary status-bar gesture cannot uncover a secondary display's target.
+            if let Some(st) = st_opt
+                && req_display.unwrap_or(0) == 0
+                && let Ok(geom) = self.press_display_geometry(serial_opt, None).await
+            {
                 let target_in_top_band = req
                     .y
                     .map(|ry| ry < (geom.height as f64 * 0.25))
@@ -1700,9 +1723,11 @@ impl AndroidClient {
                 anchor_point,
                 &effective_fg_pkgs,
                 judged_ime,
-                self.press_display_geometry(serial_opt, req_display)
-                    .await
-                    .ok(),
+                if press_geometry.is_some() {
+                    Some(self.press_display_geometry(serial_opt, req_display).await?)
+                } else {
+                    None
+                },
                 req_display,
             );
             if asked_unreadable {
@@ -2072,15 +2097,9 @@ impl AndroidClient {
                 Ok(res)
             }
             "pinch" => {
-                let (cx, cy) = match pinch_center {
-                    Some(center) => center,
-                    None => pinch_center_of(
-                        req,
-                        self.backend
-                            .get_geometry(serial_opt, req.display_id)
-                            .await?,
-                    )?,
-                };
+                let (cx, cy) = pinch_center.ok_or_else(|| {
+                    CoreError::coded("GEOMETRY_UNAVAILABLE", "Could not resolve the pinch center.")
+                })?;
                 let scale = req.scale.unwrap_or(1.5);
                 let steps = req.steps.unwrap_or(16);
                 let dur = req.duration.unwrap_or(0.36);
@@ -2783,10 +2802,10 @@ impl AndroidClient {
         serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry> {
-        let geometry = self.backend.get_geometry(serial, display_id).await;
+        let geometry = self.backend.get_verified_geometry(serial, display_id).await;
         if geometry.is_err() && display_id.is_some_and(|display| display != 0) {
             // Retry on the same display, never with primary or last-observed dimensions.
-            return self.backend.get_geometry(serial, display_id).await;
+            return self.backend.get_verified_geometry(serial, display_id).await;
         }
         geometry
     }
@@ -2860,21 +2879,22 @@ impl AndroidClient {
             .await;
         let unreadable = match dump {
             Ok((ax, _)) => {
-                let blank = match screen_content(&ax.nodes) {
-                    ScreenContent::App => false,
-                    ScreenContent::Blank => true,
+                let content = match screen_content(&ax.nodes) {
+                    ScreenContent::App => Ok(false),
+                    ScreenContent::Blank => Ok(true),
                     ScreenContent::SystemUi { top, bottom } => {
-                        // The status and navigation bars say nothing about the app between them.
-                        let height = self
-                            .backend
-                            .get_geometry(serial, display_id)
-                            .await
-                            .map_or(2400, |g| g.height) as i32;
-                        bottom <= height / 10 || top >= height - height / 10
+                        // Only known geometry can separate the bars from full-screen System UI.
+                        self.press_display_geometry(serial, display_id).await.map(|g| {
+                            let height = g.height as i32;
+                            bottom <= height / 10 || top >= height - height / 10
+                        })
                     }
                 };
-                let reason = cut_short(&ax)
-                    .or_else(|| blank.then(|| "the app exposes no text or controls".to_string()));
+                let reason = cut_short(&ax).or_else(|| match content {
+                    Ok(true) => Some("the app exposes no text or controls".to_string()),
+                    Ok(false) => None,
+                    Err(err) => Some(err.to_string()),
+                });
                 if !ax.nodes.is_empty() {
                     return PressScreen {
                         nodes: ax.nodes,
@@ -2920,13 +2940,7 @@ impl AndroidClient {
         if capture.capture_blocked || capture.flag_secure || capture.png_bytes.is_empty() {
             return Err(refused());
         }
-        let geometry = if display_id.is_some() {
-            self.press_display_geometry(serial, display_id)
-                .await
-                .map_err(|_| refused())?
-        } else {
-            capture.geometry
-        };
+        let geometry = self.press_display_geometry(serial, display_id).await?;
         let picture = screenshot_hash_without_system_bars(&capture.png_bytes, nodes, geometry)
             .ok_or_else(refused)?;
         let package = fg
@@ -2960,8 +2974,8 @@ impl AndroidClient {
         act_name: &str,
         req: &AndroidAction,
         serial: Option<&str>,
+        geom: ScreenGeometry,
     ) -> CoreResult<GesturePath> {
-        let geom = self.backend.get_geometry(serial, req.display_id).await?;
         let scrolls = act_name == "scroll";
         let (x1, y1, x2, y2) = if let (false, Some(a), Some(b), Some(c), Some(d)) =
             (scrolls, req.x, req.y, req.x2, req.y2)
@@ -3048,10 +3062,10 @@ impl AndroidClient {
                 let display = req.display_id.unwrap_or(0);
                 match (control, point) {
                     (None, Some(point)) => {
-                        let screen = self
-                            .press_screen_size(req.serial.as_deref(), req.display_id)
-                            .await;
-                        PressTarget::payment_at(nodes, point, screen, display)
+                        match self.press_display_geometry(self.eff_serial(req.serial.as_deref()), req.display_id).await {
+                            Ok(screen) => PressTarget::payment_at(nodes, point, screen, display),
+                            Err(_) => PressTarget::Risky,
+                        }
                     }
                     (Some(control), _) => PressTarget::Payment(display, control),
                     (None, None) => PressTarget::Risky,

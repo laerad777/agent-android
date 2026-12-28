@@ -26,7 +26,8 @@ use agent_android_protocol::{
     find_scrcpy_server_jar, is_adb_unknown_command, parse_active_uiautomation, parse_auth_state,
     parse_banner_state, parse_call_state, parse_camera_list_output, parse_display_state_for,
     parse_dumpsys_media_camera, parse_flag_secure, parse_foreground_state, parse_ime_shown,
-    parse_notifications, parse_ps_pids, parse_uiautomator_dump, parse_wakefulness_awake,
+    parse_notifications, parse_ps_pids, parse_reported_display_geometry, parse_uiautomator_dump,
+    parse_wakefulness_awake,
     pinch_plan, plan_input_atoms, resolve_button_keycode, resolve_cached_scrcpy_jar_in_dir,
     resolve_key_spec, role_from_hint,
 };
@@ -1183,6 +1184,14 @@ pub trait AndroidBackend: Send + Sync {
         serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry>;
+    /// Geometry that was actually reported by the display, without cosmetic defaults.
+    async fn get_verified_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        self.get_geometry(serial, display_id).await
+    }
     async fn get_foreground_state(&self, serial: Option<&str>) -> CoreResult<ForegroundState>;
     async fn get_flag_secure_state(&self, serial: Option<&str>) -> CoreResult<FlagSecureState>;
     async fn get_status(&self, serial: Option<&str>) -> CoreResult<DeviceStatus>;
@@ -2679,14 +2688,15 @@ impl AdbBackend {
         target: &str,
         reason: &str,
     ) -> CoreResult<Value> {
-        let geom = self
-            .get_geometry(Some(target), display_id)
-            .await
-            .unwrap_or_else(|_| ScreenGeometry::new(1080, 2400, 420, 0));
-        // The press gate judges this same touch.
-        if let Some((from, to, duration)) =
-            crate::press_gate::mouse_fallback_touch(buttons, dx, dy, wheel, pan, geom)
-        {
+        // Pure mouse motion does not turn into a touch and needs no screen geometry.
+        if crate::press_gate::mouse_has_touch_fallback(buttons, dx, dy, wheel, pan) {
+            let geom = self.get_verified_geometry(Some(target), display_id).await?;
+            // The press gate judges this same touch.
+            let Some((from, to, duration)) =
+                crate::press_gate::mouse_fallback_touch(buttons, dx, dy, wheel, pan, geom)
+            else {
+                return Err(CoreError::coded("INPUT_FALLBACK_ERROR", "Mouse touch could not be resolved."));
+            };
             if from == to {
                 self.tap(from.0, from.1, Some(target), false, duration, display_id)
                     .await?;
@@ -4237,6 +4247,73 @@ impl AdbBackend {
     }
 }
 
+fn geometry_unavailable(display_id: Option<u32>) -> CoreError {
+    CoreError::coded(
+        "GEOMETRY_UNAVAILABLE",
+        format!("Live size, density and rotation are unavailable for display {}.", display_id.unwrap_or(0)),
+    )
+}
+
+impl AdbBackend {
+    async fn display_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+        verified: bool,
+    ) -> CoreResult<ScreenGeometry> {
+        let target = self.resolve_serial(serial).await?;
+        let id = display_id.unwrap_or(0);
+        let strict = verified || id != 0;
+        // Avoid three shell calls if Helper already has live primary geometry. Try Helper even
+        // without a warm session for an explicitly addressed display.
+        let use_helper = display_id.is_some()
+            || (self.enable_helper_dex && self.helpers.lock().await.contains_key(&target));
+        if use_helper
+            && let Some(helper) = self.helper_for(&target).await
+            && let Ok(info) = helper.display_info(id, Duration::from_secs(2)).await
+        {
+            let field = |name| info.get(name).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+            let w = field("width").unwrap_or(0);
+            let h = field("height").unwrap_or(0);
+            let dpi = field("density_dpi");
+            let rot = field("rotation");
+            if w > 0 && h > 0 && (!strict || (
+                field("display_id") == Some(id)
+                    && dpi.is_some_and(|value| value > 0)
+                    && matches!(rot, Some(0..=3 | 90 | 180 | 270))
+            )) {
+                let rotation = match rot.unwrap_or(0) {
+                    v @ 1..=3 => v * 90,
+                    v => v,
+                };
+                return Ok(ScreenGeometry::new(w, h, dpi.unwrap_or(320), rotation));
+            }
+        }
+        if id != 0 {
+            // `wm -d` is deliberately not used: older Android can ignore it and print display 0.
+            let output = self.shell_optional(&target, &["dumpsys", "display"], 6).await;
+            return parse_reported_display_geometry("", "", &output, display_id)
+                .ok_or_else(|| geometry_unavailable(display_id));
+        }
+        let (wm_size, wm_density, display_out) = tokio::join!(
+            self.shell_optional(&target, &["wm", "size"], 5),
+            self.shell_optional(&target, &["wm", "density"], 5),
+            self.shell_optional(&target, &["dumpsys", "display"], 6),
+        );
+        if verified {
+            return parse_reported_display_geometry(&wm_size, &wm_density, &display_out, display_id)
+                .ok_or_else(|| geometry_unavailable(display_id));
+        }
+        let ds = parse_display_state_for(&wm_size, &wm_density, &display_out, display_id);
+        Ok(ScreenGeometry::new(
+            ds.width.or(ds.physical_width).unwrap_or(1080),
+            ds.height.or(ds.physical_height).unwrap_or(2400),
+            ds.density.or(ds.physical_density).unwrap_or(420),
+            ds.rotation_degrees,
+        ))
+    }
+}
+
 #[async_trait]
 impl AndroidBackend for AdbBackend {
     fn bind_runtime_dir(&self, runtime_dir: &Path) {
@@ -4270,46 +4347,15 @@ impl AndroidBackend for AdbBackend {
         serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry> {
-        let target = self.resolve_serial(serial).await?;
-        // Use Helper DEX `display_info` (~3 ms) for explicit virtual displays OR for the primary
-        // display whenever a Helper DEX session is already running (avoiding 3 ADB shell spawns).
-        let use_helper = display_id.is_some()
-            || (self.enable_helper_dex && self.helpers.lock().await.contains_key(&target));
-        if use_helper {
-            let id = display_id.unwrap_or(0);
-            if let Some(helper) = self.helper_for(&target).await {
-                if let Ok(info) = helper.display_info(id, Duration::from_secs(2)).await {
-                    let w = info.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let h = info.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let dpi = info
-                        .get("density_dpi")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(320) as u32;
-                    let rot = info.get("rotation").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let rot_deg = match rot {
-                        1 => 90,
-                        2 => 180,
-                        3 => 270,
-                        v => v,
-                    };
-                    if w > 0 && h > 0 {
-                        return Ok(ScreenGeometry::new(w, h, dpi, rot_deg));
-                    }
-                }
-            }
-        }
-        let (wm_size, wm_density, display_out) = tokio::join!(
-            self.shell_optional(&target, &["wm", "size"], 5),
-            self.shell_optional(&target, &["wm", "density"], 5),
-            self.shell_optional(&target, &["dumpsys", "display"], 6),
-        );
-        let ds = parse_display_state_for(&wm_size, &wm_density, &display_out, display_id);
-        Ok(ScreenGeometry::new(
-            ds.width.or(ds.physical_width).unwrap_or(1080),
-            ds.height.or(ds.physical_height).unwrap_or(2400),
-            ds.density.or(ds.physical_density).unwrap_or(420),
-            ds.rotation_degrees,
-        ))
+        self.display_geometry(serial, display_id, false).await
+    }
+
+    async fn get_verified_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        self.display_geometry(serial, display_id, true).await
     }
 
     async fn get_foreground_state(&self, serial: Option<&str>) -> CoreResult<ForegroundState> {
@@ -5217,7 +5263,7 @@ impl AndroidBackend for AdbBackend {
         serial: Option<&str>,
     ) -> CoreResult<Value> {
         let target = self.resolve_serial(serial).await?;
-        let geom = self.get_geometry(Some(&target), display_id).await?;
+        let geom = self.get_verified_geometry(Some(&target), display_id).await?;
         let min_dim = geom.width.min(geom.height) as f64;
         let base_r = (min_dim * 0.16).max(40.0);
         let clamped_scale = scale.clamp(0.25, 3.5);
@@ -9091,6 +9137,12 @@ mod tests {
                             out.extend_from_slice(&png);
                         } else if req.starts_with("shell,v2") {
                             let failed = u8::from(req.contains("screencap"));
+                            if req.contains("dumpsys display") {
+                                let info = b"Logical Displays: size=1\n  Display 3:\n    mDisplayId=3\n    mBaseDisplayInfo=DisplayInfo{\"Synthetic\", displayId 3, real 4 x 4, largest app 4 x 4, rotation 0, state ON, density 160 (160 x 160) dpi}\n    mOverrideDisplayInfo=null\n";
+                                out.push(1);
+                                out.extend_from_slice(&(info.len() as u32).to_le_bytes());
+                                out.extend_from_slice(info);
+                            }
                             out.extend_from_slice(&[3, 1, 0, 0, 0, failed]);
                         }
                         let _ = sock.write_all(&out).await;

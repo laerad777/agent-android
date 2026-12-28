@@ -3,13 +3,13 @@
 //! and external `UiAutomation` conflict detection.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 
 use crate::types::{
     AuthState, BannerState, CallState, DisplayState, FlagSecureState, ForegroundState,
-    NotificationEntry, SurfaceFlingerDisplay, UiAutomationOwner,
+    NotificationEntry, ScreenGeometry, SurfaceFlingerDisplay, UiAutomationOwner,
 };
 
 fn push_unique(vec: &mut Vec<String>, item: String) {
@@ -560,13 +560,112 @@ pub fn parse_display_state(wm_size: &str, wm_density: &str, display_out: &str) -
 }
 
 /// [`parse_display_state`] scoped to a logical display id (`None` = primary display 0 /
-/// active internal viewport).
+/// active internal viewport). Unscoped `wm` output describes only the primary display.
 pub fn parse_display_state_for(
     wm_size: &str,
     wm_density: &str,
     display_out: &str,
     target_display: Option<u32>,
 ) -> DisplayState {
+    if let Some(id) = target_display.filter(|&id| id != 0) {
+        let Some((width, height, density, rotation)) = logical_display_geometry(display_out, id)
+        else {
+            return DisplayState::default();
+        };
+        return DisplayState {
+            width: Some(width),
+            height: Some(height),
+            density: Some(density),
+            rotation,
+            rotation_degrees: rotation * 90,
+            orientation: if width > height { "landscape" } else { "portrait" }.into(),
+            ..DisplayState::default()
+        };
+    }
+    primary_display_state(wm_size, wm_density, display_out, target_display).0
+}
+
+/// Geometry suitable for deciding where a press will land: no guessed dimensions, DPI or rotation.
+pub fn parse_reported_display_geometry(
+    wm_size: &str,
+    wm_density: &str,
+    display_out: &str,
+    target_display: Option<u32>,
+) -> Option<ScreenGeometry> {
+    let (w, h, dpi, rotation) = if let Some(id) = target_display.filter(|&id| id != 0) {
+        logical_display_geometry(display_out, id)?
+    } else if let Some(geometry) = logical_display_geometry(display_out, 0) {
+        geometry
+    } else {
+        let (state, rotation) = primary_display_state(wm_size, wm_density, display_out, target_display);
+        (state.width?, state.height?, state.density?, rotation?)
+    };
+    (w > 0 && h > 0 && dpi > 0).then(|| ScreenGeometry::new(w, h, dpi, rotation * 90))
+}
+
+/// AOSP LogicalDisplay.dumpLocked prints the ID and both DisplayInfo records inside
+/// `Logical Displays` / `Display N:`. The WM override, when present, supplies all four
+/// fields (logicalWidth/Height, logicalDensityDpi and rotation); never mix the records.
+fn logical_display_geometry(out: &str, id: u32) -> Option<(u32, u32, u32, u32)> {
+    static INFO: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r#"^DisplayInfo\{".*?", displayId (\d+), (?:.*?, )?real (\d+) x (\d+), .*?, rotation ([0-3]), .*?, density (\d+) \("#).ok()
+    });
+    let info = INFO.as_ref()?;
+    let mut lines = out.lines();
+    let section = lines.find(|line| line.trim_start().starts_with("Logical Displays: size="))?;
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut displays = lines.filter(|line| !line.trim().is_empty())
+        .take_while(|line| indent(line) > indent(section))
+        .peekable();
+    let mut geometry = None;
+    let mut seen = false;
+    while let Some(header) = displays.next() {
+        let block = std::iter::from_fn(|| {
+            displays.next_if(|line| indent(line) > indent(header))
+        });
+        if header.trim().strip_prefix("Display ").and_then(|s| s.strip_suffix(':'))
+            .and_then(|s| s.parse::<u32>().ok()) != Some(id) {
+            block.for_each(drop);
+            continue;
+        }
+        if seen {
+            return None;
+        }
+        seen = true;
+        let mut block_id = None;
+        let mut base = None;
+        let mut override_info = None;
+        for line in block.map(str::trim) {
+            if let Some(value) = line.strip_prefix("mDisplayId=") {
+                block_id = value.parse::<u32>().ok();
+            } else if let Some(value) = line.strip_prefix("mBaseDisplayInfo=") {
+                base = Some(value);
+            } else if let Some(value) = line.strip_prefix("mOverrideDisplayInfo=") {
+                override_info = Some(value);
+            }
+        }
+        if block_id != Some(id) {
+            return None;
+        }
+        let fields = info.captures(match override_info? { "null" => base?, value => value })?;
+        if fields[1].parse::<u32>().ok()? != id {
+            return None;
+        }
+        let w = fields[2].parse::<u32>().ok()?;
+        let h = fields[3].parse::<u32>().ok()?;
+        let dpi = fields[5].parse::<u32>().ok()?;
+        let rotation = fields[4].parse::<u32>().ok()?;
+        geometry = (w > 0 && h > 0 && dpi > 0).then_some((w, h, dpi, rotation));
+    }
+    geometry
+}
+
+fn primary_display_state(
+    wm_size: &str,
+    wm_density: &str,
+    display_out: &str,
+    target_display: Option<u32>,
+) -> (DisplayState, Option<u32>) {
     static PHYS_SIZE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static OVR_SIZE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static PHYS_DEN_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -575,28 +674,28 @@ pub fn parse_display_state_for(
     static ROT_NAMED_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let Some(phys_size_re) = cached_regex(&PHYS_SIZE_RE, r"Physical size:\s*(\d+)x(\d+)") else {
-        return DisplayState::default();
+        return (DisplayState::default(), None);
     };
     let Some(ovr_size_re) = cached_regex(&OVR_SIZE_RE, r"Override size:\s*(\d+)x(\d+)") else {
-        return DisplayState::default();
+        return (DisplayState::default(), None);
     };
     let Some(phys_den_re) = cached_regex(&PHYS_DEN_RE, r"Physical density:\s*(\d+)") else {
-        return DisplayState::default();
+        return (DisplayState::default(), None);
     };
     let Some(ovr_den_re) = cached_regex(&OVR_DEN_RE, r"Override density:\s*(\d+)") else {
-        return DisplayState::default();
+        return (DisplayState::default(), None);
     };
     let Some(surf_rot_re) = cached_regex(
         &SURF_ROT_RE,
         r"(?:SurfaceOrientation|mCurrentOrientation|orientation)\s*[:=]\s*([0-3])\b",
     ) else {
-        return DisplayState::default();
+        return (DisplayState::default(), None);
     };
     let Some(rot_named_re) = cached_regex(
         &ROT_NAMED_RE,
         r"(?:ROTATION_|Rotation)(0|90|180|270)\b",
     ) else {
-        return DisplayState::default();
+        return (DisplayState::default(), None);
     };
 
     let physical = phys_size_re.captures(wm_size).map(|c| {
@@ -621,22 +720,18 @@ pub fn parse_display_state_for(
     // Viewports are authoritative but only the active primary/target one counts; strip all
     // viewport blocks before the generic fallbacks so inactive (folded/off) panels never leak.
     let (viewport_rotation, display_rest) = active_viewport_rotation(display_out, target_display);
-    let rotation = if let Some(r) = viewport_rotation {
-        r
-    } else if let Some(r) = vivo_viewport_rotation(&display_rest) {
-        r
-    } else if let Some(c) = rot_named_re.captures(&display_rest) {
-        match &c[1] {
-            "90" => 1,
-            "180" => 2,
-            "270" => 3,
-            _ => 0,
-        }
-    } else if let Some(c) = surf_rot_re.captures(&display_rest) {
-        c[1].parse::<u32>().unwrap_or(0)
-    } else {
-        0
-    };
+    let reported_rotation = viewport_rotation
+        .or_else(|| vivo_viewport_rotation(&display_rest))
+        .or_else(|| {
+            rot_named_re.captures(&display_rest).map(|c| match &c[1] {
+                "90" => 1,
+                "180" => 2,
+                "270" => 3,
+                _ => 0,
+            })
+        })
+        .or_else(|| surf_rot_re.captures(&display_rest)?.get(1)?.as_str().parse().ok());
+    let rotation = reported_rotation.unwrap_or(0);
     let rotation_degrees = match rotation {
         1 => 90,
         2 => 180,
@@ -658,7 +753,7 @@ pub fn parse_display_state_for(
     }
     .to_string();
 
-    DisplayState {
+    (DisplayState {
         physical_width: physical.map(|p| p.0),
         physical_height: physical.map(|p| p.1),
         override_width: ovr.map(|p| p.0),
@@ -671,7 +766,7 @@ pub fn parse_display_state_for(
         rotation,
         rotation_degrees,
         orientation,
-    }
+    }, reported_rotation)
 }
 
 /// Detect whether another Android `UiAutomation` client is already registered on the device.
@@ -1264,12 +1359,9 @@ KeyguardServiceDelegate
             "inactive folded panel must not leak rotation"
         );
         assert_eq!(st.orientation, "portrait");
-        // Negative physicalWidth viewport is skipped even when targeted explicitly.
+        // A viewport is not a DisplayInfo record and cannot supply its logical density.
         let st7 = parse_display_state_for(WM_SIZE, WM_DENSITY, out, Some(7));
-        assert_eq!(
-            st7.rotation, 1,
-            "falls back to non-viewport mCurrentOrientation"
-        );
+        assert_eq!(st7, DisplayState::default());
     }
 
     #[test]

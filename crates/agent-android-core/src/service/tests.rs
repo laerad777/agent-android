@@ -835,8 +835,42 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    // Use a non-existent adb path so this test is 100% offline and never touches any physical phone.
-    let offline_adb = AdbClient::new(Some(PathBuf::from("/nonexistent-adb-offline-test")));
+    // Supply the primary geometry to the press path without connecting to any phone.
+    let adb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adb_port = adb_listener.local_addr().unwrap().port();
+    let adb_server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = adb_listener.accept().await {
+            tokio::spawn(async move {
+                let mut len = [0; 4];
+                while sock.read_exact(&mut len).await.is_ok() {
+                    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                    let mut buf = vec![0; n];
+                    sock.read_exact(&mut buf).await.unwrap();
+                    let req = String::from_utf8(buf).unwrap();
+                    sock.write_all(b"OKAY").await.unwrap();
+                    if req.starts_with("host:transport:") { continue; }
+                    if req.ends_with(":features") {
+                        sock.write_all(b"0008shell_v2").await.unwrap();
+                    } else if req.starts_with("shell,v2") {
+                        let text = if req.contains("wm size") { "Physical size: 1080x2400\n" }
+                            else if req.contains("wm density") { "Physical density: 420\n" }
+                            else if req.contains("dumpsys display") { "mCurrentOrientation=0\n" }
+                            else { "" };
+                        let mut data = vec![1];
+                        data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                        data.extend_from_slice(text.as_bytes());
+                        data.extend_from_slice(&[3, 1, 0, 0, 0, 0]);
+                        let _ = sock.write_all(&data).await;
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    let offline_adb = AdbClient::with_rpc(
+        Some(PathBuf::from("/nonexistent-adb-offline-test")),
+        agent_android_protocol::AdbServerRpc::new("127.0.0.1", adb_port),
+    );
     let backend = Arc::new(AdbBackend::new(
         offline_adb,
         tmp.path().to_path_buf(),
@@ -889,6 +923,7 @@ async fn android_client_captures_frames_from_attached_loopback_scrcpy_stream() {
     // sleep_session() closes all attached scrcpy streams cleanly
     let _ = client.sleep_session().await;
     assert_eq!(backend.capabilities()["scrcpy_active_streams"], 0);
+    adb_server.abort();
 
     let _ = control_srv.await;
     let _ = video_srv.await;

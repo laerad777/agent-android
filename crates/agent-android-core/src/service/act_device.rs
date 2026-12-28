@@ -894,12 +894,8 @@ impl AndroidClient {
                         )
                         .await
                     {
-                        let (sw, sh) = self
-                            .backend
-                            .get_geometry(target_opt, display_id)
-                            .await
-                            .map(|g| (g.width, g.height))
-                            .unwrap_or((1080, 2400));
+                        let geom = self.backend.get_geometry(target_opt, display_id).await?;
+                        let (sw, sh) = (geom.width, geom.height);
                         for (pkg, _) in
                             sensitive_packages_by_area(&self.policy, &ax.nodes, sw, sh, 0.15)
                         {
@@ -1812,8 +1808,13 @@ impl AndroidClient {
             if events.iter().any(|e| display(e) != display_id) {
                 screen.unreadable = Some("the events go to more than one display".to_string());
             }
-            let geom = self.press_screen_size(target_opt, display_id).await;
-            let (sw, sh) = (geom.width, geom.height);
+            let has_touch = events.iter().any(|e| e.kind == INPUT_FAST_KIND_TOUCH);
+            let geom = if has_touch {
+                Some(self.backend.get_verified_geometry(target_opt, display_id).await?)
+            } else {
+                None
+            };
+            let (sw, sh) = geom.map_or((1080, 2400), |g| (g.width, g.height));
             let nodes = screen.nodes;
             let unread = screen.unreadable.is_some();
             let mut sensitive_screen = unread || is_sensitive_screen(&nodes);
@@ -1824,15 +1825,14 @@ impl AndroidClient {
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
                     &nodes,
-                    sw.max(1080),
-                    sh.max(2400),
+                    sw,
+                    sh,
                     0.15,
                 ) {
                     if !fg_pkgs.iter().any(|p| p.eq_ignore_ascii_case(&pkg)) {
                         fg_pkgs.push(pkg);
                     }
                 }
-                let has_touch = events.iter().any(|e| e.kind == INPUT_FAST_KIND_TOUCH);
                 if has_touch && let Err(err) = detect_hidden_secure_keypad(&nodes) {
                     hidden_keypad_err = Some(err);
                 }
@@ -1885,7 +1885,7 @@ impl AndroidClient {
                         }
                     }
                 }
-                if tap_risk.is_none() {
+                if tap_risk.is_none() && let Some(geom) = geom {
                     tap_risk = events
                         .iter()
                         .enumerate()
@@ -1986,7 +1986,7 @@ impl AndroidClient {
             }
             // Only a touch or key going down starts a press. Whether a touch was one shows when the
             // finger comes up.
-            let slop = (geom.density_dpi / 20).max(8) as i32;
+            let slop = geom.map_or(0, |g| (g.density_dpi / 20).max(8) as i32);
             // The whole call is judged before any of it is counted.
             screen_press.single()?;
             let mut group = PressGroup::default();
@@ -2029,7 +2029,7 @@ impl AndroidClient {
                 }
                 if ev.kind == INPUT_FAST_KIND_TOUCH {
                     let at = (ev.x.round() as i32, ev.y.round() as i32);
-                    let control = sensitive_screen.then(|| pressed_control(&nodes, at, geom)).flatten();
+                    let control = geom.filter(|_| sensitive_screen).and_then(|g| pressed_control(&nodes, at, g));
                     let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
                     if let Some(state) = guards.get_mut(&guard_serial) {
                         state.put_finger(ev, slop, control);
@@ -2098,18 +2098,6 @@ impl AndroidClient {
         );
         self.end_dispatch(dispatch);
         res
-    }
-
-    /// Screen size for the shared press checks.
-    pub(super) async fn press_screen_size(
-        &self,
-        serial: Option<&str>,
-        display_id: Option<u32>,
-    ) -> ScreenGeometry {
-        self.backend
-            .get_geometry(serial, display_id)
-            .await
-            .unwrap_or_else(|_| ScreenGeometry::new(1080, 2400, 420, 0))
     }
 
     /// Approval of a risky press on the routes that carry a confirm flag but no receipt. Under
@@ -2329,15 +2317,19 @@ impl AndroidClient {
             let mut sensitive_screen = false;
             if let Some(PressScreen { nodes, unreadable, .. }) = screen {
                 sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
-                let geom = self.press_screen_size(target_opt, None).await;
-                let (sw, sh) = (geom.width, geom.height);
+                let (sw, sh) = if abs_xy.is_some() {
+                    let geom = self.backend.get_verified_geometry(target_opt, None).await?;
+                    (geom.width, geom.height)
+                } else {
+                    (1080, 2400)
+                };
                 let unread_screen = unreadable.clone();
                 let mut unreadable = unreadable;
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
                     &nodes,
-                    sw.max(1080),
-                    sh.max(2400),
+                    sw,
+                    sh,
                     0.15,
                 ) {
                     if !fg_pkgs.iter().any(|p| p.eq_ignore_ascii_case(&pkg)) {
@@ -3087,7 +3079,7 @@ fn input_press_target(
     nodes: &[AxNode],
     down: &InputFastEvent,
     later: &[InputFastEvent],
-    geom: ScreenGeometry,
+    geom: Option<ScreenGeometry>,
 ) -> PressTarget {
     let display = u32::try_from(down.display_id).unwrap_or(0);
     if down.kind != INPUT_FAST_KIND_TOUCH {
@@ -3102,6 +3094,7 @@ fn input_press_target(
             None => PressTarget::Plain,
         };
     }
+    let Some(geom) = geom else { return PressTarget::Risky; };
     let (x, y) = (down.x.round() as i32, down.y.round() as i32);
     let tap = inspect_tap_risk_with_packages(nodes, x, y, None).0;
     let slide = std::iter::once_with(|| input_slide_risk(nodes, down, later, geom)).flatten();

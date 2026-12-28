@@ -87,7 +87,8 @@ pub use direct_adb::{
 pub use dumpsys::{
     parse_active_uiautomation, parse_auth_state, parse_banner_state, parse_call_state,
     parse_credential_type, parse_display_state, parse_display_state_for, parse_flag_secure,
-    parse_foreground_state, parse_ime_shown, parse_notifications, parse_surfaceflinger_display_ids,
+    parse_foreground_state, parse_ime_shown, parse_notifications, parse_reported_display_geometry,
+    parse_surfaceflinger_display_ids,
     parse_wakefulness_awake, resolve_sf_display_id,
 };
 pub use error::{ProtocolError, ProtocolResult};

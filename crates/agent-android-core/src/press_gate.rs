@@ -293,6 +293,15 @@ pub(crate) fn mouse_buttons(req: &AndroidAction) -> u8 {
 /// Where a finger goes down, where it comes up, and the seconds between.
 pub(crate) type FallbackTouch = ((i32, i32), (i32, i32), f64);
 
+/// Whether a report can be translated to a screen touch when UHID is unavailable.
+pub(crate) fn mouse_has_touch_fallback(buttons: u8, dx: i8, dy: i8, wheel: i8, pan: i8) -> bool {
+    if dx != 0 || dy != 0 {
+        buttons != 0
+    } else {
+        (buttons & HID_MOUSE_BTN_LEFT) != 0 || wheel != 0 || pan != 0
+    }
+}
+
 /// The touch that stands in for a mouse report where UHID is unavailable: from, to and seconds.
 /// Moving the pointer without a button is a hover and touches nothing.
 pub(crate) fn mouse_fallback_touch(

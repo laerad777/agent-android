@@ -117,7 +117,12 @@ fn google_pixel_android_14_15_16_virtual_display_and_notifications() {
     // VirtualDisplay viewport on Pixel Android 15/16
     let display_out = "\
         DisplayViewport{type=INTERNAL, valid=true, displayId=0, orientation=0, deviceWidth=1080, deviceHeight=2400}\n\
-        DisplayViewport{type=VIRTUAL, valid=true, displayId=3, orientation=1, deviceWidth=1280, deviceHeight=720}\n";
+        DisplayViewport{type=VIRTUAL, valid=true, displayId=3, orientation=1, deviceWidth=1280, deviceHeight=720}\n\
+        Logical Displays: size=2\n\
+        \x20 Display 3:\n\
+        \x20   mDisplayId=3\n\
+        \x20   mBaseDisplayInfo=DisplayInfo{\"Synthetic\", displayId 3, displayGroupId 0, real 720 x 1280, largest app 720 x 1280, rotation 0, state ON, density 160 (160.0 x 160.0) dpi}\n\
+        \x20   mOverrideDisplayInfo=DisplayInfo{\"Synthetic\", displayId 3, displayGroupId 0, real 1280 x 720, largest app 1280 x 720, rotation 1, state ON, density 240 (160.0 x 160.0) dpi}\n";
     let d3 = parse_display_state_for(
         "Physical size: 1080x2400",
         "Physical density: 420",
@@ -127,6 +132,7 @@ fn google_pixel_android_14_15_16_virtual_display_and_notifications() {
     assert_eq!(d3.rotation, 1);
     assert_eq!(d3.rotation_degrees, 90);
     assert_eq!(d3.orientation, "landscape");
+    assert_eq!((d3.width, d3.height, d3.density), (Some(1280), Some(720), Some(240)));
 
     let notif_dump = concat!(
         "NotificationRecord(0x1234: pkg=com.google.android.gm user=UserHandle{0} id=101 key=0|com.google.android.gm|101|null|10055):\n",

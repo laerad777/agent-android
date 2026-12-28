@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_android_core::{AdbBackend, AndroidAction, AndroidBackend, AndroidClient};
-use agent_android_protocol::{AdbClient, AdbServerRpc, InputFastEvent};
+use agent_android_core::policy::ApprovalPolicyMode;
+use agent_android_protocol::{AdbClient, AdbServerRpc, InputFastEvent, ScreenGeometry};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,6 +48,11 @@ case "$*" in
   *screencap*) cat "{dir}/screen.png" ;;
   *--socket*) [ -f "{dir}/dead" ] && exit 1; echo "READY helper"; exec cat >/dev/null ;;
   *"uiautomator dump"*) [ -f "{dir}/blind" ] && exit 1; echo '<hierarchy><node text="DEFAULT_DISPLAY" bounds="[0,0][100,100]"/></hierarchy>' ;;
+  *"wm size"*) [ -f "{dir}/primary_missing" ] || echo 'Physical size: 1200x2560' ;;
+  *"wm density"*) [ -f "{dir}/primary_missing" ] || echo 'Physical density: 440' ;;
+  *"dumpsys display"*)
+    if [ -f "{dir}/display" ]; then cat "{dir}/display"
+    elif [ ! -f "{dir}/primary_missing" ]; then echo 'mCurrentOrientation=0'; fi ;;
 esac
 "#,
                 dir = dir.path().display()
@@ -249,6 +255,99 @@ async fn a_secondary_display_is_never_answered_with_the_default_one() {
         let (ax, _) = dump(default_display).await.unwrap();
         assert_eq!(ax.nodes[0].text, "DEFAULT_DISPLAY");
     }
+}
+
+const PRIMARY: &str = r#"Logical Displays: size=1
+  Display 0:
+    mDisplayId=0
+    mBaseDisplayInfo=DisplayInfo{"Synthetic main", displayId 0, displayGroupId 0, real 1200 x 2560, largest app 1200 x 2560, rotation 0, state ON, density 440 (440 x 440) dpi}
+    mOverrideDisplayInfo=null
+"#;
+const SECONDARY: &str = r#"  Display 7:
+    mDisplayId=7
+    mBaseDisplayInfo=DisplayInfo{"Synthetic external", displayId 7, displayGroupId 0, real 960 x 540, largest app 960 x 540, rotation 0, state ON, density 160 (160 x 160) dpi}
+    mOverrideDisplayInfo=DisplayInfo{"Synthetic external", displayId 7, displayGroupId 0, real 540 x 960, largest app 540 x 960, rotation 3, state ON, density 203 (160 x 160) dpi}
+"#;
+const NO_DISPLAY: Reply = Reply::Json(r#"{"ok":false,"error":"DISPLAY_NOT_FOUND"}"#);
+const ZERO_DISPLAY: Reply = Reply::Json(r#"{"ok":true,"display_id":7,"width":0,"height":0,"density_dpi":203,"rotation":3}"#);
+const WRONG_DISPLAY: Reply = Reply::Json(r#"{"ok":true,"display_id":0,"width":1200,"height":2560,"density_dpi":440,"rotation":0}"#);
+const LIVE_DISPLAY: Reply = Reply::Json(r#"{"ok":true,"display_id":7,"width":540,"height":960,"density_dpi":203,"rotation":3}"#);
+
+#[tokio::test]
+async fn adb_geometry_uses_only_the_requested_logical_display() {
+    for helper_reply in [NO_DISPLAY, ZERO_DISPLAY, WRONG_DISPLAY] {
+        let device = Device::new(move |_, command| match command {
+            "display_info" => match &helper_reply {
+                Reply::Json(value) => Reply::Json(value),
+                Reply::HangUp(_) => unreachable!(),
+            },
+            _ => OK,
+        }).await;
+        let geometry = |id| device.backend.get_geometry(Some(SERIAL), id);
+        let file = device.dir.path().join("display");
+        std::fs::write(&file, PRIMARY).unwrap();
+        let error = geometry(Some(7)).await.unwrap_err();
+        assert_eq!(error.code(), "GEOMETRY_UNAVAILABLE", "{error}");
+        assert!(error.to_string().contains("display 7"), "{error}");
+        assert!(device.backend.capture_screen(Some(SERIAL), true, Some(7), None).await.is_err());
+        std::fs::write(&file, format!("{}{SECONDARY}", PRIMARY.replace("size=1", "size=2"))).unwrap();
+        assert_eq!(geometry(Some(7)).await.unwrap(), ScreenGeometry::new(540, 960, 203, 270));
+        for id in [None, Some(0)] {
+            assert_eq!(geometry(id).await.unwrap(), ScreenGeometry::new(1200, 2560, 440, 0));
+        }
+        // A different display's ID inside the target block cannot supply its rotation or size.
+        std::fs::write(&file, format!("{PRIMARY}{}", SECONDARY.replace("displayId 7", "displayId 8"))).unwrap();
+        assert_eq!(geometry(Some(7)).await.unwrap_err().code(), "GEOMETRY_UNAVAILABLE");
+    }
+}
+
+#[tokio::test]
+async fn secondary_coordinate_action_retries_geometry_on_the_same_display() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let device = Device::new(move |_, command| match command {
+        "display_info" if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => NO_DISPLAY,
+        "display_info" => LIVE_DISPLAY,
+        "dump" => Reply::Json(r#"{"ok":true,"nodes":[{"text":"Gallery","class_name":"android.widget.Button","clickable":true,"visible":true,"bounds":{"x":250,"y":450,"width":50,"height":60}}]}"#),
+        _ => OK,
+    }).await;
+    let request = AndroidAction {
+        action: "tap".into(),
+        display_id: Some(7),
+        coord_space: Some("normalized".into()),
+        x: Some(0.5),
+        y: Some(0.5),
+        ..Default::default()
+    };
+    let result = device.client().act(&request).await.unwrap();
+    assert_eq!(result["x"], 270, "{result}");
+    assert_eq!(result["y"], 480, "{result}");
+    assert_eq!(device.count("inject_tap"), 1);
+}
+
+#[tokio::test]
+async fn primary_defaults_are_for_status_not_approval_or_coordinate_conversion() {
+    let device = Device::new(|_, command| match command {
+        "dump" => Reply::Json(r#"{"ok":true,"nodes":[{"text":"Transfer funds","class_name":"android.widget.Button","clickable":true,"visible":true,"bounds":{"x":0,"y":0,"width":100,"height":100}}]}"#),
+        _ => OK,
+    }).await;
+    let client = device.client().with_approval_mode(ApprovalPolicyMode::BrokerRequired);
+    let _ = device.backend.get_geometry(Some(SERIAL), Some(0)).await.unwrap();
+    std::fs::write(device.dir.path().join("primary_missing"), "").unwrap();
+    for id in [None, Some(0)] {
+        assert_eq!(device.backend.get_geometry(Some(SERIAL), id).await.unwrap(), ScreenGeometry::new(1080, 2400, 420, 0));
+        let request = AndroidAction {
+            action: "tap".into(),
+            display_id: id,
+            selector: Some(serde_json::json!({"text": "Transfer funds"})),
+            ..Default::default()
+        };
+        let error = client.act(&request).await.unwrap_err();
+        assert_eq!(error.code(), "GEOMETRY_UNAVAILABLE", "{error}");
+        assert!(error.to_string().contains("display 0"), "{error}");
+    }
+    assert_eq!(device.count("inject_tap"), 0);
+    let hover = AndroidAction { action: "uhid_mouse".into(), dx: Some(3), ..Default::default() };
+    assert!(client.act(&hover).await.is_ok());
 }
 
 #[tokio::test]
