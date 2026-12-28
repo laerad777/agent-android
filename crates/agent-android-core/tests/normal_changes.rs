@@ -67,7 +67,7 @@ impl Device {
 }
 
 fn tap() -> Value {
-    json!({"action": "tap", "selector": "송금"})
+    json!({"action": "tap", "selector": "송금", "session_key": "sess"})
 }
 
 async fn asked_again(a: &str, b: &str) -> bool {
@@ -88,7 +88,6 @@ async fn asked_again(a: &str, b: &str) -> bool {
     let receipt = broker.issue_receipt_for_card(&card, APP, 0).unwrap();
     device.show(b);
     let mut value = value;
-    value["session_key"] = json!("sess");
     value["approval_receipt"] = serde_json::to_value(receipt).unwrap();
     let action: AndroidAction = serde_json::from_value(value).unwrap();
     device
