@@ -1623,7 +1623,7 @@ impl McpServer {
                     .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
-                matches!(op.as_str(), "acquire" | "release" | "renew")
+                op != "status"
             }
             "connect" => {
                 let op = args
@@ -10748,10 +10748,56 @@ mod tests {
         handle.abort();
     }
 
+    fn workflow_test_endpoint(dir: &Path, name: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            dir.join(format!("{name}.sock"))
+        }
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            PathBuf::from(format!(
+                r"\\.\pipe\agent-android-{}-{name}",
+                std::process::id()
+            ))
+        }
+    }
+
     #[tokio::test]
     async fn a_read_only_server_lists_tool_groups_but_does_not_change_them() {
         let tmp = tempfile::tempdir().unwrap();
-        let srv = mock_arc_server(false, tmp.path());
+        let endpoint = workflow_test_endpoint(tmp.path(), "workflows");
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let ip = endpoint.clone();
+        let daemon = tokio::spawn(async move {
+            agent_android_core::ipc::serve_ipc_until(ip, client, std::future::pending()).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !agent_android_core::ipc::daemon_is_alive(&endpoint).await {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("test daemon did not accept local IPC");
+        let srv = McpServer::new(
+            Arc::new(AndroidClient::mock(
+                false,
+                false,
+                false,
+                None,
+                Some(tmp.path()),
+            )),
+            "android_",
+            None,
+            SchemaProfile::default(),
+        )
+        .with_daemon_endpoint(endpoint);
         assert!(srv.workflows.is_tool_enabled("pause"));
         let listed = srv
             .call_tool("android_manage_workflows", json!({ "action": "list" }))
@@ -10769,30 +10815,79 @@ mod tests {
         }
         assert!(srv.workflows.is_tool_enabled("pause"));
         assert!(srv.workflows.is_tool_enabled("estop"));
+        daemon.abort();
     }
 
-    #[test]
-    fn every_tool_refuses_arguments_that_are_not_an_object() {
+    #[tokio::test]
+    async fn authorized_workflow_changes_keep_safety_tools_callable() {
         let tmp = tempfile::tempdir().unwrap();
-        let srv = mock_arc_server(false, tmp.path());
-        let err = srv.admit_call("status", &json!(["not", "an", "object"]));
-        assert!(err.is_err(), "{err:?}");
-        assert!(
-            format!("{err:?}").contains("INVALID_PARAMS") || format!("{err:?}").contains("JSON object"),
-            "{err:?}"
-        );
+        let srv = mock_arc_server(true, tmp.path());
+        for group in WorkflowGroup::ALL {
+            let result = srv
+                .call_tool(
+                    "android_manage_workflows",
+                    json!({"action":"disable", "group":group.as_str()}),
+                )
+                .await;
+            assert_eq!(result["isError"], false, "{result}");
+        }
+        for name in ["android_pause", "android_estop", "android_manage_workflows"] {
+            assert!(srv.active_tools().iter().any(|t| t.name == name), "{name}");
+        }
+        let result = srv
+            .call_tool("android_estop", json!({"action":"status"}))
+            .await;
+        assert_eq!(result["isError"], false, "{result}");
+    }
+
+    #[tokio::test]
+    async fn every_tool_refuses_arguments_that_are_not_an_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        for control in [false, true] {
+            let srv = mock_arc_server(control, tmp.path());
+            for def in srv.active_tools() {
+                for args in [
+                    json!([]),
+                    json!(["not an object"]),
+                    json!(1),
+                    json!("not an object"),
+                ] {
+                    let result = srv.call_tool(&def.name, args).await;
+                    assert_eq!(result["isError"], true, "{}: {result}", def.name);
+                    assert!(
+                        result["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("INVALID_PARAMS"),
+                        "{}: {result}",
+                        def.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn unknown_mutating_tool_is_refused_in_a_read_only_session() {
         let tmp = tempfile::tempdir().unwrap();
         let srv = mock_arc_server(false, tmp.path());
-        let err = srv.enforce_local_control_policy("brand_new_tool", &json!({}));
-        assert!(err.is_err(), "{err:?}");
-        assert!(
-            format!("{err:?}").contains("CONTROL_DISABLED"),
-            "{err:?}"
-        );
+        for (tool, field) in [
+            ("brand_new_tool", "action"),
+            ("connect", "action"),
+            ("dnd", "action"),
+            ("vdisplay", "action"),
+            ("otg", "action"),
+            ("manage_workflows", "action"),
+            ("logcat", "action"),
+            ("record", "action"),
+            ("control_lock", "operation"),
+            ("mux_lease", "operation"),
+        ] {
+            let err = srv
+                .admit_call(tool, &json!({field: "unknown_operation"}))
+                .unwrap_err();
+            assert_eq!(err.code(), "CONTROL_DISABLED", "{tool}: {err:?}");
+        }
     }
 
     #[tokio::test]
@@ -10804,10 +10899,15 @@ mod tests {
             ("timeline_path", "b.json"),
             ("otel_path", "c.json"),
         ] {
-            let res = srv.call_tool("android_diagnose", json!({ alias: file })).await;
+            let res = srv
+                .call_tool("android_diagnose", json!({ alias: file }))
+                .await;
             assert_eq!(res.get("isError"), Some(&json!(true)), "{alias} {res}");
             let text = res["content"][0]["text"].as_str().unwrap_or("");
-            assert!(text.contains("INVALID_PARAMS") || text.contains(alias), "{alias} {res}");
+            assert!(
+                text.contains("INVALID_PARAMS") || text.contains(alias),
+                "{alias} {res}"
+            );
         }
         let out = tmp.path().join("exports/report.html");
         let res = srv
@@ -10819,5 +10919,4 @@ mod tests {
         // May fail for other device reasons in mock; alias refusal above is the gate.
         let _ = (res, out);
     }
-
 }
