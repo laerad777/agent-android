@@ -507,6 +507,154 @@ async fn protected_black_and_bad_captures_are_disclosed_and_bound_to_text() {
     }
 }
 
+fn dark_png(w: u32, h: u32, marks: &[(u32, u32, u32, u32)], gray: u8) -> Vec<u8> {
+    let mut frame = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 255]));
+    for &(x, y, width, height) in marks {
+        for y in y..y + height {
+            for x in x..x + width {
+                frame.put_pixel(x, y, Rgba([gray, gray, gray, 255]));
+            }
+        }
+    }
+    encoded(frame)
+}
+
+#[tokio::test]
+async fn black_with_only_status_or_navigation_icons_is_not_a_picture_of_the_app() {
+    for (scale, landscape) in [(1, false), (3, false), (1, true), (3, true)] {
+        let (w, h) = if landscape { (640, 360) } else { (360, 640) };
+        let bank = Bank::new();
+        bank.backend.state.lock().unwrap().geometry = ScreenGeometry::new(
+            w * scale,
+            h * scale,
+            160 * scale,
+            if landscape { 90 } else { 0 },
+        );
+        let pay = format!(
+            r#"<node package="{APP}" class="android.widget.Button" text="송금" clickable="true" enabled="true" bounds="[{},{}][{},{}]"/>"#,
+            180 * scale,
+            (h - 180) * scale,
+            340 * scale,
+            (h - 130) * scale
+        );
+        let side = if scale == 3 { 8 } else { w - 10 };
+        let bars: &[&[_]] = &[
+            &[(8, 6, 20, 9), (w - 40, 7, 9, 8), (w - 25, 7, 14, 8)],
+            &[(w / 2 - 26, h - 13, 52, 4)],
+            &[(side, h / 2 - 26, 4, 52)],
+        ];
+        for (i, marks) in bars.iter().enumerate() {
+            if i == 2 && !landscape {
+                continue;
+            }
+            let marks: Vec<_> = marks
+                .iter()
+                .map(|&(x, y, w, h)| (x * scale, y * scale, w * scale, h * scale))
+                .collect();
+            bank.frame(dark_png(w * scale, h * scale, &marks, 240));
+            for xml in [
+                String::new(),
+                format!(
+                    r#"<node package="{APP}" class="android.webkit.WebView" bounds="[0,0][{},{}]"/>"#,
+                    w * scale,
+                    h * scale
+                ),
+            ] {
+                bank.nodes(&xml);
+                let e = bank.send(json!({"action":"tap","x":260 * scale,"y":(h - 155) * scale,"label":"송금","confirm_risky":true}), None).await.unwrap_err();
+                assert_eq!(
+                    e["error"], "SCREEN_UNREADABLE",
+                    "{scale}x landscape={landscape} strip={i}: {e}"
+                );
+                assert!(e["details"]["card_id"].is_null(), "{e}");
+                assert_eq!(bank.presses(), 0);
+            }
+            bank.nodes(&pay);
+            let e = bank.press(None).await.unwrap_err();
+            let card_id = e["details"]["card_id"].as_str().unwrap();
+            let card = bank.client.approval_broker().get_card(card_id).unwrap();
+            assert!(
+                card.summary.contains("picture could not be checked"),
+                "{}",
+                card.summary
+            );
+        }
+        let (receipt, _) = bank.approve(&bank.press(None).await.unwrap_err());
+        bank.press(Some(&receipt)).await.unwrap();
+        assert_eq!(bank.presses(), 1);
+    }
+}
+
+#[tokio::test]
+async fn small_grey_text_at_the_top_of_a_dark_app_counts_and_unknown_chrome_stays_bound() {
+    for (window, top) in [("", 24), (r#"window-bounds="[0,0][360,18]""#, 18)] {
+        for change_app in [true, false] {
+            if !change_app && !window.is_empty() {
+                continue;
+            }
+            let bank = Bank::new();
+            if !window.is_empty() {
+                bank.nodes(&format!(r#"<node package="com.android.systemui" class="android.widget.TextView" resource-id="com.android.systemui:id/clock" text="12:34" bounds="[4,2][32,16]" {window}/>{PAY}"#));
+            }
+            let app_line = (55, top, 20, 6);
+            // The second mark is in an *unidentified* status strip, so it is bound too.
+            let frame = |text, edge| dark_png(360, 640, &[text, edge, (12, 6, 12, 8)], 16);
+            bank.frame(frame(app_line, (290, 6, 8, 7)));
+            let (old, summary) = bank.approve(&bank.press(None).await.unwrap_err());
+            assert!(!summary.contains("not checked"), "{summary}");
+            if change_app {
+                bank.frame(frame((55, top, 21, 6), (290, 6, 8, 7)));
+            } else {
+                bank.frame(frame(app_line, (290, 6, 9, 7)));
+            }
+            assert_fresh_picture_approval(&bank, &old, "dark app").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn measured_navigation_windows_set_the_app_edge() {
+    for (w, h, bounds, window, mark) in [
+        (
+            360,
+            640,
+            "[130,622][230,636]",
+            "[0,616][360,640]",
+            (100, 610, 20, 6),
+        ),
+        (
+            640,
+            500,
+            "[628,200][637,300]",
+            "[616,0][640,500]",
+            (608, 95, 8, 6),
+        ),
+    ] {
+        let bank = Bank::new();
+        bank.backend.state.lock().unwrap().geometry = ScreenGeometry::new(w, h, 160, 0);
+        bank.nodes(&format!(r#"<node package="com.android.systemui" class="android.view.View" resource-id="com.android.systemui:id/navigation_handle" bounds="{bounds}" window-bounds="{window}"/>{PAY}"#));
+        let nav = if w > h {
+            (630, 240, 4, 15)
+        } else {
+            (150, 625, 15, 4)
+        };
+        bank.frame(dark_png(w, h, &[nav], 110));
+        let (old, summary) = bank.approve(&bank.press(None).await.unwrap_err());
+        assert!(
+            summary.contains("picture could not be checked"),
+            "{summary}"
+        );
+        bank.frame(dark_png(w, h, &[nav, mark], 16));
+        let err = bank.press(Some(&old)).await.unwrap_err();
+        assert_eq!(bank.presses(), 0);
+        let (fresh, summary) = bank.approve(&err);
+        assert_ne!(old.card_id, fresh.card_id);
+        assert!(!summary.contains("not checked"), "{summary}");
+        bank.press(Some(&fresh)).await.unwrap();
+        assert_eq!(bank.presses(), 1);
+    }
+}
+
 #[tokio::test]
 async fn either_direction_of_picture_availability_change_needs_a_new_card() {
     for starts_secure in [true, false] {

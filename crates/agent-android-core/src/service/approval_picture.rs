@@ -133,47 +133,26 @@ impl PictureFrame {
                 }) && landings.iter().all(|b| !area.intersects(rect(*b)))
             })
         };
-        let mut bright_top = None;
-        let mut bright_bottom = None;
-        for b in bars.iter().filter_map(|n| n.window_bounds) {
-            if b.width >= g.width as i32 / 2 {
-                if b.y == 0 {
-                    bright_top = Some(rect(b).bottom);
-                } else if b.y2() == g.height as i32 {
-                    bright_bottom = Some(rect(b).y);
-                }
-            }
-        }
-        // As on the unreadable-screen path, infer a *uniform* system strip for the protected
-        // black check only. An unlabelled app header still belongs in the picture evidence.
-        let strip = |dp: f64, reverse: bool| {
-            let at = |x, y| *rgba.get_pixel(x, if reverse { h - 1 - y } else { y });
-            let base = at(0, 0);
-            let max = (dp * g.scale * sy).round() as u32;
-            (1..=max.min(h / 4))
-                .find(|&y| {
-                    let inner = at(0, y);
-                    inner != base
-                        && (0..w)
-                            .all(|x| at(x, 0) == base && at(x, y - 1) == base && at(x, y) == inner)
-                })
-                .unwrap_or(0) as usize
-        };
-        let top = bright_top.unwrap_or_else(|| strip(48.0, false));
-        let bottom = bright_bottom.unwrap_or_else(|| height - strip(64.0, true));
-        if top >= bottom {
-            return None;
-        }
+        // Only the app area can establish availability: protected app pixels can be black
+        // while the compositor still supplies readable status icons or a navigation handle.
+        let app = app_picture_area(
+            &rgba,
+            g,
+            bars.iter().filter_map(|n| n.window_bounds).map(rect),
+        );
         let mut pixels = rgba.into_raw();
         let stride = width * 4;
-        // Exact black (or transparent) is unavailable. Preserve dark themes and small bright
-        // text on black; the old percentage threshold dropped real low-contrast content.
+        // Exact black (or transparent) is unavailable. Even a few dim glyphs in the app area
+        // count. Dock/edge inference is never used to mask the subsequent binding.
         let lit = |p: &[u8; 4]| p[3] != 0 && (p[0] != 0 || p[1] != 0 || p[2] != 0);
-        if !pixels[top * stride..bottom * stride]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(lit)
+        if app.x >= app.right
+            || !(app.y..app.bottom).any(|y| {
+                pixels[y * stride + app.x * 4..y * stride + app.right * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(lit)
+            })
         {
             return None;
         }
@@ -350,6 +329,66 @@ impl PictureFrame {
             .filter_map(|(name, on)| on.then_some(name))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+fn app_picture_area(
+    rgba: &image::RgbaImage,
+    g: ScreenGeometry,
+    windows: impl Iterator<Item = Rect>,
+) -> Rect {
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    let px = |dp: f64, logical, physical| {
+        (dp * g.scale * physical as f64 / f64::from(logical)).round() as usize
+    };
+    let mut status = None;
+    let mut nav = None;
+    let (mut left, mut right) = (0, w);
+    for b in windows {
+        if b.right - b.x >= w / 2 && b.bottom - b.y <= h / 4 {
+            if b.y == 0 {
+                status = Some(status.map_or(b.bottom, |y: usize| y.max(b.bottom)));
+            } else if b.bottom == h {
+                nav = Some(nav.map_or(b.y, |y: usize| y.min(b.y)));
+            }
+        } else if b.bottom - b.y >= h / 2 && b.right - b.x <= w / 4 {
+            if b.x == 0 {
+                left = left.max(b.right);
+            } else if b.right == w {
+                right = right.min(b.x);
+            }
+        }
+    }
+    // A uniform band may reveal a taller bar (cutout or OEM chrome) without window
+    // metadata. This heuristic affects availability only, not what the card binds.
+    let strip = |typical: f64, max: f64, reverse: bool| {
+        let at = |x, y| rgba.get_pixel(x as u32, (if reverse { h - 1 - y } else { y }) as u32);
+        let base = at(0, 0);
+        let typical = px(typical, g.height, h).min(h / 4);
+        ((typical + 1)..=px(max, g.height, h).min(h / 4))
+            .find(|&y| {
+                let inner = at(0, y);
+                inner != base
+                    && (0..w).all(|x| at(x, 0) == base && at(x, y - 1) == base && at(x, y) == inner)
+            })
+            .unwrap_or(typical)
+    };
+    let side_measured = left != 0 || right != w;
+    if w > h && !side_measured && nav.is_none() {
+        left = px(48.0, g.width, w).min(w / 4);
+        right = w - left;
+    }
+    Rect {
+        x: left,
+        right,
+        y: status.unwrap_or_else(|| strip(24.0, 48.0, false)),
+        bottom: nav.unwrap_or_else(|| {
+            if side_measured {
+                h
+            } else {
+                h - strip(48.0, 64.0, true)
+            }
+        }),
     }
 }
 
