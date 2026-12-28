@@ -377,7 +377,7 @@ where
     F: std::future::Future<Output = ()>,
 {
     if let Some(parent) = endpoint.parent() {
-        crate::runtime_paths::ensure_private_dir(parent)?;
+        crate::runtime_paths::create_missing_private_dirs(parent)?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(&endpoint) {
         if meta.file_type().is_symlink() {

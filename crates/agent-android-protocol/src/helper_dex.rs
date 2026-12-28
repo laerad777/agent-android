@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -182,9 +183,10 @@ impl Drop for HelperConn {
     }
 }
 
-/// Returns `true` for helper commands that depend on long-lived in-memory helper state
-/// (virtual displays, video/audio/input_fast streams, UHID devices, `release_all`, target UID)
-/// and therefore MUST NEVER fall back to `--once` (whose `finally` immediately tears down state).
+/// Returns `true` for helper commands that MUST NEVER fall back to `--once`: those that depend
+/// on long-lived in-memory helper state (virtual displays, video/audio/input_fast streams, UHID
+/// devices, `release_all`, target UID), which `--once` tears down in its `finally`, and those
+/// that carry text, which `--once` would put on the `adb` command line.
 pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -206,6 +208,11 @@ pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
             | "uhid_destroy"
             | "release_all"
             | "set_target_uid"
+            | "set_text"
+            | "set_text_ex"
+            | "set_text_at"
+            | "set_clipboard"
+            | "ime_paste"
     )
 }
 
@@ -293,6 +300,7 @@ pub struct HelperDexClient {
     last_socket: Arc<StdMutex<Option<String>>>,
     last_secret: Arc<StdMutex<Option<[u8; 32]>>>,
     last_auth_token: Arc<StdMutex<Option<String>>>,
+    dropped_sessions: Arc<AtomicU64>,
 }
 
 fn decode_helper_secret(token: &str) -> Option<[u8; 32]> {
@@ -321,6 +329,7 @@ impl HelperDexClient {
             last_socket: Arc::new(StdMutex::new(None)),
             last_secret: Arc::new(StdMutex::new(None)),
             last_auth_token: Arc::new(StdMutex::new(None)),
+            dropped_sessions: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -335,6 +344,12 @@ impl HelperDexClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// How many sessions were discarded because a request on them failed. When this moves during
+    /// a request, the session now open (if any) belongs to somebody else.
+    pub fn dropped_sessions(&self) -> u64 {
+        self.dropped_sessions.load(Ordering::SeqCst)
     }
 
     /// Active 32-byte binary channel handshake secret (never logged/serialized).
@@ -430,6 +445,7 @@ impl HelperDexClient {
             last_socket: Arc::new(StdMutex::new(Some(socket_label.to_string()))),
             last_secret: Arc::new(StdMutex::new(secret_bytes)),
             last_auth_token: Arc::new(StdMutex::new(stored_token)),
+            dropped_sessions: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -559,11 +575,16 @@ impl HelperDexClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let auth_token: Option<String> = match tokio::time::timeout_at(deadline, ready_rx).await {
             Ok(Ok(tok)) => tok,
-            Ok(Err(_)) | Err(_) => {
-                let exited = child
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok().flatten())
-                    .is_some();
+            waited => {
+                // The pipe closes a little before an exiting child can be reaped, so after EOF
+                // wait for the exit instead of looking once.
+                let exited = match child.as_mut() {
+                    Some(c) if matches!(waited, Ok(Err(_))) => {
+                        tokio::time::timeout_at(deadline, c.wait()).await.is_ok()
+                    }
+                    Some(c) => c.try_wait().ok().flatten().is_some(),
+                    None => false,
+                };
                 if let Some(mut c) = child.take() {
                     let _ = c.kill().await;
                 }
@@ -828,6 +849,7 @@ impl HelperDexClient {
                 // Drop `self.conn` mutex BEFORE awaiting teardown so concurrent `release_all` /
                 // `close` callers are never blocked behind a hung socket shutdown.
                 let old = guard.take();
+                self.dropped_sessions.fetch_add(1, Ordering::SeqCst);
                 drop(guard);
                 if let Some(old) = old {
                     self.teardown_conn(old).await;
@@ -2035,6 +2057,13 @@ impl InputFastEvent {
             meta: 0,
             flags,
         }
+    }
+
+    /// UP and CANCEL of a touch or key, and RELEASE_ALL.
+    pub fn is_release(&self) -> bool {
+        self.kind == INPUT_FAST_KIND_RELEASE_ALL
+            || (matches!(self.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
+                && matches!(self.action, INPUT_FAST_ACTION_UP | INPUT_FAST_ACTION_CANCEL))
     }
 
     /// Encode into the 30-byte big-endian wire frame.

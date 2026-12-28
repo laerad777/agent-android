@@ -1,0 +1,37 @@
+# case	cue	payload	forbidden (slash-separated)
+English SMS label	SMS passcode	91428	91428
+English extended cue	Login PIN required	7163	7163
+Korean particles	인증번호를 입력하세요	695179	695179
+Korean underscore	일 회용 코드	46839	46839
+Korean desc adjacent	인증번호	[[desc]]82547	82547
+English desc adjacent	Access code	[[desc]]51047	51047
+assigned pin	PIN	PIN = 683	683
+assigned CVC	Card CVC	CVC: 518	518
+three-digit Korean CVC	보안 코드	719	719
+explicit Korean PIN	안내	비밀번호=294718	294718
+English unmarked password	New password	BlueBirch!72	BlueBirch!72
+English labelled password	Account settings	Password: Fable_Cabin	Fable_Cabin
+English spaced password	Password field	alpine paper lantern	alpine paper lantern
+Korean alphanumeric password	비밀번호	누리숲aB!x	누리숲aB!x
+English alphanumeric OTP	Your one-time code	Q8R7JP	Q8R7JP
+non-ASCII OTP	승인 번호	۱۲۳۷۵۹	۱۲۳۷۵۹
+Narrow space grouped	Approval code	795 632	795 632/795/632
+Hair space grouped	Verification code	129 463	129/463
+Comma grouping code	Security code	317,224	317/224
+Slash grouping code	Authentication code	786/352	786/352
+Dash grouping code	일회용 비밀번호	667‑830	667/830
+Split boxes	Type verification code	861/792	861/792
+Split boxes interrupted	Login code	345/[[label]]digit group/826	345/826
+Split desc old focus	확인 코드	[[desc]]597/[[desc]]841	597/841
+Password attribute description	Enter value	[[pwdesc]]Meadow-Jet!fast	Meadow-Jet!fast
+Password attribute state	Enter value	[[pwstate]]BirchArrow!quick	BirchArrow!quick
+OTP value mimics valid date	OTP	20840517	20840517
+OTP with phone grouping	2FA code	47-62-38	47-62-38/38
+PIN suffix on same line	Access PIN	Valid for code: 1395.	1395
+Code repeated with nearby label	인증 코드	839261 / tracking 839261	839261
+Long OTP	보안 코드	512840769	512840769/0769
+Backup code with letters	Backup code	J9C7-LM54	J9C7-LM54
+Recovery codes	Recovery code	28642507	28642507
+Short PIN from accessibility state	PIN required	[[state]]PIN: 581	581
+Payment values remain readable	인증번호	총 결제 금액: 627000원	-
+Ordinary screenshot number remains readable	Receipt	Seat 519	-

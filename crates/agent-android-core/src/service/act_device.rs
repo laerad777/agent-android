@@ -5,20 +5,27 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_android_protocol::{
-    AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_KIND_TOUCH, InputFastEvent,
-    LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
-    ascii_to_hid_chord, discover_usb_aoa_devices, encode_aoa_keyboard_report,
-    encode_aoa_mouse_report, resolve_key_spec,
+    AoaControlTransport, AoaHidSession, AxNode, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE,
+    HID_MOUSE_BTN_RIGHT, INPUT_FAST_ACTION_CANCEL, INPUT_FAST_ACTION_DOWN,
+    INPUT_FAST_KIND_KEY, INPUT_FAST_KIND_RELEASE_ALL, INPUT_FAST_KIND_TOUCH,
+    InputFastEvent, LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult,
+    ScreenGeometry, android_key_to_hid_usage, ascii_to_hid_chord, discover_usb_aoa_devices,
+    encode_aoa_keyboard_report, encode_aoa_mouse_report, resolve_key_spec,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
+use super::act::{GesturePath, PressScreen, SILENT_WEB_PAGE};
 use super::*;
 use crate::control_lock::{ControlLockResponse, ControlLockWaitResponse, WaitLockOptions};
 use crate::error::{CoreError, CoreResult, Outcome};
+use crate::press_gate::{self, PressAt, ScreenPress};
 use crate::policy::{
-    BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad, inspect_tap_risk_with_packages,
+    ApprovalPolicyMode, BlockedAppTapGuard, TapRisk, detect_hidden_secure_keypad,
+    first_risk, focused_control, inspect_slide_start, inspect_tap_risk_with_packages,
+    inspect_untargeted_press_risk,
+    is_on_silent_web_page, is_sensitive_screen, may_press_silent_web_page, pressed_control,
     match_financial_action_label, match_irreversible_destructive_label, sensitive_packages_by_area,
 };
 use crate::quarantine::HIDInputQuarantine;
@@ -119,10 +126,19 @@ impl AndroidClient {
         triggered_by: &str,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
-        let rec = self
+        let triggered = self
             .estop
-            .trigger(reason.as_deref().unwrap_or(""), triggered_by)?;
-        self.policy.pause(Some(format!("E-STOP: {}", rec.reason)));
+            .trigger(reason.as_deref().unwrap_or(""), triggered_by);
+        let pause_reason = triggered
+            .as_ref()
+            .map_or_else(|_| reason.clone().unwrap_or_default(), |rec| rec.reason.clone());
+        self.policy.pause(Some(format!("E-STOP: {pause_reason}")));
+        // Before anything that can fail, such as writing the stop or lock files.
+        let release_res = self
+            .backend
+            .release_all_inputs(self.eff_serial(serial))
+            .await;
+        let rec = triggered?;
         let takeover_gen = self.takeover_guard.increment()?;
         let primary_epoch = if let Ok(ilux_rt) = self.ilux_runtime() {
             if ilux_rt.mode() == crate::ilux_cutover::IluxCutoverMode::Primary {
@@ -141,10 +157,6 @@ impl AndroidClient {
             .force_release_on_estop()?
             .max(primary_epoch);
         self.clear_observed_epoch(None, None);
-        let release_res = self
-            .backend
-            .release_all_inputs(self.eff_serial(serial))
-            .await;
         let mut out = json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
@@ -190,21 +202,53 @@ impl AndroidClient {
     /// Inspect persistent HID input quarantine status for `serial`.
     pub fn quarantine_status(&self, serial: Option<&str>) -> CoreResult<Value> {
         let eff = self.effective_quarantine_serial(serial);
-        let rec = self.quarantine.status(&eff)?;
+        let records = self.quarantine.records()?;
+        let hash = HIDInputQuarantine::serial_hash_prefix(&eff);
+        // A call without a known device is refused by any record.
+        let rec = records
+            .iter()
+            .find(|r| r.serial_hash == hash)
+            .or_else(|| records.first().filter(|_| eff == UNKNOWN_SERIAL));
         Ok(json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
             "quarantined": rec.is_some(),
-            "serial_hash": HIDInputQuarantine::serial_hash_prefix(&eff),
+            "serial_hash": hash,
             "record": rec,
+            "records": records,
         }))
     }
 
     /// Operator-only local terminal clear of HID quarantine for `serial` (refuses agent
     /// descendants). Never exposed over daemon IPC or MCP.
+    ///
+    /// Every lifted quarantine is written to the audit log and announced to whoever drives the
+    /// device next: a process of the same user that detached itself cannot be told from a person.
     pub fn quarantine_clear_local(&self, serial: Option<&str>) -> CoreResult<Value> {
         let eff = self.effective_quarantine_serial(serial);
-        let cleared = self.quarantine.clear_operator_only(&eff)?;
+        let mut lifted = Vec::new();
+        // A call that names no device also lifts the record of one nobody knew.
+        let unknown = (self.named_serial(serial).is_none() && eff != UNKNOWN_SERIAL)
+            .then_some(UNKNOWN_SERIAL);
+        for key in std::iter::once(eff.as_str()).chain(unknown) {
+            if self.quarantine.clear_operator_only(key)? {
+                lifted.push(HIDInputQuarantine::serial_hash_prefix(key));
+            }
+        }
+        for hash in &lifted {
+            self.policy.record_audit(
+                "quarantine_clear",
+                &json!({ "serial_hash": hash }),
+                Outcome::Done.as_str(),
+                true,
+                None,
+            );
+            self.steering.push(
+                &format!("Notice: the HID input quarantine of device {hash} was cleared."),
+                "quarantine_clear",
+            )?;
+        }
+        let cleared = !lifted.is_empty();
         Ok(json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
@@ -241,11 +285,8 @@ impl AndroidClient {
     pub async fn keep_awake_heartbeat(&self, serial: Option<&str>) -> CoreResult<Value> {
         self.estop.check_fast()?;
         self.enforce_control_enabled_and_not_paused("keep_awake_heartbeat")?;
-        let eff_serial = self.effective_quarantine_serial(serial);
-        self.quarantine.assert_not_quarantined(&eff_serial)?;
-        if eff_serial != "default" {
-            self.quarantine.assert_not_quarantined("default")?;
-        }
+        self.identify_device(serial).await;
+        self.assert_device_not_quarantined(serial)?;
         self.taint.assert_clean()?;
         if self.effective_has_active_lease()? {
             let keys: Vec<String> = self
@@ -853,12 +894,8 @@ impl AndroidClient {
                         )
                         .await
                     {
-                        let (sw, sh) = self
-                            .backend
-                            .get_geometry(target_opt, display_id)
-                            .await
-                            .map(|g| (g.width, g.height))
-                            .unwrap_or((1080, 2400));
+                        let geom = self.backend.get_geometry(target_opt, display_id).await?;
+                        let (sw, sh) = (geom.width, geom.height);
                         for (pkg, _) in
                             sensitive_packages_by_area(&self.policy, &ax.nodes, sw, sh, 0.15)
                         {
@@ -894,8 +931,10 @@ impl AndroidClient {
         }
 
         let started = Instant::now();
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.identify_device(serial).await;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("vdisplay")?;
             let mut fg_pkgs = self
@@ -945,6 +984,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -1041,7 +1081,10 @@ impl AndroidClient {
         let act = action.trim().to_ascii_lowercase();
         match act.as_str() {
             "start" => {
-                self.preflight_mutation_for_serial(serial, None, None)?;
+                self.identify_device(serial).await;
+                let dispatch = self.preflight_mutation_for_serial(serial, None, None).await?;
+                // A host-side capture: nothing on the device is left unknown.
+                self.taint.end_dispatch(dispatch);
                 self.enforce_control_enabled_and_not_paused("logcat_start")?;
                 self.effective_check_admitted(None)?;
                 let target = self.backend.resolve_serial(self.eff_serial(serial)).await?;
@@ -1060,6 +1103,23 @@ impl AndroidClient {
             }
             "read" => {
                 let mut out = self.logcat.read(filter)?;
+                let messages = out
+                    .get_mut("entries")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| match entry.get_mut("message") {
+                        Some(Value::String(message)) => Some(message),
+                        _ => None,
+                    })
+                    .collect();
+                // Which lines a pattern matches would say what a withheld line holds.
+                if self.backend.withhold_secrets(messages)? && filter.grep.is_some() {
+                    return Err(CoreError::policy(
+                        "SECRET_ON_SCREEN",
+                        "Logcat `grep` is refused while a filled secret is known; filter by tag, level or pid.",
+                    ));
+                }
                 if crate::privacy::privacy_mode_env_enabled() {
                     if let Some(entries) = out.get_mut("entries").and_then(Value::as_array_mut) {
                         for entry in entries {
@@ -1131,8 +1191,10 @@ impl AndroidClient {
         match act.as_str() {
             "start" => {
                 let started = Instant::now();
+                let mut dispatch = None;
                 let res = async {
-                    self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+                    self.identify_device(serial).await;
+                    dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
                     self.effective_check_admitted(session_key)?;
                     // P0-CO-03: `record start` enforces allow_control, !is_paused(), and non-bypassable
                     // live foreground + overlay sensitive-app gating (`stop`/`status` remain read-only).
@@ -1225,6 +1287,7 @@ impl AndroidClient {
                     started,
                     &res,
                 );
+                self.taint.end_dispatch(dispatch);
                 res
             }
             "stop" => Ok(self.recorder.stop(false).await?),
@@ -1250,8 +1313,9 @@ impl AndroidClient {
         control_epoch: Option<u64>,
     ) -> CoreResult<Value> {
         let started = Instant::now();
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation(control_epoch, session_key)?;
+            dispatch = self.preflight_mutation(control_epoch, session_key).await?;
             self.enforce_control_enabled_and_not_paused("pair_wifi")?;
             self.effective_check_admitted(session_key)?;
             if self.is_mock() {
@@ -1285,6 +1349,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
@@ -1342,8 +1407,9 @@ impl AndroidClient {
         }
 
         let started = Instant::now();
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation(control_epoch, session_key)?;
+            dispatch = self.preflight_mutation(control_epoch, session_key).await?;
             self.enforce_control_enabled_and_not_paused(&format!("connect:{op}"))?;
             self.effective_check_admitted(session_key)?;
 
@@ -1672,23 +1738,61 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.taint.end_dispatch(dispatch);
         res
     }
 
     /// High-frequency 30B binary `InputFast` event dispatch (`localabstract:<sock>_input`),
     /// strictly gated by `allow_control`, `!is_paused()`, `preflight_mutation`, and live
-    /// foreground sensitive-app checks.
+    /// foreground sensitive-app checks. `confirm_risky` approves a press that needs approval.
     pub async fn send_input_fast(
         &self,
         events: &[InputFastEvent],
         serial: Option<&str>,
         session_key: Option<&str>,
         control_epoch: Option<u64>,
+        confirm_risky: bool,
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
+        self.identify_device(serial).await;
+        let guard_serial = self.effective_quarantine_serial(serial);
+        if !events.is_empty() && events.iter().all(InputFastEvent::is_release) {
+            self.follow_fingers(&guard_serial, events);
+            // Lifting fingers is not refused for a taint or a quarantine, so there is no preflight;
+            // a lost release still owes a quarantine that has to outlive a failed save.
+            let mut dispatch = None;
+            if self.policy.allow_control {
+                // A release goes out even when it cannot be written ahead.
+                dispatch = self.taint.begin_dispatch().ok().flatten();
+                let _ = self.owe_quarantine(&mut dispatch, "send_input_fast", serial);
+            }
+            let res = self.release_input_fast(events, target_opt).await;
+            self.finish_mutation_for_serial(
+                "send_input_fast",
+                Some(format!("release:{}", events.len())),
+                None,
+                serial,
+                control_epoch,
+                started,
+                &res,
+            );
+            self.end_dispatch(dispatch);
+            return res;
+        }
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.identify_device(serial).await;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
+            if let Some(dispatch) = &dispatch {
+                let down = events.iter().find(|e| e.kind == INPUT_FAST_KIND_TOUCH);
+                let aim = down.map_or_else(
+                    || "the focused control".to_string(),
+                    |e| format!("point ({}, {})", e.x, e.y),
+                );
+                dispatch.describe("send_input_fast", &aim);
+            }
+            self.owe_quarantine(&mut dispatch, "send_input_fast", serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused("send_input_fast")?;
             let mut fg_pkgs = self
@@ -1697,49 +1801,50 @@ impl AndroidClient {
                 .await
                 .map(|fg| fg.visible_packages)
                 .unwrap_or_default();
-            let live_ax = match self
-                .backend
-                .dump_ax_tree(target_opt, false, false, None, Some(Duration::from_secs(4)))
-                .await
-            {
-                Ok((dump, _)) => {
-                    let (sw, sh) = self
-                        .backend
-                        .get_geometry(target_opt, None)
-                        .await
-                        .map(|g| (g.width, g.height))
-                        .unwrap_or((1080, 2400));
-                    Some((dump.nodes, sw, sh))
-                }
-                Err(_) => self
-                    .last_obs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
+            // The display that is pressed is the one to look at.
+            let display = |e: &InputFastEvent| u32::try_from(e.display_id).ok().filter(|&id| id > 0);
+            let display_id = events.iter().find_map(display);
+            let mut screen = self.read_press_screen(target_opt, display_id, false).await;
+            if events.iter().any(|e| display(e) != display_id) {
+                screen.unreadable = Some("the events go to more than one display".to_string());
+            }
+            let has_touch = events.iter().any(|e| e.kind == INPUT_FAST_KIND_TOUCH);
+            let geom = if has_touch {
+                Some(self.backend.get_verified_geometry(target_opt, display_id).await?)
+            } else {
+                None
             };
+            let (sw, sh) = geom.map_or((1080, 2400), |g| (g.width, g.height));
+            let nodes = screen.nodes;
+            let unread = screen.unreadable.is_some();
+            let mut sensitive_screen = unread || is_sensitive_screen(&nodes);
             let mut tap_risk: Option<TapRisk> = None;
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
-            if let Some((nodes, sw, sh)) = live_ax {
+            {
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
                     &nodes,
-                    sw.max(1080),
-                    sh.max(2400),
+                    sw,
+                    sh,
                     0.15,
                 ) {
                     if !fg_pkgs.iter().any(|p| p.eq_ignore_ascii_case(&pkg)) {
                         fg_pkgs.push(pkg);
                     }
                 }
-                let has_touch = events.iter().any(|e| e.kind == INPUT_FAST_KIND_TOUCH);
                 if has_touch && let Err(err) = detect_hidden_secure_keypad(&nodes) {
                     hidden_keypad_err = Some(err);
                 }
                 let launcher_guard = BlockedAppTapGuard::from_policy(&self.policy);
                 let primary_fg = fg_pkgs.first().cloned();
                 let mut best_prio = 0u8;
+                if events
+                    .iter()
+                    .any(|e| e.kind == INPUT_FAST_KIND_KEY && is_press_keycode(e.pointer_id))
+                {
+                    tap_risk = inspect_untargeted_press_risk(&nodes, true);
+                }
                 for ev in events {
                     if ev.kind == INPUT_FAST_KIND_TOUCH {
                         let px = ev.x.round() as i32;
@@ -1780,15 +1885,58 @@ impl AndroidClient {
                         }
                     }
                 }
+                if tap_risk.is_none() && let Some(geom) = geom {
+                    tap_risk = events
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.kind == INPUT_FAST_KIND_TOUCH && is_input_down(e))
+                        .find_map(|(i, down)| input_slide_risk(&nodes, down, &events[i + 1..], geom));
+                }
+                let presses = events.iter().any(|e| {
+                    is_input_down(e)
+                        && (e.kind == INPUT_FAST_KIND_TOUCH || is_press_keycode(e.pointer_id))
+                });
+                if tap_risk.is_none() && presses {
+                    let on_silent_web_page = events.iter().any(|e| {
+                        e.kind == INPUT_FAST_KIND_TOUCH
+                            && is_input_down(e)
+                            && is_on_silent_web_page(&nodes, e.x.round() as i32, e.y.round() as i32)
+                    }) || (events
+                        .iter()
+                        .any(|e| e.kind == INPUT_FAST_KIND_KEY && is_press_keycode(e.pointer_id))
+                        && may_press_silent_web_page(&nodes, true));
+                    tap_risk = screen
+                        .unreadable
+                        .clone()
+                        .or_else(|| on_silent_web_page.then(|| SILENT_WEB_PAGE.to_string()))
+                        .map(TapRisk::screen_unreadable);
+                }
             }
+            let presses = press_gate::input_fast_presses(events);
+            let mut screen_press = press_gate::inspect(&nodes, &presses);
+            if let Some(reason) = tap_risk
+                .as_ref()
+                .filter(|risk| risk.label().is_none())
+                .map(|risk| risk.matched.as_str())
+                .or(screen.unreadable.as_deref())
+            {
+                screen_press.unseen(&presses, reason);
+            }
+            if tap_risk.is_none() {
+                tap_risk = screen_press.risk().cloned();
+            }
+            sensitive_screen |= tap_risk.is_some()
+                || fg_pkgs
+                    .iter()
+                    .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
             let audit_args = json!({ "event_count": events.len() });
             let mut policy_res = self.policy.check_action(
                 "send_input_fast",
                 None,
                 &fg_pkgs,
-                tap_risk.as_ref().map(|r| r.matched.as_str()),
+                tap_risk.as_ref().and_then(TapRisk::label),
                 None,
-                false,
+                confirm_risky,
             );
             if policy_res.is_ok()
                 && let Some(err) = hidden_keypad_err
@@ -1800,21 +1948,10 @@ impl AndroidClient {
             {
                 policy_res = Err(err);
             }
-            if policy_res.is_ok() {
-                if let Some(risk) = tap_risk {
-                    policy_res = Err(CoreError::policy_with_details(
-                        "APPROVAL_REQUIRED",
-                        format!(
-                            "Action 'send_input_fast' targets risky control ({}: {:?}); explicit approval required.",
-                            risk.kind, risk.matched
-                        ),
-                        json!({
-                            "risk_kind": risk.kind,
-                            "matched": risk.matched,
-                            "package": risk.package,
-                        }),
-                    ));
-                }
+            if policy_res.is_ok()
+                && let Some(risk) = tap_risk
+            {
+                policy_res = self.gate_risky_press("send_input_fast", &risk, confirm_risky);
             }
             if let Err(err) = policy_res {
                 self.policy.record_policy_refusal();
@@ -1843,6 +1980,63 @@ impl AndroidClient {
                     "event_count": events.len(),
                 }));
             }
+            let mut guard_screen = super::verified_screen_context(&fg_pkgs);
+            if !self.policy.strict_block && !guard_screen.package.trim().is_empty() {
+                guard_screen.package = "com.android.policy_exempt".to_string();
+            }
+            // Only a touch or key going down starts a press. Whether a touch was one shows when the
+            // finger comes up.
+            let slop = geom.map_or(0, |g| (g.density_dpi / 20).max(8) as i32);
+            // The whole call is judged before any of it is counted.
+            screen_press.single()?;
+            let mut group = PressGroup::default();
+            let mut presses = Vec::new();
+            for (i, ev) in events.iter().enumerate().filter(|(_, ev)| is_input_down(ev)) {
+                let guard_action = if ev.kind == INPUT_FAST_KIND_TOUCH {
+                    android_execution_kernel::replay::ActionKind::Tap {
+                        x: (ev.x.round() as i32).max(0),
+                        y: (ev.y.round() as i32).max(0),
+                    }
+                } else {
+                    key_action(ev.pointer_id, format!("input_fast:{}", ev.pointer_id))
+                };
+                let target = if unread {
+                    PressTarget::Risky
+                } else {
+                    input_press_target(&nodes, ev, &events[i + 1..], geom)
+                };
+                // Meta is not part of the press effect; varying it must not reset the repeat guard.
+                let detail = 0u64;
+                let again = group.admit(&guard_action, detail, target)?;
+                presses.push((guard_action, detail, again));
+            }
+            let mut presses = presses.into_iter();
+            for ev in events {
+                self.follow_fingers(&guard_serial, std::slice::from_ref(ev));
+                if !is_input_down(ev) {
+                    continue;
+                }
+                // The same press again in one call is part of the first.
+                if let Some((guard_action, detail, false)) = presses.next() {
+                    self.fence_device_action_auto(
+                        &guard_serial,
+                        guard_action,
+                        detail,
+                        sensitive_screen,
+                        false,
+                        &guard_screen,
+                    )?;
+                }
+                if ev.kind == INPUT_FAST_KIND_TOUCH {
+                    let at = (ev.x.round() as i32, ev.y.round() as i32);
+                    let control = geom.filter(|_| sensitive_screen).and_then(|g| pressed_control(&nodes, at, g));
+                    let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+                    if let Some(state) = guards.get_mut(&guard_serial) {
+                        state.put_finger(ev, slop, control);
+                    }
+                }
+            }
+            self.admit_press(&guard_serial, &screen_press)?;
             let send_res = self
                 .backend
                 .send_input_fast_events(events, target_opt)
@@ -1877,6 +2071,22 @@ impl AndroidClient {
             }))
         }
         .await;
+        if res.as_ref().is_err_and(|err| err.outcome() == Outcome::NotSent) {
+            // The gesture is refused, but a finger that is already down must come up. CANCEL lifts
+            // it without completing the gesture.
+            let releases: Vec<InputFastEvent> = events
+                .iter()
+                .filter(|e| e.is_release())
+                .cloned()
+                .map(|mut ev| {
+                    ev.action = INPUT_FAST_ACTION_CANCEL;
+                    ev
+                })
+                .collect();
+            if !releases.is_empty() && ends_earlier_press(events) {
+                let _ = self.release_input_fast(&releases, target_opt).await;
+            }
+        }
         self.finish_mutation_for_serial(
             "send_input_fast",
             Some(format!("events:{}", events.len())),
@@ -1886,7 +2096,68 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.end_dispatch(dispatch);
         res
+    }
+
+    /// Approval of a risky press on the routes that carry a confirm flag but no receipt. Under
+    /// `broker_required` and `deny_all` the flag alone is not enough.
+    fn gate_risky_press(&self, action: &str, risk: &TapRisk, confirm_risky: bool) -> CoreResult<()> {
+        if self.policy.approval_mode == ApprovalPolicyMode::ConfirmFlag && !confirm_risky {
+            return Err(risk.approval_required(action));
+        }
+        let package = risk.package.as_deref().unwrap_or("");
+        crate::policy::evaluate_risky_action_gate(
+            self.policy.approval_mode,
+            confirm_risky,
+            None,
+            None,
+            "",
+            package,
+            0,
+        )
+        .map(drop)
+    }
+
+    fn follow_fingers(&self, serial: &str, events: &[InputFastEvent]) {
+        let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+        if let Some(state) = guards.get_mut(serial) {
+            events.iter().for_each(|ev| state.follow_finger(ev));
+        }
+    }
+
+    /// Lift fingers and keys. Nothing but read-only mode stops this: refusing it (pause, E-STOP,
+    /// lease, rate limit, approval, repeat guard) would leave the device pressed.
+    async fn release_input_fast(
+        &self,
+        events: &[InputFastEvent],
+        target: Option<&str>,
+    ) -> CoreResult<Value> {
+        if !self.policy.allow_control {
+            self.enforce_control_enabled_and_not_paused("send_input_fast")?;
+        }
+        let mut out = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "action": "send_input_fast",
+            "event_count": events.len(),
+        });
+        let sent = if self.policy.dry_run {
+            out["dry_run"] = Value::Bool(true);
+            Ok(())
+        } else {
+            out["transport"] = json!("helper_input_fast");
+            self.backend.send_input_fast_events(events, target).await
+        };
+        let error = sent.as_ref().err();
+        self.policy.record_audit(
+            "send_input_fast",
+            &json!({ "event_count": events.len(), "release": true }),
+            error.map_or(Outcome::Done, CoreError::outcome).as_str(),
+            error.is_none(),
+            error.map(CoreError::code),
+        );
+        sent.map(|()| out)
     }
 
     /// USB AOAv2 OTG HID probe (`"probe"`, read-only) and keyboard/mouse input (`"key" | "mouse"`).
@@ -1899,7 +2170,7 @@ impl AndroidClient {
         buttons: u8,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
-        self.otg_op_with_options(action, text_or_key, dx, dy, buttons, serial, None, None)
+        self.otg_op_with_options(action, text_or_key, dx, dy, buttons, serial, None, None, false)
             .await
     }
 
@@ -1915,6 +2186,7 @@ impl AndroidClient {
         serial: Option<&str>,
         session_key: Option<&str>,
         control_epoch: Option<u64>,
+        confirm_risky: bool,
     ) -> CoreResult<Value> {
         let act = action.trim().to_ascii_lowercase();
         if act == "probe" || act.is_empty() {
@@ -1974,8 +2246,21 @@ impl AndroidClient {
 
         let started = Instant::now();
         let target_opt = self.eff_serial(serial);
+        let mut dispatch = None;
         let res = async {
-            self.preflight_mutation_for_serial(serial, control_epoch, session_key)?;
+            self.identify_device(serial).await;
+            dispatch = self.preflight_mutation_for_serial(serial, control_epoch, session_key).await?;
+            if let Some(dispatch) = &dispatch {
+                // A key may be typed text; a point is not.
+                let aim = match text_or_key {
+                    Some(point) if matches!(act.as_str(), "tap" | "abs_touch") => {
+                        format!("point ({point})")
+                    }
+                    _ => "the focused control".to_string(),
+                };
+                dispatch.describe(&format!("otg_{act}"), &aim);
+            }
+            self.owe_quarantine(&mut dispatch, &format!("otg_{act}"), serial)?;
             self.effective_check_admitted(session_key)?;
             self.enforce_control_enabled_and_not_paused(&format!("otg:{act}"))?;
             let mut fg_pkgs = self
@@ -2018,41 +2303,33 @@ impl AndroidClient {
                 None
             };
 
-            let live_ax = if matches!(act.as_str(), "abs_touch" | "tap" | "mouse" | "key") {
-                match self
-                    .backend
-                    .dump_ax_tree(target_opt, false, false, None, Some(Duration::from_secs(4)))
-                    .await
-                {
-                    Ok((dump, _)) => {
-                        let (sw, sh) = self
-                            .backend
-                            .get_geometry(target_opt, None)
-                            .await
-                            .map(|g| (g.width, g.height))
-                            .unwrap_or((1080, 2400));
-                        Some((dump.nodes, sw, sh))
-                    }
-                    Err(_) => self
-                        .last_obs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .map(|o| (o.ax_nodes.clone(), o.width, o.height)),
-                }
+            let screen = if matches!(act.as_str(), "abs_touch" | "tap" | "mouse" | "key") {
+                Some(self.read_press_screen(target_opt, None, false).await)
             } else {
                 None
             };
 
             let mut tap_risk: Option<TapRisk> = None;
+            let mut screen_press = ScreenPress::Nothing;
+            let mut presses = Vec::new();
             let mut hidden_keypad_err: Option<CoreError> = None;
             let mut launcher_guard_err: Option<CoreError> = None;
-            if let Some((nodes, sw, sh)) = live_ax {
+            let mut sensitive_screen = false;
+            if let Some(PressScreen { nodes, unreadable, .. }) = screen {
+                sensitive_screen = unreadable.is_some() || is_sensitive_screen(&nodes);
+                let (sw, sh) = if abs_xy.is_some() {
+                    let geom = self.backend.get_verified_geometry(target_opt, None).await?;
+                    (geom.width, geom.height)
+                } else {
+                    (1080, 2400)
+                };
+                let unread_screen = unreadable.clone();
+                let mut unreadable = unreadable;
                 for (pkg, _) in sensitive_packages_by_area(
                     &self.policy,
                     &nodes,
-                    sw.max(1080),
-                    sh.max(2400),
+                    sw,
+                    sh,
                     0.15,
                 ) {
                     if !fg_pkgs.iter().any(|p| p.eq_ignore_ascii_case(&pkg)) {
@@ -2071,6 +2348,7 @@ impl AndroidClient {
                         .round() as i32;
                     let py = ((f64::from(ay) / 32_767.0) * f64::from(eff_h.saturating_sub(1)))
                         .round() as i32;
+                    presses.push(PressAt::tap(px, py));
                     let primary_fg = fg_pkgs.first().map(String::as_str);
                     if let Some(node) = find_deepest_node_at(&nodes, px, py) {
                         let lbl = (!node.label.trim().is_empty()).then_some(node.label.as_str());
@@ -2088,9 +2366,51 @@ impl AndroidClient {
                             fg_pkgs.push(pkg);
                         }
                     }
-                    tap_risk = r;
+                    tap_risk = r.or_else(|| inspect_slide_start(&nodes, (px, py)));
+                    if unreadable.is_none() && is_on_silent_web_page(&nodes, px, py) {
+                        unreadable = Some(SILENT_WEB_PAGE.to_string());
+                    }
+                } else if (act == "mouse" && buttons != 0)
+                    || (act == "key" && text_or_key.is_some_and(keys_press_focus))
+                {
+                    let by_focus = act == "key";
+                    tap_risk = inspect_untargeted_press_risk(&nodes, by_focus);
+                    if unreadable.is_none() && may_press_silent_web_page(&nodes, by_focus) {
+                        unreadable = Some(SILENT_WEB_PAGE.to_string());
+                    }
+                } else {
+                    // Moving the pointer and typing letters press nothing.
+                    unreadable = None;
+                }
+                tap_risk = tap_risk.or_else(|| unreadable.map(TapRisk::screen_unreadable));
+                if act == "mouse"
+                    && buttons & (HID_MOUSE_BTN_LEFT | HID_MOUSE_BTN_RIGHT | HID_MOUSE_BTN_MIDDLE)
+                        != 0
+                {
+                    presses.push(PressAt::Pointer);
+                } else if act == "key"
+                    && let Some(text) = text_or_key.map(str::trim)
+                {
+                    presses = press_gate::otg_key_presses(text);
+                }
+                screen_press = press_gate::inspect(&nodes, &presses);
+                if let Some(reason) = tap_risk
+                    .as_ref()
+                    .filter(|risk| risk.label().is_none())
+                    .map(|risk| risk.matched.as_str())
+                    .or(unread_screen.as_deref())
+                {
+                    screen_press.unseen(&presses, reason);
                 }
             }
+            if tap_risk.is_none() {
+                tap_risk = screen_press.risk().cloned();
+            }
+
+            sensitive_screen |= tap_risk.is_some()
+                || fg_pkgs
+                    .iter()
+                    .any(|p| android_execution_kernel::replay::policy::is_financial_package(p));
 
             let audit_args = json!({
                 "action": act,
@@ -2103,9 +2423,9 @@ impl AndroidClient {
                 &format!("otg_{act}"),
                 None,
                 &fg_pkgs,
-                tap_risk.as_ref().map(|r| r.matched.as_str()),
+                tap_risk.as_ref().and_then(TapRisk::label),
                 None,
-                false,
+                confirm_risky,
             );
             if policy_res.is_ok()
                 && let Some(err) = hidden_keypad_err
@@ -2120,20 +2440,11 @@ impl AndroidClient {
             if policy_res.is_ok()
                 && let Some(risk) = tap_risk
             {
-                policy_res = Err(CoreError::policy_with_details(
-                    "APPROVAL_REQUIRED",
-                    format!(
-                        "Action 'otg_{act}' targets risky control ({}: {:?}); explicit approval required.",
-                        risk.kind, risk.matched
-                    ),
-                    json!({
-                        "risk_kind": risk.kind,
-                        "matched": risk.matched,
-                        "package": risk.package,
-                    }),
-                ));
+                policy_res = self.gate_risky_press(&format!("otg_{act}"), &risk, confirm_risky);
             }
-            if policy_res.is_ok() && act == "key" {
+            let approved = confirm_risky
+                && matches!(self.policy.approval_mode, ApprovalPolicyMode::ConfirmFlag);
+            if policy_res.is_ok() && act == "key" && !approved {
                 if let Some(raw_untrimmed) = text_or_key {
                     // Reject embedded newline / carriage-return in multi-char OTG key text inside
                     // messenger apps (would emit HID Enter and send messages without approval).
@@ -2244,6 +2555,64 @@ impl AndroidClient {
                     "abs_xy": abs_xy,
                 }));
             }
+
+            let guard_serial = match serial {
+                Some(s) => s.trim().to_string(),
+                None => self.effective_quarantine_serial(None),
+            };
+            let mut guard_screen = super::verified_screen_context(&fg_pkgs);
+            if !self.policy.strict_block && !guard_screen.package.trim().is_empty() {
+                guard_screen.package = "com.android.policy_exempt".to_string();
+            }
+            let guard_action = match act.as_str() {
+                "abs_touch" | "tap" => {
+                    if let Some((x, y)) = abs_xy {
+                        android_execution_kernel::replay::ActionKind::Tap {
+                            x: i32::from(x),
+                            y: i32::from(y),
+                        }
+                    } else {
+                        android_execution_kernel::replay::ActionKind::Tap { x: -1, y: -1 }
+                    }
+                }
+                "key" => {
+                    let chord_bytes: Vec<u8> =
+                        key_chords.iter().flat_map(|&(m, u)| [m, u]).collect();
+                    let name = format!(
+                        "otg_key:{:016x}:n={}",
+                        super::fnv64_meta(&chord_bytes),
+                        key_chords.len()
+                    );
+                    match resolve_key_spec(text_or_key.unwrap_or_default()) {
+                        Ok(stroke) => key_action(stroke.keycode, name),
+                        Err(_) => {
+                            android_execution_kernel::replay::ActionKind::KeyPress { key: name }
+                        }
+                    }
+                }
+                "mouse" if buttons != 0 => android_execution_kernel::replay::ActionKind::KeyPress {
+                    key: format!("mouse_button:{dx}:{dy}"),
+                },
+                "mouse" => android_execution_kernel::replay::ActionKind::Scroll {
+                    dx: i32::from(dx),
+                    dy: i32::from(dy),
+                },
+                "start_accessory" => android_execution_kernel::replay::ActionKind::Command {
+                    name: "otg_start_accessory".to_string(),
+                },
+                _ => android_execution_kernel::replay::ActionKind::KeyPress {
+                    key: String::new(),
+                },
+            };
+            self.fence_device_action_auto(
+                &guard_serial,
+                guard_action,
+                u64::from(buttons),
+                sensitive_screen,
+                false,
+                &guard_screen,
+            )?;
+            self.admit_press(&guard_serial, &screen_press)?;
 
             let act_owned = act.clone();
             let pool_arc = Arc::clone(&self.aoa_pool);
@@ -2459,6 +2828,7 @@ impl AndroidClient {
             started,
             &res,
         );
+        self.end_dispatch(dispatch);
         res
     }
 
@@ -2508,6 +2878,231 @@ impl AndroidClient {
             "keep_awake_active": self.keep_awake.is_active(),
             "dnd_restored": dnd_restored,
         })
+    }
+
+    /// Route `mux lease <status|acquire|release|renew>` through the single effective lease authority
+    /// (`IluxRuntime` when `ILUX_CORE_MODE=primary`, or `AdbLeaseManager` in `off`/`shadow`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mux_lease_op(
+        &self,
+        operation: &str,
+        serial: &str,
+        owner: Option<&str>,
+        ttl_ms: u64,
+        lease_dir: Option<&Path>,
+        session_key: Option<&str>,
+        mock: bool,
+        restrict_paths: bool,
+    ) -> CoreResult<crate::safety_wiring::MuxLeaseReport> {
+        let op = operation.trim().to_ascii_lowercase();
+        if matches!(op.as_str(), "acquire" | "release" | "renew") {
+            self.estop.check_fast()?;
+            self.enforce_control_enabled_and_not_paused(&format!("mux_lease:{op}"))?;
+        }
+        crate::safety_wiring::mux_lease_op(crate::safety_wiring::MuxLeaseRequest {
+            operation: &op,
+            serial,
+            owner,
+            ttl_ms,
+            lease_dir,
+            runtime_dir: &self.runtime_dir,
+            control_dir: Some(self.control_lock.directory()),
+            session_key,
+            mock,
+            restrict_paths,
+        })
+    }
+
+    /// Fence a candidate action with per-device bounded `ActionGuard` state before transport.
+    pub fn fence_device_action(
+        &self,
+        serial: &str,
+        event: &android_execution_kernel::replay::ActionEvent,
+        screen: &android_execution_kernel::replay::ScreenContext,
+        config: Option<android_execution_kernel::replay::GuardConfig>,
+    ) -> CoreResult<()> {
+        self.estop.check_fast()?;
+        let dev = serial.trim();
+        if dev.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Explicit device serial is required for per-device action guard fencing.",
+            ));
+        }
+        let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+        const MAX_TRACKED_DEVICES: usize = 64;
+        if !guards.contains_key(dev) && guards.len() >= MAX_TRACKED_DEVICES {
+            if let Some(evict_key) = guards.keys().next().cloned() {
+                guards.remove(&evict_key);
+            }
+        }
+        let state = guards.entry(dev.to_string()).or_insert_with(|| {
+            super::DeviceActionGuardState::new(config.unwrap_or_default())
+        });
+        let dec = state.guard.process(event, screen);
+        state.next_seq = state.next_seq.max(event.sequence.saturating_add(1));
+        state.last_ts_ms = state.last_ts_ms.max(event.timestamp_ms);
+        if dec.is_allowed() {
+            Ok(())
+        } else {
+            let redactor = android_core_platform::Redactor::new();
+            let joined = dec
+                .reasons()
+                .iter()
+                .map(|r| r.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(CoreError::policy(
+                "ACTION_GUARD_BLOCKED",
+                redactor.redact(&joined),
+            ))
+        }
+    }
+
+    /// Count a press that is about to be injected. Call after `fence_device_action_auto`.
+    pub(super) fn admit_press(&self, serial: &str, press: &ScreenPress) -> CoreResult<()> {
+        crate::error::lock_recover(self.device_action_guards.lock())
+            .get_mut(serial.trim())
+            .map_or(Ok(()), |state| state.presses.admit(press))
+    }
+
+    /// Fence an authorized route action using per-device monotonic sequence/timestamp state
+    /// and live-observed `ScreenContext` (never caller-owned screen/identity).
+    pub(super) fn fence_device_action_auto(
+        &self,
+        serial: &str,
+        action: android_execution_kernel::replay::ActionKind,
+        detail: u64,
+        sensitive_screen: bool,
+        asked_again: bool,
+        screen: &android_execution_kernel::replay::ScreenContext,
+    ) -> CoreResult<()> {
+        self.estop.check_fast()?;
+        let dev = serial.trim();
+        if dev.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Explicit device serial is required for per-device action guard fencing.",
+            ));
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        let mut guards = crate::error::lock_recover(self.device_action_guards.lock());
+        const MAX_TRACKED_DEVICES: usize = 64;
+        if !guards.contains_key(dev) && guards.len() >= MAX_TRACKED_DEVICES {
+            if let Some(evict_key) = guards.keys().next().cloned() {
+                guards.remove(&evict_key);
+            }
+        }
+        let state = guards.entry(dev.to_string()).or_insert_with(|| {
+            let mut cfg = android_execution_kernel::replay::GuardConfig::default();
+            cfg.sequence.max_timestamp_gap_ms = None;
+            let mut state = super::DeviceActionGuardState::new(cfg);
+            // The foreground query can fail on a healthy screen, and refusing everything then
+            // would also refuse the way out. Presses are judged by what the screen shows.
+            state.guard = state.guard.with_policy(
+                android_execution_kernel::replay::policy::PolicyEngine::new()
+                    .with_strict_unknown_package(false),
+            );
+            state
+        });
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        let ts_ms = now_ms.max(state.last_ts_ms.saturating_add(1));
+        state.last_ts_ms = ts_ms;
+        let event = android_execution_kernel::replay::ActionEvent::new(seq, ts_ms, action)
+            .with_detail(detail)
+            .on_sensitive_screen(sensitive_screen)
+            .asked_again(asked_again);
+        let dec = state.guard.process(&event, screen);
+        if dec.is_allowed() {
+            Ok(())
+        } else {
+            let redactor = android_core_platform::Redactor::new();
+            let joined = dec
+                .reasons()
+                .iter()
+                .map(|r| r.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(CoreError::policy(
+                "ACTION_GUARD_BLOCKED",
+                redactor.redact(&joined),
+            ))
+        }
+    }
+}
+
+fn is_input_down(ev: &InputFastEvent) -> bool {
+    matches!(ev.kind, INPUT_FAST_KIND_TOUCH | INPUT_FAST_KIND_KEY)
+        && ev.action == INPUT_FAST_ACTION_DOWN
+}
+
+/// Whether the batch lifts something it did not press itself.
+fn ends_earlier_press(events: &[InputFastEvent]) -> bool {
+    let mut pressed: Vec<(u8, i32)> = Vec::new();
+    events.iter().any(|ev| {
+        if is_input_down(ev) {
+            pressed.push((ev.kind, ev.pointer_id));
+        }
+        ev.kind == INPUT_FAST_KIND_RELEASE_ALL
+            || (ev.is_release() && !pressed.contains(&(ev.kind, ev.pointer_id)))
+    })
+}
+
+/// Risk of the slide that begins with `down`. Usually the rest of it comes in later calls.
+fn input_slide_risk(
+    nodes: &[AxNode],
+    down: &InputFastEvent,
+    later: &[InputFastEvent],
+    geom: ScreenGeometry,
+) -> Option<TapRisk> {
+    let point = |ev: &InputFastEvent| (ev.x.round() as i32, ev.y.round() as i32);
+    let from = point(down);
+    let end = later
+        .iter()
+        .take_while(|ev| !(is_input_down(ev) && ev.pointer_id == down.pointer_id))
+        .filter(|ev| ev.kind == INPUT_FAST_KIND_TOUCH && ev.pointer_id == down.pointer_id)
+        .last()
+        .map(point)
+        .filter(|&to| to != from);
+    match end {
+        Some(to) => GesturePath::new(from, to, geom).risk(nodes, None),
+        None => inspect_slide_start(nodes, from),
+    }
+}
+
+/// What the press that begins with `down` lands on.
+fn input_press_target(
+    nodes: &[AxNode],
+    down: &InputFastEvent,
+    later: &[InputFastEvent],
+    geom: Option<ScreenGeometry>,
+) -> PressTarget {
+    let display = u32::try_from(down.display_id).unwrap_or(0);
+    if down.kind != INPUT_FAST_KIND_TOUCH {
+        if !is_press_keycode(down.pointer_id) {
+            return PressTarget::Plain;
+        }
+        return match inspect_untargeted_press_risk(nodes, true) {
+            Some(risk) if risk.payment => focused_control(nodes)
+                .map_or(PressTarget::Risky, |control| PressTarget::Payment(display, control)),
+            Some(_) => PressTarget::Risky,
+            None if may_press_silent_web_page(nodes, true) => PressTarget::Risky,
+            None => PressTarget::Plain,
+        };
+    }
+    let Some(geom) = geom else { return PressTarget::Risky; };
+    let (x, y) = (down.x.round() as i32, down.y.round() as i32);
+    let tap = inspect_tap_risk_with_packages(nodes, x, y, None).0;
+    let slide = std::iter::once_with(|| input_slide_risk(nodes, down, later, geom)).flatten();
+    match first_risk(tap.into_iter().chain(slide)) {
+        Some(risk) if risk.payment => PressTarget::payment_at(nodes, (x, y), geom, display),
+        Some(_) => PressTarget::Risky,
+        None if is_on_silent_web_page(nodes, x, y) => PressTarget::Risky,
+        None => PressTarget::Plain,
     }
 }
 
@@ -2606,8 +3201,21 @@ mod tests {
         assert_eq!(key_res["ok"], true);
         assert_eq!(key_res["pool_reused"], true);
 
+        // The pointer could be resting on the PIN field of this page.
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy><node class="android.widget.EditText" password="true" bounds="[48,900][800,1000]"/></hierarchy>"#
+                .into(),
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let blind_click = client.otg_op("mouse", None, 4, -2, 1, None).await;
+        assert_eq!(blind_click.unwrap_err().code(), "APPROVAL_REQUIRED");
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<hierarchy><node text="Home" class="android.widget.TextView" bounds="[0,0][1080,2400]"/></hierarchy>"#
+                .into(),
+        );
         tokio::time::sleep(Duration::from_millis(60)).await;
         let mouse_res = client.otg_op("mouse", None, 4, -2, 1, None).await.unwrap();
+        mock.state.lock().unwrap().custom_ax_xml = None;
         assert_eq!(mouse_res["ok"], true);
         assert_eq!(mouse_res["pool_reused"], true);
 

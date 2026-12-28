@@ -99,6 +99,33 @@ const ALWAYS_BLOCKED_AUTH_PACKAGES: &[&str] = &[
 
 const ALLOWLISTED_VAULT_CLIS: &[&str] = &["op", "bw", "pass", "vault"];
 
+/// `{prefix}{alias}` env var holding the comma-separated packages the host binds an alias to.
+/// Deliberately outside the `AGENT_ANDROID_SECRET_` namespace, where it would name a secret.
+const ALIAS_PACKAGES_ENV_PREFIX: &str = "AGENT_ANDROID_ALIAS_PACKAGES_";
+
+/// The alias as a shell can export it: upper case, with `.` and `-` as `_`.
+fn env_alias_suffix(alias: &str) -> String {
+    alias
+        .chars()
+        .map(|c| match c {
+            '.' | '-' => '_',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+/// Non-empty `{prefix}{alias}`, spelled exactly or as [`env_alias_suffix`].
+fn env_for_alias(prefix: &str, alias: &str) -> Option<String> {
+    let non_empty = |key: String| std::env::var(key).ok().filter(|v| !v.is_empty());
+    non_empty(format!("{prefix}{alias}"))
+        .or_else(|| non_empty(format!("{prefix}{}", env_alias_suffix(alias))))
+}
+
+/// The setting that binds `alias` to packages, for messages to the operator.
+pub(crate) fn alias_packages_env_name(alias: &str) -> String {
+    format!("{ALIAS_PACKAGES_ENV_PREFIX}{}", env_alias_suffix(alias))
+}
+
 /// Scrub all bytes in `buf` (including spare allocated capacity when possible without reallocating)
 /// using safe Rust (`#![forbid(unsafe_code)]`) with `std::hint::black_box` and a `SeqCst` compiler
 /// fence to inhibit dead-store elimination.
@@ -493,12 +520,28 @@ pub trait SecretProvider: Send + Sync {
             ))
         }
     }
+
+    /// Packages the host allows `alias` to be typed into (exact names, or prefixes ending in
+    /// `.`). Read from host-side configuration, never from the request. Empty means unbound, and
+    /// an unbound alias is not typed anywhere.
+    fn allowed_packages(&self, alias: &str) -> Vec<String> {
+        env_for_alias(ALIAS_PACKAGES_ENV_PREFIX, alias)
+            .map(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// In-memory secret store intended for unit tests and ephemeral host bindings.
 #[derive(Debug, Default)]
 pub struct InMemorySecretProvider {
     entries: Mutex<HashMap<String, String>>,
+    bindings: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl InMemorySecretProvider {
@@ -512,6 +555,16 @@ impl InMemorySecretProvider {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(valid, value.into());
+        Ok(())
+    }
+
+    /// Bind `alias` to the packages it may be typed into.
+    pub fn bind(&self, alias: impl Into<String>, packages: &[&str]) -> CoreResult<()> {
+        let valid = validate_secret_alias(&alias.into())?.to_string();
+        self.bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(valid, packages.iter().map(ToString::to_string).collect());
         Ok(())
     }
 
@@ -535,6 +588,15 @@ impl Drop for InMemorySecretProvider {
 impl SecretProvider for InMemorySecretProvider {
     fn name(&self) -> &'static str {
         "in_memory"
+    }
+
+    fn allowed_packages(&self, alias: &str) -> Vec<String> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(alias.trim())
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn resolve(&self, alias: &str) -> CoreResult<ZeroizingSecret> {
@@ -596,26 +658,12 @@ impl SecretProvider for EnvSecretProvider {
                 "EnvSecretProvider prefix must be non-empty ASCII [A-Za-z0-9_].",
             ));
         }
-        let exact_key = format!("{}{}", self.prefix, clean);
-        let norm_suffix: String = clean
-            .chars()
-            .map(|c| match c {
-                '.' | '-' => '_',
-                other => other.to_ascii_uppercase(),
-            })
-            .collect();
-        let norm_key = format!("{}{}", self.prefix, norm_suffix);
-
-        let val = std::env::var(&exact_key)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var(&norm_key).ok().filter(|v| !v.is_empty()))
-            .ok_or_else(|| {
-                CoreError::policy(
-                    "SECRET_NOT_FOUND",
-                    format!("Secret alias '{clean}' not found in environment."),
-                )
-            })?;
+        let val = env_for_alias(&self.prefix, clean).ok_or_else(|| {
+            CoreError::policy(
+                "SECRET_NOT_FOUND",
+                format!("Secret alias '{clean}' not found in environment."),
+            )
+        })?;
         Ok(ZeroizingSecret::new(val))
     }
 }

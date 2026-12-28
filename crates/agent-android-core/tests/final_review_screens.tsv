@@ -1,0 +1,45 @@
+# case	wanted	attribute	before	after
+wire amount cents	ask	text	USD 38.17	USD 38.71
+wire payee	ask	text	Recipient: Darcy Yu	Recipient: Darby Yu
+wire account	ask	text	Account ••8931	Account ••8913
+wire fee	ask	text	Wire fee €2.37	Wire fee €3.27
+이체 종류	ask	text	즉시 이체	예약 이체
+이체 예금주	ask	desc	예금주 박해솔	예금주 박해준
+이체 은행	ask	text	두루은행	모래은행
+이체 날짜	ask	text	2027년 3월 16일	2027년 3월 19일
+이체 지연 옵션	ask	text	이체 실행 | 6분 남음	이체 실행 | 16분 남음
+배송 수량	ask	text	동봉 수량: 12개	동봉 수량: 13개
+배송 배송지	ask	desc	서울시 소나무길 27	서울시 소나무길 72
+배송 도착 시각	ask	text	도착 예정 17:45	도착 예정 18:45
+delivery method	ask	text	Leave parcel at loading dock	Leave parcel at apartment door
+delivery price	ask	text	Express shipping $12.45	Express shipping $14.25
+delivery alert	ask	bar-notice	Courier brought the regular order	Courier brought the replacement order
+delivery tracking incidental	press	text	Scanned at depot • 24 sec ago	Scanned at depot • 25 sec ago
+seat class	ask	text	Window seat 11F	Aisle seat 11D
+booking arrival	ask	desc	Arrival Monday 07:35	Arrival Monday 07:55
+booking extras	ask	text	Bicycle storage included	Bicycle storage excluded
+booking duration option	ask	control	14 minutes remaining	24 minutes remaining
+booking time only	ask	text	07:45 AM	07:55 AM
+booking undo window	ask	text	Change booking • 12 sec left	Change booking • 2 sec left
+예약 좌석	ask	text	가온극장 가열 9번	가온극장 나열 9번
+예약 기간	ask	text	체크아웃: 10월 27일	체크아웃: 10월 28일
+채팅 메시지	ask	text	회의는 해솔동으로 변경	회의는 해림동으로 변경
+채팅 받는 이	ask	text	받는 이: 다은	받는 이: 다현
+채팅 새 답장	ask	desc	답장 8개	답장 9개
+채팅 상대 공개 시간	press	text	지수의 답장 • 41초 전	지수의 답장 • 42초 전
+chat group	ask	text	Room: Lantern volunteers	Room: Lantern payroll
+chat send time	ask	text	Send at 6:17 PM	Send at 6:27 PM
+chat timestamp	press	text	Nora replied • 37 seconds ago	Nora replied • 38 seconds ago
+chat edited text	ask	text	Call me at 6:25	Call me at 6:35
+chat literal quoted elapsed	ask	text	Message text | 12 sec ago	Message text | 13 sec ago
+settings network	ask	text	Private DNS automatic	Private DNS disabled
+settings sound	ask	desc	Ringtone set to Rain Gauge	Ringtone set to Fog Bell
+설정 데이터 보존	ask	text	보존 기간 40일	보존 기간 45일
+설정 국가	ask	text	형식 대한민국	형식 캐나다
+설정 시계	press	bar-clock	오후 4:35	오후 4:36
+settings battery	press	bar-battery	71%	70%
+settings system notice disguised as clock	ask	bar-clock-desc	USB data access turned off	USB data access turned on
+video elapsed	press	seek	0:29 / 2:41	0:30 / 2:41
+video duration	ask	seek	0:29 / 2:41	0:30 / 2:42
+video explicit start point	ask	seek-option	0:41 / 4:05	0:42 / 4:05
+button target changes	ask	target	Transfer savings	Transfer deposit

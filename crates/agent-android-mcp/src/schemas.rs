@@ -1,5 +1,5 @@
-//! Compile-time MCP tool catalog & parameter schemas for all 40 `android_*` tools
-//! (plus the 5-tool `compact` profile).
+//! Compile-time MCP tool catalog & parameter schemas for all 47 `android_*` tools
+//! (plus the 7-tool `compact` profile).
 //!
 //! `resume`, `estop_clear`, and `quarantine_clear` are intentionally omitted
 //! (strictly local terminal `OPERATOR_ONLY`).
@@ -44,15 +44,16 @@ pub struct McpToolExecution {
 /// Which subset of the catalog `tools/list` exposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolProfile {
-    /// All 40 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
+    /// All 47 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
     #[default]
     Full,
-    /// 5 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`) for small tool budgets.
+    /// 7 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`, `pause`, `estop`) for small tool budgets.
     Compact,
 }
 
 /// Tool suffixes (without prefix) exposed by [`ToolProfile::Compact`].
-pub const COMPACT_TOOL_SUFFIXES: &[&str] = &["observe", "act", "wait", "script", "status"];
+pub const COMPACT_TOOL_SUFFIXES: &[&str] =
+    &["observe", "act", "wait", "script", "status", "pause", "estop"];
 
 impl ToolProfile {
     /// Parse `"full"` / `"compact"` (case-insensitive).
@@ -186,6 +187,12 @@ pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
         ),
         "steering" => ("Inspect human steering queue", A::read_only(false)),
         "ilux_purchase_gate" => ("Evaluate ilux 1-won purchase gate", A::read_only(false)),
+        "mux_simulate" => ("Run offline mux simulation", A::read_only(false)),
+        "mux_lease" => ("Inspect or manage ADB mux lease", A::mutating(false, true, false)),
+        "screen_diff" => ("Diff synthetic AX screen trees", A::read_only(true)),
+        "screen_guard" => ("Evaluate sensitive screen guard", A::read_only(true)),
+        "action_guard" => ("Evaluate action replay and loop guard", A::read_only(true)),
+        "purchase_preflight" => ("Evaluate exact-won purchase preflight", A::read_only(true)),
         _ => ("Android tool", A::mutating(true, false, true)),
     }
 }
@@ -529,6 +536,7 @@ pub struct BatchStepSchema {
 pub struct BatchParams {
     pub steps: Vec<BatchStepSchema>,
     pub args: Option<Map<String, Value>>,
+    /// Default true. A step refused by a safety check ends the batch even when false.
     pub stop_on_error: Option<bool>,
     pub observe_after: Option<bool>,
     pub som: Option<bool>,
@@ -709,6 +717,10 @@ pub struct FillSecretParams {
     pub session_key: Option<String>,
     /// Optional `control_epoch` from `control_lock`; stale epochs fail with EPOCH_MISMATCH.
     pub control_epoch: Option<u64>,
+    /// Approves the press that `submit` makes on a payment or sign-in screen.
+    pub confirm_risky: Option<bool>,
+    /// Receipt for the same under `broker_required`.
+    pub approval_receipt: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -797,6 +809,8 @@ pub struct OtgParams {
     pub x: Option<u16>,
     /// Absolute Y coordinate (`0..=32767`) for `action="abs_touch"|"tap"`.
     pub y: Option<u16>,
+    /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+    pub confirm_risky: Option<bool>,
     pub serial: Option<String>,
     /// Optional `control_epoch` from `control_lock`; stale epochs fail closed with EPOCH_MISMATCH.
     pub control_epoch: Option<u64>,
@@ -906,13 +920,129 @@ pub struct IluxPurchaseGateParams {
     pub request_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MuxSimulateParams {
+    /// Synthetic device serials to simulate.
+    pub devices: Vec<String>,
+    /// Number of synthetic tasks to enqueue.
+    pub tasks: u32,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+    /// Priority aging interval in milliseconds.
+    pub aging_ms: u64,
+    /// Breaker cooldown in milliseconds.
+    pub cooldown_ms: u64,
+    /// Breaker failure threshold.
+    pub failure_threshold: u32,
+    /// Lease TTL in milliseconds.
+    pub ttl_ms: u64,
+    /// Include redacted audit ring entries in output.
+    #[serde(default)]
+    pub audit: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MuxLeaseParams {
+    /// Lease operation: status | acquire | release | renew.
+    pub operation: String,
+    /// Explicit target device serial (no implicit fallback).
+    pub serial: String,
+    /// Optional lease owner label.
+    pub owner: Option<String>,
+    /// Optional lease TTL in milliseconds.
+    pub ttl_ms: Option<u64>,
+    /// Optional lease directory (must be confined to private runtime dir).
+    pub lease_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenDiffParams {
+    /// Before AX tree JSON.
+    pub before_json: Value,
+    /// After AX tree JSON.
+    pub after_json: Value,
+    /// Run SensitiveScreenGuard on the after tree.
+    #[serde(default = "default_true_bool")]
+    pub guard: bool,
+    /// Redact displayed/exported text (cannot be disabled).
+    #[serde(default = "default_true_bool")]
+    pub redact: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenGuardParams {
+    /// Screen text/node signals to evaluate.
+    pub signals: Vec<String>,
+    /// Optional foreground Android package name.
+    pub package: Option<String>,
+    /// Optional foreground Android activity name.
+    pub activity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ActionGuardParams {
+    /// Synthetic ActionEvent JSON objects.
+    pub events: Vec<Value>,
+    /// Synthetic ScreenContext JSON object.
+    pub screen: Value,
+    /// Optional GuardConfig JSON object.
+    pub config: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PurchasePreflightParams {
+    /// Target settlement amount in won (integer i64 widened to i128).
+    pub target_amount_won: i64,
+    /// Observed UI pay button amount after discount in won.
+    pub ui_pay_button_after_discount_won: i64,
+    /// Optional listed price in won.
+    pub listed_price_won: Option<i64>,
+    /// Optional card discount in basis points.
+    pub discount_bp: Option<u32>,
+    /// Optional fixed card discount in won.
+    pub discount_fixed_won: Option<i64>,
+    /// Optional max card discount cap in won.
+    pub discount_max_won: Option<i64>,
+    /// Optional minimum spend for card discount in won.
+    pub discount_min_spend_won: Option<i64>,
+    /// Buyer identifier.
+    pub buyer_id: String,
+    /// Explicit device serial.
+    pub device_serial: String,
+    /// Optional card last 4 digits.
+    pub card_last4: Option<String>,
+    /// Optional card label.
+    pub card_label: Option<String>,
+    /// Whether safe number checkbox is checked.
+    pub safe_number_checked: bool,
+    /// Observed quantity.
+    pub quantity: u32,
+    /// Expected quantity.
+    pub expected_quantity: u32,
+    /// Selected SKU option.
+    pub selected_option: String,
+    /// Expected SKU option.
+    pub expected_option: String,
+    /// Campaign identifier.
+    pub campaign_id: String,
+    /// SKU option identifier.
+    pub sku_option: String,
+    /// Monotonic line sequence number.
+    pub line_seq: u64,
+}
+
 fn schema_of<T: JsonSchema>(profile: SchemaProfile) -> Value {
     let raw = serde_json::to_value(schema_for!(T))
         .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
     normalize_schema_for_profile(&raw, profile)
 }
 
-/// Build all 40 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
+/// Build all 47 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
 pub fn build_tool_definitions_for_profile(
     prefix: &str,
     control_enabled: bool,
@@ -964,11 +1094,11 @@ pub fn build_tool_definitions_for_profile(
         t("dnd", format!("Inspect or switch Android Do Not Disturb (restores prior zen_mode; reports DND_UNSUPPORTED honestly on Android 8-9). ({ctrl_note})"), schema_of::<DndParams>(profile)),
         t("connect", "List, connect, connect-mdns, disconnect, remove, pair, enable-tcpip, or switch-usb Android debugging endpoints.".into(), schema_of::<ConnectParams>(profile)),
         t("diagnose", "Collect a secret-redacted 0600 diagnostic JSON bundle (plus optional HTML/timeline/OTLP exports) inside the private runtime directory.".into(), schema_of::<DiagnoseParams>(profile)),
-        t("fill_secret", format!("Type a stored secret (by alias) into a target field without ever exposing the value; refuses auth/keyguard/FLAG_SECURE and user-blocked packages and requires a package allowlist or allow_any_non_sensitive. ({ctrl_note})"), schema_of::<FillSecretParams>(profile)),
+        t("fill_secret", format!("Type a stored secret (by alias) into a password field without ever exposing the value. The host must have bound the alias to that package (AGENT_ANDROID_ALIAS_PACKAGES_<ALIAS>); allowed_packages or allow_any_non_sensitive is still required and can only narrow the binding. Refuses auth/keyguard/FLAG_SECURE and user-blocked packages. ({ctrl_note})"), schema_of::<FillSecretParams>(profile)),
         t("qa", "Run the zero-mutation read-only QA matrix against the device.".into(), schema_of::<QaParams>(profile)),
         t("eval", "Evaluate a deterministic TaskEval JSON postcondition spec against live device state (read-only).".into(), schema_of::<EvalParams>(profile)),
         t("audio_listen", "Capture device audio (honest AUDIO_UNSUPPORTED on API < 30), apply RMS silence gate, and optionally transcribe locally (read-only).".into(), schema_of::<AudioListenParams>(profile)),
-        t("manage_workflows", "List, enable, disable, or reset dynamic MCP workflow tool groups (`core`, `input`, `vision`, `safety`, `diagnostics`, `flow_eval`) and emit `notifications/tools/list_changed`.".into(), schema_of::<ManageWorkflowsParams>(profile)),
+        t("manage_workflows", format!("List (read-only), enable, disable, or reset dynamic MCP workflow tool groups (`core`, `input`, `vision`, `safety`, `diagnostics`, `flow_eval`) for every session of this server and emit `notifications/tools/list_changed`. `pause` and `estop` always stay on. ({ctrl_note})"), schema_of::<ManageWorkflowsParams>(profile)),
         t("visual_assert", "Strictly opt-in, PII-redacted VLM visual assertion (fails closed with VLM_NOT_CONFIGURED / FLAG_SECURE_BLOCKED / BLOCKED_SENSITIVE_APP).".into(), schema_of::<VisualAssertParams>(profile)),
         t("visual_query", format!("Strictly opt-in, PII-redacted VLM visual query, action grounding (`ground=true`), or grounded execution (`execute=true`; fails closed with VLM_NOT_CONFIGURED / FLAG_SECURE_BLOCKED / BLOCKED_SENSITIVE_APP). ({ctrl_note})"), schema_of::<VisualQueryParams>(profile)),
         t("vision_dag", format!("Parse and execute a declarative multi-engine Vision DAG against a privacy-redacted screenshot and UI elements (`execute=true` runs reactive action loop; refuses FLAG_SECURE and sensitive apps). ({ctrl_note})"), schema_of::<VisionDagParams>(profile)),
@@ -980,6 +1110,12 @@ pub fn build_tool_definitions_for_profile(
         t("estop", "Trigger Emergency Stop (`trigger`, pauses AI, releases control_lock & active inputs) or inspect status (`status`); `clear` is OPERATOR_ONLY and refused.".into(), schema_of::<EstopParams>(profile)),
         t("steering", "Inspect queued human-in-the-loop steering guidance (`action=\"peek\"`, read-only; `push` is OPERATOR_ONLY).".into(), schema_of::<SteeringParams>(profile)),
         t("ilux_purchase_gate", "Evaluate checkout proof against trusted purchase intent using the exact 1-won ilux purchase gate (off|shadow|primary, read-only).".into(), schema_of::<IluxPurchaseGateParams>(profile)),
+        t("mux_simulate", "Run deterministic offline multi-device scheduler, lease, and breaker simulation with redacted audit output (read-only).".into(), schema_of::<MuxSimulateParams>(profile)),
+        t("mux_lease", format!("Inspect (`status`) or manage (`acquire`/`release`/`renew`) a per-serial ADB mux lease routed through the single effective lease authority. ({ctrl_note})"), schema_of::<MuxLeaseParams>(profile)),
+        t("screen_diff", "Diff two synthetic Accessibility trees and optionally evaluate SensitiveScreenGuard with mandatory redaction (read-only).".into(), schema_of::<ScreenDiffParams>(profile)),
+        t("screen_guard", "Evaluate synthetic screen signals, package, and activity against the fail-closed SensitiveScreenGuard policy (read-only).".into(), schema_of::<ScreenGuardParams>(profile)),
+        t("action_guard", "Evaluate synthetic ActionEvent and ScreenContext sequences against replay, policy, and loop-breaker guards (read-only).".into(), schema_of::<ActionGuardParams>(profile)),
+        t("purchase_preflight", "Run pure exact-won purchase preflight (ExactWonGate, BuyerPolicy, in-memory IdempotencyLedger) without initiating payment (read-only).".into(), schema_of::<PurchasePreflightParams>(profile)),
     ]
 }
 

@@ -22,10 +22,12 @@ pub mod ipc;
 pub mod journal;
 pub mod ner;
 pub mod policy;
+mod press_gate;
 pub mod privacy;
 pub mod qa_harness;
 pub mod quarantine;
 pub mod runtime_paths;
+pub mod safety_wiring;
 pub mod scripting;
 pub mod secrets;
 pub mod selector;
@@ -51,7 +53,7 @@ pub use approval::{
     ApprovalDecisionKind, ApprovalOutcome, ApprovalReceipt, DEFAULT_APPROVAL_TTL_SECS,
     DEFAULT_PASSKEY_CHALLENGE_TTL_SECS, Es256SignatureVerifier, FailClosedEs256Verifier,
     P256Es256Verifier, PasskeyAssertion, PasskeyChallenge, PasskeyCredential,
-    PasskeyVerificationReceipt, canonical_json_bytes, sha256_canonical_args,
+    PasskeyVerificationReceipt, canonical_json_bytes,
     verify_webauthn_es256_assertion,
 };
 pub use backend::{
@@ -158,8 +160,8 @@ pub use privacy::{
 pub use qa_harness::{QaCheckResult, QaCheckStatus, QaSummary, run_qa_read_only};
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
 pub use runtime_paths::{
-    RUNTIME_DIR_ENV, ensure_private_dir, read_private_bytes, resolve_runtime_dir,
-    validate_mcp_output_path, write_private_bytes,
+    RUNTIME_DIR_ENV, claim_user_runtime_dir, ensure_private_dir, read_private_bytes,
+    resolve_runtime_dir, validate_mcp_output_path, write_private_bytes,
 };
 pub use scripting::{
     DEFAULT_SCRIPT_CPU_SLICE_MS, DEFAULT_SCRIPT_MAX_CPU_MS, DEFAULT_SCRIPT_MAX_HOST_CALLS,
@@ -175,7 +177,7 @@ pub use selector::{SelectorQuery, fuzzy_text_similarity, normalize_selector_text
 pub use service::{
     AndroidAction, AndroidClient, FillSecretRequest, FindVisualOptions, ObserveOptions,
     WaitAuthOptions, WaitOptions, WaitReadyOptions, adaptive_swipe_duration, format_human,
-    pick_unoccluded_tap_point,
+    pick_unoccluded_tap_point, shown as screen_of,
 };
 pub use sqlite_reader::{
     ParsedSelectQuery, SqliteQueryResult, SqliteValue, query_sqlite_bytes, query_sqlite_file,

@@ -1,10 +1,11 @@
 //! Android device backend trait, live `AdbBackend` (ADB + embedded MIT Helper DEX + scrcpy),
 //! and deterministic stateful `MockAndroidBackend`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_android_protocol::helper_dex::{
@@ -13,10 +14,10 @@ use agent_android_protocol::helper_dex::{
 use agent_android_protocol::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AdbClient, AdbDevice, AppInfo, AudioFormat, AxBounds,
     AxDumpResult, AxNode, CameraInfo, CameraStreamOptions, DeviceStatus, FlagSecureState,
-    ForegroundState, HID_MOUSE_BTN_LEFT, HardwareDecoderPreference, HelperAudioClient,
-    HelperDexClient, HelperStartupTimings, HelperVideoClient, InputAtom, InputAtomOptions,
-    InputFastClient, InputFastEvent, KEYCODE_BACK, KEYCODE_DEL, KEYCODE_ENTER, KEYCODE_PASTE,
-    KeyStroke, MdnsService, NotificationEntry, ProtocolError, PullResult, SCRCPY_REMOTE_SERVER_JAR,
+    ForegroundState, HardwareDecoderPreference, HelperAudioClient, HelperDexClient,
+    HelperStartupTimings, HelperVideoClient, InputAtom, InputAtomOptions, InputFastClient,
+    InputFastEvent, KEYCODE_BACK, KEYCODE_DEL, KEYCODE_ENTER, KEYCODE_PASTE, KeyStroke,
+    MdnsService, NotificationEntry, ProtocolError, PullResult, SCRCPY_REMOTE_SERVER_JAR,
     SCRCPY_SERVER_SHA256, SCRCPY_SERVER_VERSION, ScrcpyStreamClient, ScrcpyStreamOptions,
     ScreenCapture, ScreenGeometry, TouchPlan, UiAutomationOwner, VideoCodec,
     android_key_to_hid_usage, build_ease_in_out_drag, build_keyboard_report, build_mouse_report,
@@ -25,22 +26,30 @@ use agent_android_protocol::{
     find_scrcpy_server_jar, is_adb_unknown_command, parse_active_uiautomation, parse_auth_state,
     parse_banner_state, parse_call_state, parse_camera_list_output, parse_display_state_for,
     parse_dumpsys_media_camera, parse_flag_secure, parse_foreground_state, parse_ime_shown,
-    parse_notifications, parse_ps_pids, parse_uiautomator_dump, parse_wakefulness_awake,
+    parse_notifications, parse_ps_pids, parse_reported_display_geometry, parse_uiautomator_dump,
+    parse_wakefulness_awake,
     pinch_plan, plan_input_atoms, resolve_button_keycode, resolve_cached_scrcpy_jar_in_dir,
     resolve_key_spec, role_from_hint,
 };
-use agent_android_vision::{is_blank_rgb24, is_blank_screenshot};
+use agent_android_vision::{BBox, is_blank_rgb24, is_blank_screenshot, mask_png_regions};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{CoreError, CoreResult};
 use crate::eval::{DeviceFileProbe, validate_content_provider_uri, validate_device_eval_path};
+use crate::policy::{
+    is_high_severity_payment_or_irreversible, match_financial_action_label, match_risky_label,
+};
+use crate::privacy::{PseudonymStore, RedactionMode, redact_ax_nodes};
+use crate::secrets::ZeroizingSecret;
+use crate::service::recorded_secret_fields;
 
 const DISABLE_SCRCPY_ENV: &str = "AGENT_ANDROID_DISABLE_SCRCPY";
 const WEBVIEW_CDP_ENV: &str = "AGENT_ANDROID_WEBVIEW_CDP";
@@ -49,6 +58,429 @@ const SCRCPY_CRASH_COOLDOWN: Duration = Duration::from_secs(300);
 const KEYCODE_MOVE_END: i32 = 123;
 const KEYCODE_FORWARD_DEL: i32 = 112;
 const KEYCODE_UNKNOWN: i32 = 0;
+
+/// `state_desc` of a node that was masked although the app does not mark it as a password field.
+pub(crate) const MASKED_STATE: &str = "masked";
+
+/// A value shorter than this is never compared with screen text: whether a node gets blanked
+/// would tell a caller, who can put guesses on the screen, that one of them was right.
+const MIN_MATCHED_SECRET_CHARS: usize = 8;
+
+/// How long a short secret's rules cover every screen of its app, whether its field is there or not.
+pub(crate) const SECRET_FRESH_SECS: u64 = 600;
+
+/// Put in place of a log line or notification text that may repeat a secret.
+const WITHHELD: &str = "<withheld: may repeat a filled secret>";
+
+/// A field a secret was typed into. Holds nothing about the value but its shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SecretField {
+    pub(crate) package: String,
+    pub(crate) resource_id: String,
+    /// The value was all digits and too short to be compared.
+    pub(crate) pin: bool,
+    /// Set for a value too short to be compared that is not all digits: digests of the texts on
+    /// screen before it was typed. Any other text of the app may repeat it.
+    pub(crate) before: Option<BTreeSet<String>>,
+    /// Unix time of the last fill.
+    #[serde(default)]
+    pub(crate) at: u64,
+}
+
+impl SecretField {
+    /// Whether the field, or a dump too long to tell, is on this screen.
+    fn is_on(&self, dump: &AxDumpResult) -> bool {
+        dump.nodes.iter().any(|n| {
+            n.package == self.package
+                && (dump.truncated
+                    || if self.resource_id.is_empty() {
+                        is_entry(n)
+                    } else {
+                        n.resource_id == self.resource_id
+                    })
+        })
+    }
+}
+
+fn is_entry(node: &AxNode) -> bool {
+    node.role == "input" || node.password
+}
+
+/// Every string of a node that the device chose.
+fn node_texts(node: &mut AxNode) -> [(&'static str, &mut String); 9] {
+    [
+        ("text", &mut node.text),
+        ("label", &mut node.label),
+        ("state_desc", &mut node.state_desc),
+        ("content_desc", &mut node.content_desc),
+        ("hint", &mut node.hint),
+        ("role_desc", &mut node.role_desc),
+        ("error", &mut node.error),
+        ("labeled_by", &mut node.labeled_by),
+        ("target_url", &mut node.target_url),
+    ]
+}
+
+/// The action words of a hidden label, so that hiding it does not hide from the press gates what
+/// the control does. They are words of the gates' own lists, taken after `values` are cut out.
+fn action_words(text: &str, values: &[ZeroizingSecret]) -> String {
+    let mut rest = text.to_string();
+    for value in values {
+        rest = rest.replace(value.expose(), " ");
+    }
+    // Each list has words the others lack, so every match is kept, the longest phrases first: a
+    // gate that wants "구매하기" is not served by "구매".
+    let mut words: Vec<String> = Vec::new();
+    for word in [
+        is_high_severity_payment_or_irreversible(&rest),
+        match_risky_label(&rest),
+        match_financial_action_label(&rest),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !words.iter().any(|kept| kept.contains(&word)) {
+            words.push(word);
+        }
+    }
+    words.join(" ")
+}
+
+/// Keys [`AxNode::masked_identity`], so that the digest says nothing outside this process.
+static IDENTITY_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn masked_identity(node: &AxNode) -> u64 {
+    // What is typed into a field changes and does not say which field it is.
+    let value = (!is_entry(node)).then_some((&node.text, &node.label));
+    IDENTITY_KEY.hash_one((value, &node.content_desc, &node.hint)) | 1
+}
+
+/// [`redact_ax_nodes`], keeping nodes whose text it changed apart by what they said, as masking
+/// a secret does: two addresses that both read as `<EMAIL>` are not the same row.
+pub(crate) fn redact_telling_apart(
+    nodes: &mut [AxNode],
+    mode: RedactionMode,
+    store: Option<&mut PseudonymStore>,
+) -> Vec<BBox> {
+    let said: Vec<u64> = nodes.iter().map(masked_identity).collect();
+    let flagged = redact_ax_nodes(nodes, mode, store);
+    for (node, said) in nodes.iter_mut().zip(said) {
+        if node.masked_identity == 0 && masked_identity(node) != said {
+            node.masked_identity = said;
+            // Hidden for output only: the press gate judges the node as before.
+            node.masked_on_sensitive = true;
+        }
+    }
+    flagged
+}
+
+/// The strings that show what is in an entry field, as opposed to the app's name for it.
+fn is_value_text(name: &str) -> bool {
+    matches!(name, "text" | "label" | "state_desc")
+}
+
+fn text_digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// What may be kept about `secret` to mask it without ever comparing it: [`SecretField::pin`] and
+/// [`SecretField::before`], the latter taken from the screen it is about to be typed on.
+pub(crate) fn short_secret_shape(
+    secret: &str,
+    screen: &mut [AxNode],
+) -> (bool, Option<BTreeSet<String>>) {
+    if secret.chars().count() >= MIN_MATCHED_SECRET_CHARS {
+        return (false, None);
+    }
+    if secret.bytes().all(|b| b.is_ascii_digit()) {
+        return (true, None);
+    }
+    let mut before = BTreeSet::new();
+    for node in screen {
+        let entry = is_entry(node);
+        for (name, text) in node_texts(node) {
+            if !(text.is_empty() || (entry && is_value_text(name))) {
+                before.insert(text_digest(text));
+            }
+        }
+    }
+    (false, Some(before))
+}
+
+/// Keeps a filled secret out of what a backend reads from the device.
+#[derive(Debug, Clone, Default)]
+struct TypedSecrets {
+    /// Values long enough to be looked for in other text; only in the process that typed them.
+    values: Arc<Mutex<Vec<ZeroizingSecret>>>,
+    /// Where the [`SecretField`] lists are.
+    runtime_dir: Arc<OnceLock<PathBuf>>,
+    /// Holds the key of the runtime directory, under which hidden text is told apart.
+    keys: Arc<OnceLock<crate::approval::ApprovalBroker>>,
+}
+
+impl TypedSecrets {
+    fn bind(&self, runtime_dir: &Path) {
+        let _ = self.runtime_dir.set(runtime_dir.to_path_buf());
+    }
+
+    /// [`masked_identity`] that every program on this runtime directory computes alike: an
+    /// approval asked by one is pressed by another.
+    fn identity(&self, node: &AxNode) -> u64 {
+        let Some(dir) = self.runtime_dir.get() else {
+            return masked_identity(node);
+        };
+        let value = (!is_entry(node)).then_some((&node.text, &node.label));
+        let said = serde_json::to_vec(&(value, &node.content_desc, &node.hint)).unwrap_or_default();
+        let keys = self.keys.get_or_init(|| {
+            crate::approval::ApprovalBroker::default()
+                .with_disk_path(dir.join(crate::approval::APPROVALS_FILENAME))
+        });
+        let digest = keys.keyed_digest(&said);
+        u64::from_str_radix(&digest[..16], 16).unwrap_or(0) | 1
+    }
+
+    fn remember(&self, value: &str) {
+        if value.chars().count() < MIN_MATCHED_SECRET_CHARS {
+            return;
+        }
+        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        if !values.iter().any(|s| s.expose() == value) {
+            values.push(ZeroizingSecret::new(value));
+        }
+    }
+
+    /// Every recorded field, and whether it was filled within [`SECRET_FRESH_SECS`].
+    fn fields(&self) -> CoreResult<Vec<(SecretField, bool)>> {
+        match self.runtime_dir.get() {
+            Some(dir) => recorded_secret_fields(dir),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether a screenshot with `package` in front may show a recorded field.
+    fn may_show(&self, package: Option<&str>) -> CoreResult<bool> {
+        Ok(self
+            .fields()?
+            .iter()
+            .any(|(f, _)| package.is_none_or(|p| f.package == p)))
+    }
+
+    /// Mask while a recorded field is on the screen or was filled recently, whatever it shows, so
+    /// that neither the text nor its length nor whether it was blanked says anything about the
+    /// value:
+    /// every input and password field of its app is blanked; after a PIN, any text of the app with
+    /// three digits in a row; after another short value, any text of the app that was not there
+    /// before the value was typed. Elsewhere only text that repeats a long value is blanked. A
+    /// blanked label outside an entry field keeps its action words, see [`action_words`]. A
+    /// short value's fresh record also covers toasts. A blanked node is marked as a password
+    /// field, which also blacks it out in screenshots.
+    fn masked(
+        &self,
+        mut dump: AxDumpResult,
+        mut toasts: Vec<String>,
+    ) -> CoreResult<(AxDumpResult, Vec<String>)> {
+        let fields = self.fields()?;
+        let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let known: Vec<&SecretField> = fields
+            .iter()
+            .filter(|(field, fresh)| *fresh || field.is_on(&dump))
+            .map(|(field, _)| field)
+            .collect();
+        if known.is_empty() && values.is_empty() {
+            return Ok((dump, toasts));
+        }
+        let repeats = |text: &str| values.iter().any(|s| text.contains(s.expose()));
+        let any_pin = known.iter().any(|f| f.pin);
+        // Judged on the screen as it is: hiding text must neither open it nor close it.
+        // A password field of the app's own settles it without the walk over the screen.
+        let sensitive = dump.nodes.iter().any(|n| !n.is_ime && n.password)
+            || crate::press_gate::is_sensitive_screen(&dump.nodes);
+        // A code of this kind has fewer digits than that, so more are the keys of a keypad.
+        let boxes = dump
+            .nodes
+            .iter()
+            .filter(|n| !n.clickable && is_digit_box(&n.text))
+            .count()
+            < MIN_MATCHED_SECRET_CHARS;
+        // Most nodes say the same thing twice, and finding the words is the costly part.
+        let mut words: HashMap<String, String> = HashMap::new();
+        for node in &mut dump.nodes {
+            let in_app = known.iter().any(|f| f.package == node.package);
+            // A keyboard may offer what was typed as a suggestion.
+            let pin = (node.is_ime && any_pin)
+                || known.iter().any(|f| f.pin && f.package == node.package);
+            let ime_short = node.is_ime && known.iter().any(|f| f.before.is_some());
+            let before: Vec<&BTreeSet<String>> = known
+                .iter()
+                .filter(|f| f.package == node.package)
+                .filter_map(|f| f.before.as_ref())
+                .collect();
+            let field = in_app
+                && (is_entry(node)
+                    || known.iter().any(|f| {
+                        !f.resource_id.is_empty()
+                            && f.package == node.package
+                            && f.resource_id == node.resource_id
+                    }));
+            let identity = self.identity(node);
+            let clickable = node.clickable;
+            let mut echo = false;
+            let mut relabel = field;
+            for (name, text) in node_texts(node) {
+                let hidden = !text.is_empty()
+                    && (ime_short
+                        || (pin && has_digit_run(text))
+                        || (pin && boxes && !clickable && is_digit_box(text))
+                        || repeats(text)
+                        || (!before.is_empty() && {
+                            let digest = text_digest(text);
+                            before.iter().any(|b| !b.contains(&digest))
+                        }));
+                echo |= hidden;
+                if field && (hidden || is_value_text(name)) {
+                    text.clear();
+                } else if hidden {
+                    *text = words
+                        .entry(std::mem::take(text))
+                        .or_insert_with_key(|hidden| action_words(hidden, &values))
+                        .clone();
+                    relabel |= name == "label" && text.is_empty();
+                }
+            }
+            if !field && !echo {
+                continue;
+            }
+            node.masked_identity = identity;
+            // Also for the app's own password fields: one left unset reads as hidden on an
+            // ordinary screen, and the press gate then looks past it.
+            node.masked_on_sensitive = sensitive;
+            // The app's own name for the field still selects it.
+            if relabel {
+                node.label = if node.content_desc.is_empty() {
+                    node.hint.clone()
+                } else {
+                    node.content_desc.clone()
+                };
+            }
+            if !node.password {
+                node.state_desc.clear();
+                node.state_desc.push_str(MASKED_STATE);
+                node.password = true;
+            }
+        }
+        // A toast says no app and no screen.
+        let any_short = known.iter().any(|f| f.before.is_some());
+        toasts.retain(|t| !(any_short || (any_pin && has_digit_run(t)) || repeats(t)));
+        // The XML carries the same text entity-escaped, so it cannot be matched reliably.
+        dump.raw_xml = None;
+        Ok((dump, toasts))
+    }
+
+    /// Withhold, in device text that says nothing about the screen (log lines, notifications),
+    /// what may repeat a value: one this process typed, or a short one filled recently.
+    /// Returns whether there is any such value.
+    fn withhold(&self, texts: Vec<&mut String>) -> CoreResult<bool> {
+        let fields = self.fields()?;
+        let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let recent = || fields.iter().filter(|(_, fresh)| *fresh).map(|(f, _)| f);
+        let any_pin = recent().any(|f| f.pin);
+        let any_short = recent().any(|f| f.before.is_some());
+        for text in texts {
+            if any_short
+                || (any_pin && has_digit_run(text))
+                || values.iter().any(|s| text.contains(s.expose()))
+            {
+                text.clear();
+                text.push_str(WITHHELD);
+            }
+        }
+        Ok(any_pin || any_short || !values.is_empty())
+    }
+}
+
+/// Black out, in a screenshot of an app a secret was typed into, the fields masked now.
+async fn cover_secret_fields<B: AndroidBackend>(
+    backend: &B,
+    secrets: &TypedSecrets,
+    mut capture: ScreenCapture,
+    serial: Option<&str>,
+    display_id: Option<u32>,
+) -> CoreResult<ScreenCapture> {
+    if capture.capture_blocked
+        || capture.png_bytes.is_empty()
+        || !secrets.may_show(capture.foreground_package.as_deref())?
+    {
+        return Ok(capture);
+    }
+    let unread = |why: &str| {
+        CoreError::policy(
+            "SECRET_ON_SCREEN",
+            format!(
+                "Screenshot refused: a secret was typed into this app and its field cannot be located ({why})."
+            ),
+        )
+    };
+    let (ax, _) = backend
+        .dump_ax_tree(
+            serial,
+            false,
+            true,
+            display_id,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .map_err(|err| unread(err.code()))?;
+    if ax.truncated {
+        return Err(unread("the screen has too many elements"));
+    }
+    let scale = |v: i32, from: u32, to: u32| {
+        if from == 0 || from == to {
+            v
+        } else {
+            (f64::from(v) * f64::from(to) / f64::from(from)).round() as i32
+        }
+    };
+    // Bounds are in display pixels; a video frame may be smaller.
+    let (width, height) = image::ImageReader::new(Cursor::new(&capture.png_bytes))
+        .with_guessed_format()?
+        .into_dimensions()
+        .map_err(|_| unread("the frame cannot be decoded"))?;
+    let screen = &capture.geometry;
+    let boxes: Vec<BBox> = ax
+        .nodes
+        .iter()
+        .filter(|n| n.password && n.bounds.width > 0 && n.bounds.height > 0)
+        .map(|n| {
+            let b = n.bounds;
+            BBox::new(
+                scale(b.x, screen.width, width),
+                scale(b.y, screen.height, height),
+                scale(b.width, screen.width, width),
+                scale(b.height, screen.height, height),
+            )
+        })
+        .collect();
+    capture.png_bytes = mask_png_regions(&capture.png_bytes, &boxes)?;
+    Ok(capture)
+}
+
+/// Three digits, also when grouped by spaces or hyphens.
+fn has_digit_run(text: &str) -> bool {
+    let mut run = 0;
+    text.bytes().any(|b| {
+        match b {
+            b'0'..=b'9' => run += 1,
+            b' ' | b'-' => {}
+            _ => run = 0,
+        }
+        run >= 3
+    })
+}
+
+/// One box of a code shown digit by digit.
+fn is_digit_box(text: &str) -> bool {
+    matches!(text.trim().as_bytes(), [b'0'..=b'9'])
+}
 
 fn scrcpy_disabled_by_env() -> bool {
     std::env::var(DISABLE_SCRCPY_ENV)
@@ -522,7 +954,6 @@ const MOCK_SETTINGS_XML: &str = r#"<?xml version='1.0' encoding='UTF-8' standalo
     <node index="3" text="Wi-Fi" resource-id="com.android.settings:id/wifi_switch" class="android.widget.Switch" package="com.android.settings" content-desc="Wi-Fi toggle" clickable="true" enabled="true" checked="true" bounds="[860,420][1020,520]" />
     <node index="4" text="Bluetooth" resource-id="com.android.settings:id/bluetooth_row" class="android.widget.TextView" package="com.android.settings" content-desc="Bluetooth" clickable="true" enabled="true" bounds="[48,580][800,680]" />
     <node index="5" text="System" resource-id="com.android.settings:id/system_row" class="android.widget.TextView" package="com.android.settings" content-desc="System" clickable="true" enabled="true" bounds="[48,740][800,840]" />
-    <node index="6" text="HiddenSecretPin" resource-id="com.android.settings:id/pin_input" class="android.widget.EditText" package="com.android.settings" content-desc="PIN field" password="true" clickable="true" enabled="true" bounds="[48,900][800,1000]" />
   </node>
 </hierarchy>"#;
 
@@ -550,10 +981,16 @@ pub fn is_helper_trippable_error(err: &ProtocolError) -> bool {
                 | "HELPER_TIMEOUT"
                 | "AX_TIMEOUT"
                 | "AX_IDLE_TIMEOUT"
-                | "HELPER_DISCONNECTED"
-                | "HELPER_IO_ERROR"
+                | "HELPER_EOF"
+                | "IO_ERROR"
                 | "ADB_TIMEOUT"
         )
+}
+
+/// The helper socket closed or broke during a request. The helper client has already discarded
+/// that session, and another request may have opened the next one.
+fn is_dropped_session(err: &ProtocolError) -> bool {
+    matches!(err.code(), "HELPER_EOF" | "IO_ERROR")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,6 +1184,14 @@ pub trait AndroidBackend: Send + Sync {
         serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry>;
+    /// Geometry that was actually reported by the display, without cosmetic defaults.
+    async fn get_verified_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        self.get_geometry(serial, display_id).await
+    }
     async fn get_foreground_state(&self, serial: Option<&str>) -> CoreResult<ForegroundState>;
     async fn get_flag_secure_state(&self, serial: Option<&str>) -> CoreResult<FlagSecureState>;
     async fn get_status(&self, serial: Option<&str>) -> CoreResult<DeviceStatus>;
@@ -763,6 +1208,15 @@ pub trait AndroidBackend: Send + Sync {
         display_id: Option<u32>,
         timeout: Option<Duration>,
     ) -> CoreResult<ScreenCapture>;
+    /// A current display capture, not the last cached video frame. Nothing is returned to the agent.
+    async fn capture_approval_screen(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenCapture> {
+        self.capture_screen(serial, true, display_id, Some(Duration::from_secs(5))).await
+    }
+
     async fn capture_screen_with_options(
         &self,
         serial: Option<&str>,
@@ -1106,6 +1560,13 @@ pub trait AndroidBackend: Send + Sync {
     }
     fn capabilities(&self) -> Value;
     async fn close(&self);
+    /// Told once which runtime directory holds the lists of fields to mask in AX dumps.
+    fn bind_runtime_dir(&self, _runtime_dir: &Path) {}
+    /// Withhold, in device text that is not a screen (log lines, notifications), what may repeat
+    /// a filled secret. Returns whether a secret is known that such text could repeat.
+    fn withhold_secrets(&self, _texts: Vec<&mut String>) -> CoreResult<bool> {
+        Ok(false)
+    }
 }
 
 type RotationSnapshots = AsyncMutex<HashMap<String, (Option<String>, Option<String>)>>;
@@ -1151,6 +1612,8 @@ pub struct AdbBackend {
     helper_capabilities_cache: Mutex<HashMap<String, Value>>,
     window_windows_silent: Mutex<HashSet<String>>,
     rotation_snapshots: RotationSnapshots,
+    typed_secrets: TypedSecrets,
+    dump_gate: AsyncMutex<()>,
 }
 
 impl AdbBackend {
@@ -1191,6 +1654,8 @@ impl AdbBackend {
             helper_capabilities_cache: Mutex::new(HashMap::new()),
             window_windows_silent: Mutex::new(HashSet::new()),
             rotation_snapshots: AsyncMutex::new(HashMap::new()),
+            typed_secrets: TypedSecrets::default(),
+            dump_gate: AsyncMutex::new(()),
         }
     }
 
@@ -1671,14 +2136,102 @@ impl AdbBackend {
                 return None;
             }
         }
-        let mut map = self.helpers.lock().await;
-        Some(
-            map.entry(serial.to_string())
-                .or_insert_with(|| {
-                    HelperDexClient::new(self.adb.clone(), serial, self.runtime_dir.clone())
-                })
-                .clone(),
+        Some(self.helper_client(serial).await)
+    }
+
+    async fn send_input_fast_batch(
+        &self,
+        target: &str,
+        events: &[InputFastEvent],
+    ) -> CoreResult<()> {
+        // Always drop `input_fast_clients` lock BEFORE any `.await` to prevent AB-BA deadlocks
+        // with `teardown_helper_session` / `helper_for`, and never auto-replay after `send_batch`
+        // wrote events onto the wire.
+        let cached = { self.input_fast_clients.lock().await.remove(target) };
+        if let Some(mut client) = cached {
+            match client.send_batch(events, Duration::from_secs(4)).await {
+                Ok(()) => {
+                    let displaced = {
+                        self.input_fast_clients
+                            .lock()
+                            .await
+                            .insert(target.to_string(), client)
+                    };
+                    if let Some(old) = displaced {
+                        old.close().await;
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    client.close().await;
+                    return Err(classify_transport_error("InputFast", err));
+                }
+            }
+        }
+        let helper = self.helper_for(target).await.ok_or_else(|| {
+            CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                "InputFast binary channel requires embedded helper DEX.",
+            )
+        })?;
+        let start_resp = helper.input_fast_start(Duration::from_secs(5)).await?;
+        let sock_name = start_resp
+            .get("socket")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| helper.active_socket_name().map(|s| format!("{s}_input")))
+            .ok_or_else(|| {
+                CoreError::coded(
+                    "INPUT_FAST_FAILED",
+                    "Helper input_fast_start did not return a socket name.",
+                )
+            })?;
+        let Some(secret) = helper.active_secret_bytes() else {
+            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+            return Err(CoreError::coded(
+                "INPUT_FAST_HANDSHAKE_FAILED",
+                "Helper InputFast channel requires active binary handshake secret.",
+            ));
+        };
+        let mut client = match InputFastClient::connect_localabstract(
+            &self.adb,
+            target,
+            &sock_name,
+            &secret,
+            Duration::from_secs(5),
         )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+                return Err(CoreError::Protocol(err));
+            }
+        };
+        if let Err(err) = client.send_batch(events, Duration::from_secs(4)).await {
+            client.close().await;
+            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
+            return Err(classify_transport_error("InputFast", err));
+        }
+        let displaced = {
+            self.input_fast_clients
+                .lock()
+                .await
+                .insert(target.to_string(), client)
+        };
+        if let Some(old) = displaced {
+            old.close().await;
+        }
+        Ok(())
+    }
+
+    async fn helper_client(&self, serial: &str) -> HelperDexClient {
+        let mut map = self.helpers.lock().await;
+        map.entry(serial.to_string())
+            .or_insert_with(|| {
+                HelperDexClient::new(self.adb.clone(), serial, self.runtime_dir.clone())
+            })
+            .clone()
     }
 
     fn record_helper_success(&self, serial: &str, helper: &HelperDexClient) {
@@ -1754,7 +2307,9 @@ impl AdbBackend {
                 let cb = breakers.entry(serial.to_string()).or_default();
                 cb.record_failure(err.code(), watchdog, &err.to_string());
             }
-            self.teardown_helper_session(serial).await;
+            if !is_dropped_session(err) {
+                self.teardown_helper_session(serial).await;
+            }
         }
     }
 
@@ -2142,32 +2697,30 @@ impl AdbBackend {
         target: &str,
         reason: &str,
     ) -> CoreResult<Value> {
-        let geom = self
-            .get_geometry(Some(target), display_id)
-            .await
-            .unwrap_or_else(|_| ScreenGeometry::new(1080, 2400, 420, 0));
-        let cx = (geom.width / 2) as i32;
-        let cy = (geom.height / 2) as i32;
-        if (buttons & HID_MOUSE_BTN_LEFT) != 0 && dx == 0 && dy == 0 {
-            let _ = self
-                .tap(cx, cy, Some(target), false, 0.04, display_id)
+        // Pure mouse motion does not turn into a touch and needs no screen geometry.
+        if crate::press_gate::mouse_has_touch_fallback(buttons, dx, dy, wheel, pan) {
+            let geom = self.get_verified_geometry(Some(target), display_id).await?;
+            // The press gate judges this same touch.
+            let Some((from, to, duration)) =
+                crate::press_gate::mouse_fallback_touch(buttons, dx, dy, wheel, pan, geom)
+            else {
+                return Err(CoreError::coded("INPUT_FALLBACK_ERROR", "Mouse touch could not be resolved."));
+            };
+            if from == to {
+                self.tap(from.0, from.1, Some(target), false, duration, display_id)
+                    .await?;
+            } else {
+                self.swipe(
+                    from.0,
+                    from.1,
+                    to.0,
+                    to.1,
+                    Some(target),
+                    duration,
+                    display_id,
+                )
                 .await?;
-        } else if dx != 0 || dy != 0 {
-            let tx = (cx + i32::from(dx) * 4).clamp(0, geom.width.saturating_sub(1) as i32);
-            let ty = (cy + i32::from(dy) * 4).clamp(0, geom.height.saturating_sub(1) as i32);
-            let _ = self
-                .swipe(cx, cy, tx, ty, Some(target), 0.15, display_id)
-                .await?;
-        } else if wheel != 0 {
-            let ty = (cy + i32::from(wheel) * 40).clamp(0, geom.height.saturating_sub(1) as i32);
-            let _ = self
-                .swipe(cx, cy, cx, ty, Some(target), 0.18, display_id)
-                .await?;
-        } else if pan != 0 {
-            let tx = (cx + i32::from(pan) * 40).clamp(0, geom.width.saturating_sub(1) as i32);
-            let _ = self
-                .swipe(cx, cy, tx, cy, Some(target), 0.18, display_id)
-                .await?;
+            }
         }
         Ok(json!({
             "transport": "adb_touch_fallback",
@@ -3387,194 +3940,8 @@ pub(crate) fn reconcile_scaled_stream_geometry(
     geometry
 }
 
-#[async_trait]
-impl AndroidBackend for AdbBackend {
-    fn backend_name(&self) -> &'static str {
-        "adb"
-    }
-
-    fn adb_client(&self) -> Option<&AdbClient> {
-        Some(&self.adb)
-    }
-
-    async fn list_devices(&self) -> CoreResult<Vec<AdbDevice>> {
-        Ok(self.adb.devices().await?)
-    }
-
-    async fn list_mdns_services(&self) -> CoreResult<Vec<MdnsService>> {
-        Ok(self.adb.mdns_services().await.unwrap_or_default())
-    }
-
-    async fn resolve_serial(&self, explicit: Option<&str>) -> CoreResult<String> {
-        Ok(self.adb.resolve_serial(explicit).await?)
-    }
-
-    async fn get_geometry(
-        &self,
-        serial: Option<&str>,
-        display_id: Option<u32>,
-    ) -> CoreResult<ScreenGeometry> {
-        let target = self.resolve_serial(serial).await?;
-        // Use Helper DEX `display_info` (~3 ms) for explicit virtual displays OR for the primary
-        // display whenever a Helper DEX session is already running (avoiding 3 ADB shell spawns).
-        let use_helper = display_id.is_some()
-            || (self.enable_helper_dex && self.helpers.lock().await.contains_key(&target));
-        if use_helper {
-            let id = display_id.unwrap_or(0);
-            if let Some(helper) = self.helper_for(&target).await {
-                if let Ok(info) = helper.display_info(id, Duration::from_secs(2)).await {
-                    let w = info.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let h = info.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let dpi = info
-                        .get("density_dpi")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(320) as u32;
-                    let rot = info.get("rotation").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let rot_deg = match rot {
-                        1 => 90,
-                        2 => 180,
-                        3 => 270,
-                        v => v,
-                    };
-                    if w > 0 && h > 0 {
-                        return Ok(ScreenGeometry::new(w, h, dpi, rot_deg));
-                    }
-                }
-            }
-        }
-        let (wm_size, wm_density, display_out) = tokio::join!(
-            self.shell_optional(&target, &["wm", "size"], 5),
-            self.shell_optional(&target, &["wm", "density"], 5),
-            self.shell_optional(&target, &["dumpsys", "display"], 6),
-        );
-        let ds = parse_display_state_for(&wm_size, &wm_density, &display_out, display_id);
-        Ok(ScreenGeometry::new(
-            ds.width.or(ds.physical_width).unwrap_or(1080),
-            ds.height.or(ds.physical_height).unwrap_or(2400),
-            ds.density.or(ds.physical_density).unwrap_or(420),
-            ds.rotation_degrees,
-        ))
-    }
-
-    async fn get_foreground_state(&self, serial: Option<&str>) -> CoreResult<ForegroundState> {
-        let target = self.resolve_serial(serial).await?;
-        let (windows_out, activities_out) =
-            self.fetch_window_and_activity_state(&target, true).await;
-        Ok(parse_foreground_state(&activities_out, &windows_out))
-    }
-
-    async fn get_flag_secure_state(&self, serial: Option<&str>) -> CoreResult<FlagSecureState> {
-        let target = self.resolve_serial(serial).await?;
-        let (windows_out, _) = self.fetch_window_and_activity_state(&target, false).await;
-        Ok(parse_flag_secure(&windows_out, ""))
-    }
-
-    async fn get_status(&self, serial: Option<&str>) -> CoreResult<DeviceStatus> {
-        let target = self.resolve_serial(serial).await?;
-        let (model, manufacturer, android_version, raw_sdk, physical_serial) = tokio::join!(
-            self.shell_optional(&target, &["getprop", "ro.product.model"], 4),
-            self.shell_optional(&target, &["getprop", "ro.product.manufacturer"], 4),
-            self.shell_optional(&target, &["getprop", "ro.build.version.release"], 4),
-            self.shell_optional(&target, &["getprop", "ro.build.version.sdk"], 4),
-            self.shell_optional(&target, &["getprop", "ro.serialno"], 4),
-        );
-        let (
-            geometry,
-            windows_out,
-            activities_out,
-            policy_out,
-            power_out,
-            trust_out,
-            bio_out,
-            tel_out,
-            telecom_out,
-            notif_out,
-        ) = tokio::join!(
-            self.get_geometry(Some(&target), None),
-            self.windows_and_displays_dumpsys(&target),
-            self.shell_optional(&target, &["dumpsys", "activity", "activities"], 6),
-            self.shell_optional(&target, &["dumpsys", "window", "policy"], 5),
-            self.shell_optional(&target, &["dumpsys", "power"], 5),
-            self.shell_optional(&target, &["dumpsys", "trust"], 5),
-            self.shell_optional(&target, &["dumpsys", "biometric"], 5),
-            self.shell_optional(&target, &["dumpsys", "telephony.registry"], 5),
-            self.shell_optional(&target, &["dumpsys", "telecom"], 5),
-            self.shell_optional(&target, &["dumpsys", "notification", "--noredact"], 5),
-        );
-
-        let geometry = geometry?;
-        let foreground = parse_foreground_state(&activities_out, &windows_out);
-        let flag_secure_details = parse_flag_secure(&windows_out, "");
-        let auth = parse_auth_state(
-            &policy_out,
-            &trust_out,
-            &windows_out,
-            &bio_out,
-            &activities_out,
-        );
-        let awake = parse_wakefulness_awake(&power_out).unwrap_or(!auth.locked);
-        let call = parse_call_state(&tel_out, &telecom_out);
-        let banner = parse_banner_state(&notif_out, &windows_out);
-
-        let trim_opt = |s: String| {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        };
-
-        Ok(DeviceStatus {
-            transport: classify_transport(&target),
-            serial: target,
-            physical_serial: trim_opt(physical_serial),
-            state: "device".into(),
-            model: trim_opt(model),
-            manufacturer: trim_opt(manufacturer),
-            android_version: trim_opt(android_version),
-            api_level: raw_sdk.trim().parse::<u32>().ok(),
-            awake,
-            locked: auth.locked,
-            biometric_prompt: auth.biometric_prompt,
-            auth_required: auth.auth_required,
-            flag_secure: flag_secure_details.flag_secure,
-            capture_blocked: flag_secure_details.capture_blocked,
-            foreground_package: foreground.primary_package.clone(),
-            visible_packages: foreground.visible_packages.clone(),
-            in_call: call.in_call,
-            has_banner: banner.has_banner,
-            geometry,
-            foreground,
-            flag_secure_details,
-            auth,
-            call,
-            banner,
-        })
-    }
-
-    async fn list_apps(
-        &self,
-        serial: Option<&str>,
-        query: Option<&str>,
-        include_system: bool,
-    ) -> CoreResult<Vec<AppInfo>> {
-        let target = self.resolve_serial(serial).await?;
-        Ok(self.adb.list_apps(&target, query, include_system).await?)
-    }
-
-    async fn capture_screen(
-        &self,
-        serial: Option<&str>,
-        prefer_raw: bool,
-        display_id: Option<u32>,
-        timeout: Option<Duration>,
-    ) -> CoreResult<ScreenCapture> {
-        self.capture_screen_with_options(serial, prefer_raw, display_id, timeout, None)
-            .await
-    }
-
-    async fn capture_screen_with_options(
+impl AdbBackend {
+    async fn capture_uncovered(
         &self,
         serial: Option<&str>,
         prefer_raw: bool,
@@ -3887,12 +4254,306 @@ impl AndroidBackend for AdbBackend {
             )),
         }
     }
+}
+
+fn geometry_unavailable(display_id: Option<u32>) -> CoreError {
+    CoreError::coded(
+        "GEOMETRY_UNAVAILABLE",
+        format!("Live size, density and rotation are unavailable for display {}.", display_id.unwrap_or(0)),
+    )
+}
+
+impl AdbBackend {
+    async fn display_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+        verified: bool,
+    ) -> CoreResult<ScreenGeometry> {
+        let target = self.resolve_serial(serial).await?;
+        let id = display_id.unwrap_or(0);
+        let strict = verified || id != 0;
+        // Avoid three shell calls if Helper already has live primary geometry. Try Helper even
+        // without a warm session for an explicitly addressed display.
+        let use_helper = display_id.is_some()
+            || (self.enable_helper_dex && self.helpers.lock().await.contains_key(&target));
+        if use_helper
+            && let Some(helper) = self.helper_for(&target).await
+            && let Ok(info) = helper.display_info(id, Duration::from_secs(2)).await
+        {
+            let field = |name| info.get(name).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+            let w = field("width").unwrap_or(0);
+            let h = field("height").unwrap_or(0);
+            let dpi = field("density_dpi");
+            let rot = field("rotation");
+            if w > 0 && h > 0 && (!strict || (
+                field("display_id") == Some(id)
+                    && dpi.is_some_and(|value| value > 0)
+                    && matches!(rot, Some(0..=3 | 90 | 180 | 270))
+            )) {
+                let rotation = match rot.unwrap_or(0) {
+                    v @ 1..=3 => v * 90,
+                    v => v,
+                };
+                return Ok(ScreenGeometry::new(w, h, dpi.unwrap_or(320), rotation));
+            }
+        }
+        if id != 0 {
+            // `wm -d` is deliberately not used: older Android can ignore it and print display 0.
+            let output = self.shell_optional(&target, &["dumpsys", "display"], 6).await;
+            return parse_reported_display_geometry("", "", &output, display_id)
+                .ok_or_else(|| geometry_unavailable(display_id));
+        }
+        let (wm_size, wm_density, display_out) = tokio::join!(
+            self.shell_optional(&target, &["wm", "size"], 5),
+            self.shell_optional(&target, &["wm", "density"], 5),
+            self.shell_optional(&target, &["dumpsys", "display"], 6),
+        );
+        if verified {
+            return parse_reported_display_geometry(&wm_size, &wm_density, &display_out, display_id)
+                .ok_or_else(|| geometry_unavailable(display_id));
+        }
+        let ds = parse_display_state_for(&wm_size, &wm_density, &display_out, display_id);
+        Ok(ScreenGeometry::new(
+            ds.width.or(ds.physical_width).unwrap_or(1080),
+            ds.height.or(ds.physical_height).unwrap_or(2400),
+            ds.density.or(ds.physical_density).unwrap_or(420),
+            ds.rotation_degrees,
+        ))
+    }
+}
+
+#[async_trait]
+impl AndroidBackend for AdbBackend {
+    fn bind_runtime_dir(&self, runtime_dir: &Path) {
+        self.typed_secrets.bind(runtime_dir);
+    }
+    fn withhold_secrets(&self, texts: Vec<&mut String>) -> CoreResult<bool> {
+        self.typed_secrets.withhold(texts)
+    }
+    fn backend_name(&self) -> &'static str {
+        "adb"
+    }
+
+    fn adb_client(&self) -> Option<&AdbClient> {
+        Some(&self.adb)
+    }
+
+    async fn list_devices(&self) -> CoreResult<Vec<AdbDevice>> {
+        Ok(self.adb.devices().await?)
+    }
+
+    async fn list_mdns_services(&self) -> CoreResult<Vec<MdnsService>> {
+        Ok(self.adb.mdns_services().await.unwrap_or_default())
+    }
+
+    async fn resolve_serial(&self, explicit: Option<&str>) -> CoreResult<String> {
+        Ok(self.adb.resolve_serial(explicit).await?)
+    }
+
+    async fn get_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        self.display_geometry(serial, display_id, false).await
+    }
+
+    async fn get_verified_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        self.display_geometry(serial, display_id, true).await
+    }
+
+    async fn get_foreground_state(&self, serial: Option<&str>) -> CoreResult<ForegroundState> {
+        let target = self.resolve_serial(serial).await?;
+        let (windows_out, activities_out) =
+            self.fetch_window_and_activity_state(&target, true).await;
+        Ok(parse_foreground_state(&activities_out, &windows_out))
+    }
+
+    async fn get_flag_secure_state(&self, serial: Option<&str>) -> CoreResult<FlagSecureState> {
+        let target = self.resolve_serial(serial).await?;
+        let (windows_out, _) = self.fetch_window_and_activity_state(&target, false).await;
+        Ok(parse_flag_secure(&windows_out, ""))
+    }
+
+    async fn get_status(&self, serial: Option<&str>) -> CoreResult<DeviceStatus> {
+        let target = self.resolve_serial(serial).await?;
+        let (model, manufacturer, android_version, raw_sdk, physical_serial) = tokio::join!(
+            self.shell_optional(&target, &["getprop", "ro.product.model"], 4),
+            self.shell_optional(&target, &["getprop", "ro.product.manufacturer"], 4),
+            self.shell_optional(&target, &["getprop", "ro.build.version.release"], 4),
+            self.shell_optional(&target, &["getprop", "ro.build.version.sdk"], 4),
+            self.shell_optional(&target, &["getprop", "ro.serialno"], 4),
+        );
+        let (
+            geometry,
+            windows_out,
+            activities_out,
+            policy_out,
+            power_out,
+            trust_out,
+            bio_out,
+            tel_out,
+            telecom_out,
+            notif_out,
+        ) = tokio::join!(
+            self.get_geometry(Some(&target), None),
+            self.windows_and_displays_dumpsys(&target),
+            self.shell_optional(&target, &["dumpsys", "activity", "activities"], 6),
+            self.shell_optional(&target, &["dumpsys", "window", "policy"], 5),
+            self.shell_optional(&target, &["dumpsys", "power"], 5),
+            self.shell_optional(&target, &["dumpsys", "trust"], 5),
+            self.shell_optional(&target, &["dumpsys", "biometric"], 5),
+            self.shell_optional(&target, &["dumpsys", "telephony.registry"], 5),
+            self.shell_optional(&target, &["dumpsys", "telecom"], 5),
+            self.shell_optional(&target, &["dumpsys", "notification", "--noredact"], 5),
+        );
+
+        let geometry = geometry?;
+        let foreground = parse_foreground_state(&activities_out, &windows_out);
+        let flag_secure_details = parse_flag_secure(&windows_out, "");
+        let auth = parse_auth_state(
+            &policy_out,
+            &trust_out,
+            &windows_out,
+            &bio_out,
+            &activities_out,
+        );
+        let awake = parse_wakefulness_awake(&power_out).unwrap_or(!auth.locked);
+        let call = parse_call_state(&tel_out, &telecom_out);
+        let banner = parse_banner_state(&notif_out, &windows_out);
+
+        let trim_opt = |s: String| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+
+        Ok(DeviceStatus {
+            transport: classify_transport(&target),
+            serial: target,
+            physical_serial: trim_opt(physical_serial),
+            state: "device".into(),
+            model: trim_opt(model),
+            manufacturer: trim_opt(manufacturer),
+            android_version: trim_opt(android_version),
+            api_level: raw_sdk.trim().parse::<u32>().ok(),
+            awake,
+            locked: auth.locked,
+            biometric_prompt: auth.biometric_prompt,
+            auth_required: auth.auth_required,
+            flag_secure: flag_secure_details.flag_secure,
+            capture_blocked: flag_secure_details.capture_blocked,
+            foreground_package: foreground.primary_package.clone(),
+            visible_packages: foreground.visible_packages.clone(),
+            in_call: call.in_call,
+            has_banner: banner.has_banner,
+            geometry,
+            foreground,
+            flag_secure_details,
+            auth,
+            call,
+            banner,
+        })
+    }
+
+    async fn list_apps(
+        &self,
+        serial: Option<&str>,
+        query: Option<&str>,
+        include_system: bool,
+    ) -> CoreResult<Vec<AppInfo>> {
+        let target = self.resolve_serial(serial).await?;
+        Ok(self.adb.list_apps(&target, query, include_system).await?)
+    }
+
+    async fn capture_screen(
+        &self,
+        serial: Option<&str>,
+        prefer_raw: bool,
+        display_id: Option<u32>,
+        timeout: Option<Duration>,
+    ) -> CoreResult<ScreenCapture> {
+        self.capture_screen_with_options(serial, prefer_raw, display_id, timeout, None)
+            .await
+    }
+
+    async fn capture_screen_with_options(
+        &self,
+        serial: Option<&str>,
+        prefer_raw: bool,
+        display_id: Option<u32>,
+        timeout: Option<Duration>,
+        scrcpy_opts: Option<&ScrcpyStreamOptions>,
+    ) -> CoreResult<ScreenCapture> {
+        let capture = self
+            .capture_uncovered(serial, prefer_raw, display_id, timeout, scrcpy_opts)
+            .await?;
+        cover_secret_fields(self, &self.typed_secrets, capture, serial, display_id).await
+    }
+
+    async fn capture_approval_screen(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenCapture> {
+        // A direct memory-only PNG: no potentially stale/lossy video, no on-device temp file.
+        let target = self.resolve_serial(serial).await?;
+        let timeout = Duration::from_secs(5);
+        let secure = self.get_flag_secure_state(Some(&target)).await?;
+        let geometry = self.get_verified_geometry(Some(&target), display_id).await?;
+        let mut png_bytes = Vec::new();
+        if !secure.flag_secure && !secure.capture_blocked {
+            if let Some(id) = display_id.filter(|&id| id != 0) {
+                if let Some(helper) = self.helper_for(&target).await
+                    && let Ok(reply) = helper.vdisplay_capture(id, timeout).await
+                    && let Some(png) = reply.get("png_base64").and_then(Value::as_str)
+                    && let Ok(decoded) = B64.decode(png)
+                {
+                    png_bytes = decoded;
+                } else {
+                    let sf_id = self.adb.screencap_display_id(&target, Some(id)).await
+                        .unwrap_or_else(|| id.to_string());
+                    png_bytes = self.adb.exec_out(&target, &["screencap", "-d", &sf_id, "-p"], timeout).await?;
+                }
+            } else {
+                png_bytes = self.adb.exec_out(&target, &["screencap", "-p"], timeout).await?;
+            }
+            match complete_png(&png_bytes)? {
+                Some(png) if png.len() == png_bytes.len() => {}
+                Some(png) => png_bytes = png.to_vec(),
+                None => png_bytes.clear(),
+            }
+        }
+        Ok(ScreenCapture {
+            png_bytes,
+            width: geometry.width,
+            height: geometry.height,
+            capture_format: "approval_png".into(),
+            geometry,
+            flag_secure: secure.flag_secure,
+            capture_blocked: secure.capture_blocked,
+            foreground_package: None,
+            secure_windows: Vec::new(),
+        })
+    }
 
     async fn capture_screen_fast(
         &self,
         serial: Option<&str>,
         _timeout: Option<Duration>,
     ) -> CoreResult<Option<FastRgbCapture>> {
+        // A video frame cannot be covered: after a fill, take the covered PNG path instead.
+        if self.typed_secrets.may_show(None)? {
+            return Ok(None);
+        }
         let target = self.resolve_serial(serial).await?;
         // Always perform a live `FLAG_SECURE` check before reading any video frame.
         let (windows_out, _) = self.fetch_window_and_activity_state(&target, false).await;
@@ -4016,6 +4677,9 @@ impl AndroidBackend for AdbBackend {
         display_id: Option<u32>,
         timeout: Option<Duration>,
     ) -> CoreResult<(AxDumpResult, Vec<String>)> {
+        // One dump at a time: `uiautomator` fails when a second one starts, and covering a
+        // screenshot takes a dump while `observe` takes its own.
+        let _one_dump = self.dump_gate.lock().await;
         let target = self.resolve_serial(serial).await?;
         let dur = timeout.unwrap_or(Duration::from_secs(10));
 
@@ -4025,7 +4689,18 @@ impl AndroidBackend for AdbBackend {
         //    spawning two `adb shell dumpsys` processes (~150-215 ms).
         let cdp_enabled = webview_cdp_enabled_by_env();
         let dump_interactive_only = if cdp_enabled { false } else { interactive_only };
-        if let Some(helper) = self.helper_for(&target).await {
+        let helper = self.helper_for(&target).await;
+        if let (None, Some(id @ 1..)) = (&helper, display_id) {
+            // `uiautomator dump` below only sees the default display.
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                format!(
+                    "Reading display {id} requires the embedded helper DEX, which is not available."
+                ),
+            ));
+        }
+        if let Some(helper) = helper {
+            let dropped_before = helper.dropped_sessions();
             match helper
                 .dump_ax_full(false, display_id, dump_interactive_only, include_empty, dur)
                 .await
@@ -4060,7 +4735,7 @@ impl AndroidBackend for AdbBackend {
                             dump.nodes.extend(cdp_nodes);
                         }
                     }
-                    return Ok((
+                    return self.typed_secrets.masked(
                         AxDumpResult {
                             nodes: dump.nodes,
                             source: "helper_dex".into(),
@@ -4071,7 +4746,7 @@ impl AndroidBackend for AdbBackend {
                             truncated: dump.truncated,
                         },
                         toasts,
-                    ));
+                    );
                 }
                 Err(err) if err.code() == "UIAUTOMATION_CONFLICT" => {
                     self.teardown_helper_session(&target).await;
@@ -4100,8 +4775,12 @@ impl AndroidBackend for AdbBackend {
                     self.record_helper_failure(&target, &err).await;
                     // Disconnect helper's UiAutomation AND invalidate dependent cached channels
                     // BEFORE falling back to uiautomator so they never collide or desync!
-                    self.teardown_helper_session(&target).await;
-                    helper.close().await;
+                    // A dropped session holds neither, and closing the client then would end
+                    // whatever session another request has opened since.
+                    if helper.dropped_sessions() == dropped_before {
+                        self.teardown_helper_session(&target).await;
+                        helper.close().await;
+                    }
                 }
                 Ok(_) => {
                     self.record_helper_success(&target, &helper);
@@ -4240,7 +4919,7 @@ impl AndroidBackend for AdbBackend {
                 parsed.nodes.extend(cdp_nodes);
             }
         }
-        Ok((
+        self.typed_secrets.masked(
             AxDumpResult {
                 nodes: parsed.nodes,
                 source: "uiautomator".into(),
@@ -4251,7 +4930,7 @@ impl AndroidBackend for AdbBackend {
                 truncated: parsed.truncated,
             },
             Vec::new(),
-        ))
+        )
     }
 
     async fn pull_file(
@@ -4640,7 +5319,7 @@ impl AndroidBackend for AdbBackend {
         serial: Option<&str>,
     ) -> CoreResult<Value> {
         let target = self.resolve_serial(serial).await?;
-        let geom = self.get_geometry(Some(&target), display_id).await?;
+        let geom = self.get_verified_geometry(Some(&target), display_id).await?;
         let min_dim = geom.width.min(geom.height) as f64;
         let base_r = (min_dim * 0.16).max(40.0);
         let clamped_scale = scale.clamp(0.25, 3.5);
@@ -5055,75 +5734,13 @@ impl AndroidBackend for AdbBackend {
             return Ok(());
         }
         let target = self.resolve_serial(serial).await?;
-        // Always drop `input_fast_clients` lock BEFORE any `.await` to prevent AB-BA deadlocks
-        // with `teardown_helper_session` / `helper_for`, and never auto-replay after `send_batch`
-        // wrote events onto the wire.
-        let cached = { self.input_fast_clients.lock().await.remove(&target) };
-        if let Some(mut client) = cached {
-            match client.send_batch(events, Duration::from_secs(4)).await {
-                Ok(()) => {
-                    let displaced = { self.input_fast_clients.lock().await.insert(target, client) };
-                    if let Some(old) = displaced {
-                        old.close().await;
-                    }
-                    return Ok(());
-                }
-                Err(err) => {
-                    client.close().await;
-                    return Err(classify_transport_error("InputFast", err));
-                }
-            }
+        let sent = self.send_input_fast_batch(&target, events).await;
+        if sent.is_err() && events.iter().all(InputFastEvent::is_release) {
+            // A finger must not stay down because its channel is gone. This releases everything
+            // over the command channel, past an open circuit breaker.
+            return self.release_all_inputs(Some(&target)).await;
         }
-        let helper = self.helper_for(&target).await.ok_or_else(|| {
-            CoreError::coded(
-                "HELPER_UNAVAILABLE",
-                "InputFast binary channel requires embedded helper DEX.",
-            )
-        })?;
-        let start_resp = helper.input_fast_start(Duration::from_secs(5)).await?;
-        let sock_name = start_resp
-            .get("socket")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| helper.active_socket_name().map(|s| format!("{s}_input")))
-            .ok_or_else(|| {
-                CoreError::coded(
-                    "INPUT_FAST_FAILED",
-                    "Helper input_fast_start did not return a socket name.",
-                )
-            })?;
-        let Some(secret) = helper.active_secret_bytes() else {
-            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-            return Err(CoreError::coded(
-                "INPUT_FAST_HANDSHAKE_FAILED",
-                "Helper InputFast channel requires active binary handshake secret.",
-            ));
-        };
-        let mut client = match InputFastClient::connect_localabstract(
-            &self.adb,
-            &target,
-            &sock_name,
-            &secret,
-            Duration::from_secs(5),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-                return Err(CoreError::Protocol(err));
-            }
-        };
-        if let Err(err) = client.send_batch(events, Duration::from_secs(4)).await {
-            client.close().await;
-            let _ = helper.input_fast_stop(Duration::from_secs(2)).await;
-            return Err(classify_transport_error("InputFast", err));
-        }
-        let displaced = { self.input_fast_clients.lock().await.insert(target, client) };
-        if let Some(old) = displaced {
-            old.close().await;
-        }
-        Ok(())
+        sent
     }
 
     async fn audio_listen(
@@ -5512,6 +6129,9 @@ impl AndroidBackend for AdbBackend {
         no_clipboard_no_argv: bool,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
+        if no_clipboard_no_argv {
+            self.typed_secrets.remember(text);
+        }
         self.type_text_inner(
             text,
             serial,
@@ -6441,22 +7061,32 @@ impl AndroidBackend for AdbBackend {
             }
             ids
         };
-        if let Some(helper) = self.helper_for(&target).await {
-            for uhid_id in cached_uhid {
-                let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
+        if !self.enable_helper_dex {
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                "Nothing was released: the helper DEX that holds injected input is disabled.",
+            ));
+        }
+        // An emergency stop must be sent, so an open circuit breaker does not count here.
+        let helper = self.helper_client(&target).await;
+        let mut released = helper.release_all().await;
+        if released.as_ref().is_err_and(is_dropped_session) {
+            // The session may have died unnoticed since its last use. Releasing twice is harmless.
+            released = helper.release_all().await;
+        }
+        for uhid_id in cached_uhid {
+            let _ = helper.uhid_destroy(uhid_id, Duration::from_secs(3)).await;
+        }
+        match released {
+            Ok(_) => {
+                self.record_helper_success(&target, &helper);
+                Ok(())
             }
-            match helper.release_all().await {
-                Ok(_) => {
-                    self.record_helper_success(&target, &helper);
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.record_helper_failure(&target, &err).await;
-                    return Err(classify_transport_error("release_all_inputs", err));
-                }
+            Err(err) => {
+                self.record_helper_failure(&target, &err).await;
+                Err(classify_transport_error("release_all_inputs", err))
             }
         }
-        Ok(())
     }
 
     async fn close(&self) {
@@ -6644,6 +7274,8 @@ pub(crate) fn sanitize_cdp_target_url(raw_url: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct MockState {
     pub foreground_package: String,
+    /// Activity reported in front; `None` means `<package>/.MainActivity`.
+    pub foreground_activity: Option<String>,
     pub locked: bool,
     pub flag_secure: bool,
     pub in_call: bool,
@@ -6654,11 +7286,17 @@ pub struct MockState {
     pub ime_bounds: Option<AxBounds>,
     pub geometry: ScreenGeometry,
     pub vdisplay_geometries: HashMap<u32, ScreenGeometry>,
+    /// Fail the next geometry request for this secondary display, then use its normal geometry.
+    pub mock_geometry_fail_once: Option<u32>,
+    pub mock_approval_geometry_missing: bool,
     pub settings: HashMap<(String, String), String>,
     pub typed_text: String,
     pub toasts: Vec<String>,
     pub custom_ax_xml: Option<String>,
     pub mock_png_override: Option<Vec<u8>>,
+    /// Frames returned by successive approval captures. The last frame stays.
+    pub next_approval_png: VecDeque<Vec<u8>>,
+    pub approval_capture_count: usize,
     pub action_log: Vec<Value>,
     pub mock_content_rows: HashMap<String, Vec<String>>,
     pub mock_device_files: HashMap<String, Vec<u8>>,
@@ -6672,7 +7310,16 @@ pub struct MockState {
     pub mock_api_level: u32,
     pub mock_audio_pcm: Option<Vec<u8>>,
     pub mock_webview_cdp_eval_json: Option<String>,
+    /// Screens for the coming AX dumps, one each. The last one stays.
+    pub next_ax_xml: VecDeque<String>,
     pub mock_ax_fail: bool,
+    /// Error code of a failing AX dump; `None` means `UIAUTOMATION_CONFLICT`.
+    pub mock_ax_fail_code: Option<&'static str>,
+    /// Fail AX dumps of this display only.
+    pub mock_ax_fail_display: Option<u32>,
+    pub mock_ax_truncated: bool,
+    /// The connection drops during `uhid_key`: whether it reached the device is unknown.
+    pub mock_hid_lost: bool,
 }
 
 impl Default for MockState {
@@ -6689,6 +7336,7 @@ impl Default for MockState {
         );
         Self {
             foreground_package: "com.android.settings".into(),
+            foreground_activity: None,
             locked: false,
             flag_secure: false,
             in_call: false,
@@ -6699,11 +7347,15 @@ impl Default for MockState {
             ime_bounds: None,
             geometry: ScreenGeometry::new(1080, 2400, 420, 0),
             vdisplay_geometries: HashMap::new(),
+            mock_geometry_fail_once: None,
+            mock_approval_geometry_missing: false,
             settings,
             typed_text: String::new(),
             toasts: Vec::new(),
             custom_ax_xml: None,
             mock_png_override: None,
+            next_approval_png: VecDeque::new(),
+            approval_capture_count: 0,
             action_log: Vec::new(),
             mock_content_rows: HashMap::new(),
             mock_device_files: HashMap::new(),
@@ -6717,7 +7369,12 @@ impl Default for MockState {
             mock_api_level: 35,
             mock_audio_pcm: None,
             mock_webview_cdp_eval_json: None,
+            next_ax_xml: VecDeque::new(),
             mock_ax_fail: false,
+            mock_ax_fail_code: None,
+            mock_ax_fail_display: None,
+            mock_ax_truncated: false,
+            mock_hid_lost: false,
         }
     }
 }
@@ -6726,6 +7383,7 @@ impl Default for MockState {
 pub struct MockAndroidBackend {
     pub state: Arc<Mutex<MockState>>,
     video_channel: Arc<Mutex<Option<Arc<agent_android_protocol::mpa_pipe::MpaChannel>>>>,
+    typed_secrets: TypedSecrets,
 }
 
 impl MockAndroidBackend {
@@ -6761,6 +7419,12 @@ impl MockAndroidBackend {
 
 #[async_trait]
 impl AndroidBackend for MockAndroidBackend {
+    fn bind_runtime_dir(&self, runtime_dir: &Path) {
+        self.typed_secrets.bind(runtime_dir);
+    }
+    fn withhold_secrets(&self, texts: Vec<&mut String>) -> CoreResult<bool> {
+        self.typed_secrets.withhold(texts)
+    }
     fn backend_name(&self) -> &'static str {
         "mock"
     }
@@ -6800,8 +7464,15 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = display_id {
+            if st.mock_geometry_fail_once == Some(id) {
+                st.mock_geometry_fail_once = None;
+                return Err(CoreError::coded(
+                    "GEOMETRY_UNAVAILABLE",
+                    "Mock geometry unavailable once",
+                ));
+            }
             if let Some(&g) = st.vdisplay_geometries.get(&id) {
                 return Ok(g);
             }
@@ -6809,18 +7480,29 @@ impl AndroidBackend for MockAndroidBackend {
         Ok(st.geometry)
     }
 
+    async fn get_verified_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).mock_approval_geometry_missing {
+            return Err(CoreError::coded("GEOMETRY_UNAVAILABLE", "Mock geometry unavailable"));
+        }
+        self.get_geometry(serial, display_id).await
+    }
+
     async fn get_foreground_state(&self, _serial: Option<&str>) -> CoreResult<ForegroundState> {
-        let fg = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .foreground_package
-            .clone();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let fg = st.foreground_package.clone();
+        let activity = st
+            .foreground_activity
+            .clone()
+            .unwrap_or_else(|| format!("{fg}/.MainActivity"));
         Ok(ForegroundState {
             primary_package: Some(fg.clone()),
-            primary_activity: Some(format!("{fg}/.MainActivity")),
+            primary_activity: Some(activity.clone()),
             visible_packages: vec![fg.clone()],
-            focused_window: Some(format!("{fg}/.MainActivity")),
+            focused_window: Some(activity),
             focused_package: Some(fg),
             source: "mock".into(),
         })
@@ -6962,6 +7644,46 @@ impl AndroidBackend for MockAndroidBackend {
             .collect())
     }
 
+    async fn capture_approval_screen(
+        &self,
+        _serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenCapture> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.approval_capture_count += 1;
+        if let Some(next) = st.next_approval_png.pop_front() {
+            st.mock_png_override = Some(next);
+        }
+        let g = display_id.and_then(|id| st.vdisplay_geometries.get(&id).copied()).unwrap_or(st.geometry);
+        // Small uniform PNG for synthetic screens without an explicit picture. Its aspect
+        // ratio still follows the capture display and its pixels stand in for the AX fixture.
+        let png_bytes = if st.flag_secure {
+            Vec::new()
+        } else if let Some(png) = &st.mock_png_override {
+            png.clone()
+        } else {
+            let width = g.width.min(120);
+            let height = (u64::from(g.height) * u64::from(width) / u64::from(g.width.max(1))).max(1) as u32;
+            let img = RgbaImage::from_pixel(width, height, Rgba([248, 249, 252, 255]));
+            let mut png = Vec::new();
+            DynamicImage::ImageRgba8(img)
+                .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+                .map_err(|_| CoreError::coded("PNG_ENCODE_ERROR", "Could not encode mock picture."))?;
+            png
+        };
+        Ok(ScreenCapture {
+            png_bytes,
+            width: g.width,
+            height: g.height,
+            capture_format: "mock_approval_png".into(),
+            geometry: g,
+            flag_secure: st.flag_secure,
+            capture_blocked: st.flag_secure,
+            foreground_package: Some(st.foreground_package.clone()),
+            secure_windows: Vec::new(),
+        })
+    }
+
     async fn capture_screen(
         &self,
         _serial: Option<&str>,
@@ -6988,7 +7710,7 @@ impl AndroidBackend for MockAndroidBackend {
             Ok(img) if st.mock_png_override.is_some() => img.dimensions(),
             _ => (st.geometry.width, st.geometry.height),
         };
-        Ok(ScreenCapture {
+        let capture = ScreenCapture {
             png_bytes: png,
             width: w,
             height: h,
@@ -7002,7 +7724,8 @@ impl AndroidBackend for MockAndroidBackend {
             capture_blocked: false,
             foreground_package: Some(st.foreground_package),
             secure_windows: vec![],
-        })
+        };
+        cover_secret_fields(self, &self.typed_secrets, capture, _serial, display_id).await
     }
 
     async fn dump_ax_tree(
@@ -7010,13 +7733,19 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
         interactive_only: bool,
         include_empty: bool,
-        _display_id: Option<u32>,
+        display_id: Option<u32>,
         _timeout: Option<Duration>,
     ) -> CoreResult<(AxDumpResult, Vec<String>)> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if st.mock_ax_fail {
+        let st = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(next) = st.next_ax_xml.pop_front() {
+                st.custom_ax_xml = Some(next);
+            }
+            st.clone()
+        };
+        if st.mock_ax_fail || (display_id.is_some() && display_id == st.mock_ax_fail_display) {
             return Err(CoreError::coded(
-                "UIAUTOMATION_CONFLICT",
+                st.mock_ax_fail_code.unwrap_or("UIAUTOMATION_CONFLICT"),
                 "Mock AX dump failed",
             ));
         }
@@ -7064,7 +7793,7 @@ impl AndroidBackend for MockAndroidBackend {
                 }
             }
         }
-        Ok((
+        self.typed_secrets.masked(
             AxDumpResult {
                 nodes,
                 source: "mock".into(),
@@ -7072,10 +7801,10 @@ impl AndroidBackend for MockAndroidBackend {
                 foreground_package: Some(st.foreground_package),
                 flag_secure: st.flag_secure,
                 ime_bounds: st.ime_bounds.or(parsed.ime_bounds),
-                truncated: parsed.truncated,
+                truncated: st.mock_ax_truncated,
             },
             st.toasts,
-        ))
+        )
     }
 
     async fn pull_file(
@@ -7316,6 +8045,7 @@ impl AndroidBackend for MockAndroidBackend {
             "action": "send_input_fast",
             "transport": "mock_input_fast",
             "event_count": events.len(),
+            "events": events.iter().map(|e| json!([e.kind, e.action])).collect::<Vec<_>>(),
         }));
         Ok(())
     }
@@ -7337,6 +8067,14 @@ impl AndroidBackend for MockAndroidBackend {
                 ),
             )
         })?;
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mock_hid_lost
+        {
+            return Err(CoreError::unknown("TIMEOUT", "Mock HID connection dropped"));
+        }
         let unavailable = self
             .state
             .lock()
@@ -7623,6 +8361,9 @@ impl AndroidBackend for MockAndroidBackend {
                     "Secret input refuses `{m}` transport; only ACTION_SET_TEXT or UHID is allowed."
                 ),
             ));
+        }
+        if no_clipboard_no_argv {
+            self.typed_secrets.remember(text);
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.typed_text.push_str(text);
@@ -8088,6 +8829,14 @@ mod tests {
             "AX_TIMEOUT",
             "timeout"
         )));
+        // A dropped helper socket surfaces as EOF on read or an I/O error on write.
+        assert!(is_helper_trippable_error(&ProtocolError::coded(
+            "HELPER_EOF",
+            "Helper socket EOF."
+        )));
+        assert!(is_helper_trippable_error(&ProtocolError::Io(
+            std::io::ErrorKind::BrokenPipe.into()
+        )));
 
         let mut cb =
             HelperCircuitBreaker::new(Duration::from_millis(15), Duration::from_millis(80));
@@ -8502,6 +9251,12 @@ mod tests {
                             out.extend_from_slice(&png);
                         } else if req.starts_with("shell,v2") {
                             let failed = u8::from(req.contains("screencap"));
+                            if req.contains("dumpsys display") {
+                                let info = b"Logical Displays: size=1\n  Display 3:\n    mDisplayId=3\n    mBaseDisplayInfo=DisplayInfo{\"Synthetic\", displayId 3, real 4 x 4, largest app 4 x 4, rotation 0, state ON, density 160 (160 x 160) dpi}\n    mOverrideDisplayInfo=null\n";
+                                out.push(1);
+                                out.extend_from_slice(&(info.len() as u32).to_le_bytes());
+                                out.extend_from_slice(info);
+                            }
                             out.extend_from_slice(&[3, 1, 0, 0, 0, failed]);
                         }
                         let _ = sock.write_all(&out).await;

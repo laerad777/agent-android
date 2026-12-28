@@ -1,0 +1,15 @@
+[package]
+name = "agent-android-screen-diff"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+publish = false
+description = "Deterministic Accessibility tree diff and fail-closed sensitive-screen guard built on android-core-platform."
+
+[dependencies]
+android-core-platform.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

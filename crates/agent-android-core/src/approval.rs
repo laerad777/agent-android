@@ -3,7 +3,7 @@
 //!
 //! Design properties:
 //! - Every [`ApprovalCard`] is cryptographically bound to
-//!   `(session_id, device_id, lease_id, tool, sha256_canonical_args)`.
+//!   `(session_id, device_id, lease_id, tool, args_sha256)`.
 //! - Default TTL is 60 seconds; expired pending cards fail closed to [`ApprovalDecisionKind::Deny`].
 //! - [`ApprovalBroker::decide_as_operator`] enforces [`crate::anti_self_approval`] before
 //!   recording a human decision; [`ApprovalBroker::decide`] is an isolated operator/gateway
@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -28,6 +28,7 @@ use crate::anti_self_approval::{
     verify_current_process_not_agent_descendant, verify_current_process_not_agent_descendant_in_dir,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::runtime_paths::write_private_bytes;
 
 /// Default TTL for human approval cards (60 seconds, auto fail-closed `Deny`).
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60;
@@ -38,10 +39,35 @@ pub const DEFAULT_PASSKEY_CHALLENGE_TTL_SECS: u64 = 60;
 /// Filename inside `<runtime_dir>` persisting cross-process approval cards (`0600`).
 pub const APPROVALS_FILENAME: &str = "approvals.json";
 
+/// Filename beside it of the key under which typed text is digested (`0600`).
+pub const DIGEST_KEY_FILENAME: &str = "approval_digest.key";
+
 /// WebAuthn authenticatorData User Present (UP) flag bit.
 const WEBAUTHN_FLAG_UP: u8 = 0x01;
 /// WebAuthn authenticatorData User Verified (UV) flag bit.
 const WEBAUTHN_FLAG_UV: u8 = 0x04;
+
+const SCREEN_STABLE_MS: u64 = 1500;
+const SCREEN_HISTORY_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ScreenInstability {
+    first_receipt: String,
+    quiet_required: bool,
+    latest_digest: String,
+    changed_at: u64,
+    observed_at: u64,
+}
+
+impl ScreenInstability {
+    fn observe(&mut self, digest: &str, now: u64) {
+        if digest != self.latest_digest || now < self.changed_at {
+            self.latest_digest = digest.to_string();
+            self.changed_at = now;
+        }
+        self.observed_at = now;
+    }
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -84,13 +110,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Compute lowercase hex SHA-256 digest of canonicalized JSON tool arguments.
-pub fn sha256_canonical_args(args: &Value) -> String {
-    let bytes = canonical_json_bytes(args);
-    let digest = Sha256::digest(&bytes);
-    hex_encode(&digest)
-}
-
 /// Operator decision on a pending [`ApprovalCard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,26 +134,13 @@ pub struct ApprovalBinding {
     pub device_id: String,
     pub lease_id: String,
     pub tool: String,
+    /// HMAC-SHA256 of the canonical arguments under [`ApprovalBroker::keyed_digest`]. The
+    /// arguments hold typed text, which a plain hash would give away to anyone who can guess it.
+    /// The name is that of the persisted field.
     pub args_sha256: String,
 }
 
 impl ApprovalBinding {
-    pub fn new(
-        session_id: impl Into<String>,
-        device_id: impl Into<String>,
-        lease_id: impl Into<String>,
-        tool: impl Into<String>,
-        args: &Value,
-    ) -> Self {
-        Self {
-            session_id: session_id.into(),
-            device_id: device_id.into(),
-            lease_id: lease_id.into(),
-            tool: tool.into(),
-            args_sha256: sha256_canonical_args(args),
-        }
-    }
-
     /// Compute the SHA-256 hex digest over the full binding tuple.
     pub fn compute_digest(&self) -> String {
         let mut hasher = Sha256::new();
@@ -185,6 +191,10 @@ pub struct ApprovalCard {
     pub requires_passkey: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_challenge_id: Option<String>,
+    /// [`ApprovalBroker::screen_digest`] of the screen the gate judged when it asked. Empty when the card was made
+    /// without a screen. Copied into the receipt, which the MAC then covers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen_digest: String,
 }
 
 impl ApprovalCard {
@@ -1463,12 +1473,23 @@ struct BrokerState {
     credentials: HashMap<String, PasskeyCredential>,
     #[serde(default)]
     challenges: HashMap<String, PasskeyChallenge>,
+    #[serde(default, skip_serializing)]
+    last_asked_screen: Option<Value>,
     /// Base64url HMAC-SHA256 key authenticating [`ApprovalReceipt`]s (lazily generated, `0600`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt_mac_key_b64url: Option<String>,
     /// Consumed receipt IDs mapped to their expiry (pruned once expired; replays fail anyway).
     #[serde(default)]
     consumed_receipts: HashMap<String, u64>,
+    /// The screen lines a card was asked on, keyed by its `screen_digest`, so a later press that
+    /// does not match can say what changed. Kept with the cards; a restart reads the same file.
+    #[serde(default)]
+    shown_screens: HashMap<String, Vec<String>>,
+    /// Private picture evidence, never included in the card or in its screen lines.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    approval_pictures: HashMap<String, crate::service::approval_picture::ApprovalPicture>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    unstable_screens: HashMap<String, ScreenInstability>,
 }
 
 /// Thread-safe, optionally `0600` disk-persisted gateway-enforced human approval broker.
@@ -1481,6 +1502,9 @@ pub struct ApprovalBroker {
     verifier: Arc<dyn Es256SignatureVerifier>,
     disk_path: Option<PathBuf>,
     state: StdMutex<BrokerState>,
+    digest_key: OnceLock<[u8; 32]>,
+    /// The screen the gate judged last, for a receipt minted by hand. Never written to disk.
+    last_asked_screen: StdMutex<Option<Vec<String>>>,
 }
 
 impl Default for ApprovalBroker {
@@ -1498,6 +1522,8 @@ impl ApprovalBroker {
             allowed_origins: Vec::new(),
             verifier: Arc::new(P256Es256Verifier::default()),
             disk_path: None,
+            digest_key: OnceLock::new(),
+            last_asked_screen: StdMutex::new(None),
             state: StdMutex::new(BrokerState::default()),
         }
     }
@@ -1506,12 +1532,126 @@ impl ApprovalBroker {
     /// `mirror`, and `agent-android approve` CLI) via an atomic `0600` JSON file.
     pub fn with_disk_path(mut self, path: PathBuf) -> Self {
         if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(loaded) = serde_json::from_slice::<BrokerState>(&bytes)
+            && let Ok(mut loaded) = serde_json::from_slice::<BrokerState>(&bytes)
         {
+            // A file written by an older program keeps whole screens: mask them and drop the lines
+            // of cards that can no longer back a receipt.
+            let now_ms = now_epoch_ms();
+            let mut changed = loaded.last_asked_screen.take().is_some();
+            for card in loaded.cards.values_mut() {
+                let code_screen = loaded
+                    .shown_screens
+                    .get(&card.screen_digest)
+                    .is_some_and(|lines| screen_has_code_cue(lines));
+                let masked = mask_approval_text(&card.summary, code_screen);
+                changed |= masked != card.summary;
+                card.summary = masked;
+            }
+            let before = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
+            let keep: HashSet<String> = loaded
+                .cards
+                .values()
+                .filter(|c| !c.is_expired_at(now_ms))
+                .map(|c| c.screen_digest.clone())
+                .filter(|d| !d.is_empty())
+                .collect();
+            loaded
+                .shown_screens
+                .retain(|digest, _| keep.contains(digest));
+            loaded.approval_pictures.retain(|digest, _| keep.contains(digest));
+            for lines in loaded.shown_screens.values_mut() {
+                *lines = masked_screen(lines);
+            }
+            let after = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
             self.state = StdMutex::new(loaded);
+            self.disk_path = Some(path.clone());
+            if before != after || changed {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.persist_to_disk_locked(&st);
+            }
+            return self;
         }
         self.disk_path = Some(path);
         self
+    }
+
+    /// HMAC-SHA256, under a key only this broker holds, of bytes that may carry typed text.
+    /// Brokers on one runtime directory share the key, so that a card made by one process is
+    /// recognised by the next.
+    pub fn keyed_digest(&self, bytes: &[u8]) -> String {
+        hex_encode(&self.keyed_digest_bytes(&[bytes]))
+    }
+
+    pub(crate) fn keyed_digest_bytes(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let key = self
+            .digest_key
+            .get_or_init(|| self.shared_digest_key().unwrap_or_else(fresh_random_32));
+        hmac_sha256(key, parts)
+    }
+
+    pub(crate) fn press_screen_digest(
+        &self,
+        shown: &[String],
+        picture: &crate::service::approval_picture::ApprovalPicture,
+    ) -> String {
+        hex_encode(&self.keyed_digest_bytes(&[
+            b"agent-android.approval-press-screen.v1\0",
+            self.screen_digest(shown).as_bytes(),
+            picture.digest().as_bytes(),
+        ]))
+    }
+
+    /// The key kept beside the approvals file, made on first use. `None` without a file, or when
+    /// it cannot be kept: then this process has a key of its own.
+    fn shared_digest_key(&self) -> Option<[u8; 32]> {
+        let path = self
+            .disk_path
+            .as_deref()?
+            .with_file_name(DIGEST_KEY_FILENAME);
+        let _gate = self.acquire_disk_gate().ok()?;
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(key) = <[u8; 32]>::try_from(bytes)
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            return Some(key);
+        }
+        let key = fresh_random_32();
+        write_private_bytes(&path, &key).ok()?;
+        Some(key)
+    }
+
+    /// Digest of the screen an approval is given for: the lines the gate judged, ticks left out,
+    /// in the order the tree draws them. Keyed: the lines hold the account numbers that are masked
+    /// where they are kept, which a plain hash would give away to anyone who tries them all.
+    pub fn screen_digest(&self, shown: &[String]) -> String {
+        let mut bytes = b"agent-android.approval-screen.v1\0".to_vec();
+        for line in shown {
+            bytes.extend_from_slice(&(line.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        self.keyed_digest(&bytes)
+    }
+
+    /// The binding of one call.
+    pub fn bind(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+    ) -> ApprovalBinding {
+        ApprovalBinding {
+            session_id: session_id.into(),
+            device_id: device_id.into(),
+            lease_id: lease_id.into(),
+            tool: tool.into(),
+            args_sha256: self.keyed_digest(&canonical_json_bytes(args)),
+        }
     }
 
     fn acquire_disk_gate(&self) -> CoreResult<Option<std::fs::File>> {
@@ -1897,12 +2037,41 @@ impl ApprovalBroker {
         ttl_secs: Option<u64>,
         requires_passkey: bool,
     ) -> ApprovalCard {
+        self.find_or_request_approval_for_screen(
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            summary,
+            ttl_secs,
+            requires_passkey,
+            "",
+        )
+    }
+
+    /// As [`Self::find_or_request_approval`], remembering `screen_digest` on a card it creates.
+    /// A pending card for the same action keeps the screen it was asked on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_or_request_approval_for_screen(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        screen_digest: impl Into<String>,
+    ) -> ApprovalCard {
+        let screen_digest = screen_digest.into();
         let now_ms = now_epoch_ms();
         let session_s = session_id.into();
         let device_s = device_id.into();
         let lease_s = lease_id.into();
         let tool_s = tool.into();
-        let binding = ApprovalBinding::new(
+        let binding = self.bind(
             session_s.clone(),
             device_s.clone(),
             lease_s.clone(),
@@ -1920,13 +2089,15 @@ impl ApprovalBroker {
                     c.status == ApprovalCardStatus::Pending
                         && !c.is_expired_at(now_ms)
                         && c.binding_digest == want_digest
+                        // A card is of the screen it was asked on, not of a later one.
+                        && c.screen_digest == screen_digest
                 })
                 .cloned()
             {
                 return existing;
             }
         }
-        self.request_approval_at(
+        self.request_approval_for_screen_at(
             session_s,
             device_s,
             lease_s,
@@ -1936,6 +2107,7 @@ impl ApprovalBroker {
             ttl_secs,
             requires_passkey,
             now_ms,
+            screen_digest,
         )
     }
 
@@ -1978,7 +2150,36 @@ impl ApprovalBroker {
         requires_passkey: bool,
         now_ms: u64,
     ) -> ApprovalCard {
-        let binding = ApprovalBinding::new(session_id, device_id, lease_id, tool, args);
+        self.request_approval_for_screen_at(
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            summary,
+            ttl_secs,
+            requires_passkey,
+            now_ms,
+            "",
+        )
+    }
+
+    /// As [`Self::request_approval_at`], remembering `screen_digest`: the screen the gate judged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_approval_for_screen_at(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        now_ms: u64,
+        screen_digest: impl Into<String>,
+    ) -> ApprovalCard {
+        let binding = self.bind(session_id, device_id, lease_id, tool, args);
         let binding_digest = binding.compute_digest();
         let card_id = uuid::Uuid::new_v4().to_string();
         let ttl = ttl_secs.unwrap_or(self.default_ttl_secs).max(1);
@@ -1990,11 +2191,12 @@ impl ApprovalBroker {
         } else {
             None
         };
+        let summary = masked_screen(&[summary.into()]).join("");
         let card = ApprovalCard {
             card_id: card_id.clone(),
             binding,
             binding_digest,
-            summary: summary.into(),
+            summary,
             created_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(ttl * 1000),
             status: ApprovalCardStatus::Pending,
@@ -2004,6 +2206,7 @@ impl ApprovalBroker {
             approval_token: None,
             requires_passkey,
             passkey_challenge_id,
+            screen_digest: screen_digest.into(),
         };
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2189,7 +2392,7 @@ impl ApprovalBroker {
     }
 
     /// Single-use consumption verifying the full cryptographic binding
-    /// `(session_id, device_id, lease_id, tool, sha256_canonical_args)`.
+    /// `(session_id, device_id, lease_id, tool, args_sha256)`.
     ///
     /// Expired pending cards automatically transition to `Expired` with `Deny`.
     #[allow(clippy::too_many_arguments)]
@@ -2224,7 +2427,7 @@ impl ApprovalBroker {
         args: &Value,
         now_ms: u64,
     ) -> CoreResult<ApprovalOutcome> {
-        let expected_binding = ApprovalBinding::new(session_id, device_id, lease_id, tool, args);
+        let expected_binding = self.bind(session_id, device_id, lease_id, tool, args);
         let expected_digest = expected_binding.compute_digest();
 
         let _gate = self.acquire_disk_gate()?;
@@ -2319,7 +2522,7 @@ impl ApprovalBroker {
     }
 
     /// Consume a single-use `approval_token` issued by [`Self::decide`], verifying the full
-    /// cryptographic binding `(session_id, device_id, lease_id, tool, sha256_canonical_args)`.
+    /// cryptographic binding `(session_id, device_id, lease_id, tool, args_sha256)`.
     #[allow(clippy::too_many_arguments)]
     pub fn consume_token(
         &self,
@@ -2443,6 +2646,15 @@ impl ApprovalBroker {
     }
 
     pub fn list_pending_at(&self, now_ms: u64) -> Vec<ApprovalCard> {
+        self.list_pending_inner(now_ms, false)
+    }
+
+    /// For the local operator CLI and authenticated mirror only, not daemon or MCP listings.
+    pub fn list_pending_for_operator(&self) -> Vec<ApprovalCard> {
+        self.list_pending_inner(now_epoch_ms(), true)
+    }
+
+    fn list_pending_inner(&self, now_ms: u64, operator: bool) -> Vec<ApprovalCard> {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
@@ -2463,6 +2675,23 @@ impl ApprovalBroker {
         }
         if dirty {
             let _ = self.persist_to_disk_locked(&st);
+        }
+        if operator {
+            for card in &mut pending {
+                if let Some(lines) = st.shown_screens.get(&card.screen_digest) {
+                    let safe = masked_screen(lines);
+                    let mut details = Vec::new();
+                    for field in safe.iter().flat_map(|line| visible_fields(drop_comparison_tag(line))).map(str::trim) {
+                        if (is_transfer_detail(field) || is_masked_account(field)) && !details.contains(&field) {
+                            details.push(field);
+                        }
+                    }
+                    if !details.is_empty() {
+                        card.summary.push_str(" — ");
+                        card.summary.push_str(&details.join(" · "));
+                    }
+                }
+            }
         }
         pending.sort_by_key(|c| c.created_at_ms);
         pending
@@ -2528,8 +2757,348 @@ pub fn approval_action_digest(binding: &ApprovalBinding, package: &str) -> Strin
     hex_encode(&hasher.finalize())
 }
 
+fn code_cue() -> &'static regex::Regex {
+    static CUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // ASCII boundaries recognize OTP번호, PIN번호 and OTP를 without matching words like
+        // "option" and "shipping". Korean particles can directly follow the cue.
+        regex::Regex::new(concat!(
+            r"(?i)(?:인증\s*(?:번호|코드)|보안\s*(?:번호|코드)|확인\s*코드|",
+            r"본인\s*확인\s*(?:번호|코드)|승인\s*(?:번호|코드)|비밀\s*번호|",
+            r"(?:일\s*회용|일\s*회\s*사용)\s*(?:번호|비밀번호|코드)|",
+            r"(?-u:\b)(?:otp|one[- ]time (?:code|password|pin)|password|passcode|pin|cvv|cvc|",
+            r"(?:verification|security|authentication|auth|approval|confirmation|backup|recovery|2fa|mfa|login|access)\s+code)(?-u:\b))",
+        ))
+        .unwrap()
+    });
+    &CUE
+}
+
+fn has_code_cue(text: &str) -> bool {
+    code_cue().is_match(text)
+}
+
+pub(crate) fn screen_has_code_cue(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|line| visible_fields(drop_comparison_tag(line)).any(has_code_cue))
+}
+
+fn visible_fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split('\u{1f}')
+        .enumerate()
+        .filter_map(|(i, text)| matches!(i, 0 | 1 | 4).then_some(text))
+}
+
+/// A value may be alphabetic or contain punctuation. A label followed by a delimiter
+/// is much stronger evidence than the same word occurring in a sentence.
+fn assigned_credential(text: &str) -> Option<&str> {
+    let tail = code_cue().find(text)?.end();
+    let value = text[tail..].trim_start().strip_prefix([':', '：', '='])?.trim_start();
+    (!value.is_empty()).then_some(value)
+}
+
+fn password_label(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "password" | "new password" | "password field" | "비밀번호" | "비밀 번호" | "비밀번호 입력" | "비밀 번호 입력")
+}
+
+fn standalone_code(text: &str) -> bool {
+    let text = text.trim();
+    let digits = decimal_count(text);
+    let letters = text.chars().filter(|c| c.is_ascii_uppercase()).count();
+    digits >= 1 && letters >= 1 && digits + letters >= 4 && text.chars().all(|c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'
+    }) && !text.ends_with("GB")
+}
+
+fn decimal_count(text: &str) -> usize {
+    decimal_matches(text).count()
+}
+
+fn decimal_matches(text: &str) -> regex::Matches<'static, '_> {
+    static DIGIT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{Nd}").unwrap());
+    DIGIT.find_iter(text)
+}
+
+/// Redact before rendering a refusal or writing a card. Use the whole screen as context so
+/// a label and neighbouring digit boxes are handled together, including non-editable boxes.
+pub fn masked_screen(lines: &[String]) -> Vec<String> {
+    let code_screen = screen_has_code_cue(lines);
+    let transfer_screen = lines.iter().any(|line| {
+        visible_fields(drop_comparison_tag(line)).any(is_recipient_name)
+    });
+    let mut password_value_next = false;
+    // Numeric-only nodes can be a split field even with a label between boxes.
+    // Do not classify counts with descriptive words as digit boxes.
+    let short_box = |line: &str| {
+        visible_fields(line).any(|field| {
+            let field = field.trim();
+            let count = field.chars().count();
+            (1..=3).contains(&count) && count == decimal_count(field)
+        })
+    };
+    let split_boxes = code_screen && lines.iter().filter(|line| short_box(line)).take(2).count() > 1;
+    lines
+        .iter()
+        .map(|line| {
+            let visible = drop_comparison_tag(line);
+            let fields = || visible_fields(visible);
+            let structural = visible.split('\u{1f}').nth(4).is_some_and(|state| {
+                state.split(" state:").next().is_some_and(|flags| flags.contains("password field"))
+            });
+            let password_label_here = fields().any(password_label);
+            let password_value = !password_label_here && password_value_next && fields().any(|s| !s.trim().is_empty());
+            if password_label_here || password_value {
+                password_value_next = password_label_here;
+            }
+            let digit_box = code_screen && (split_boxes || fields().any(|field| {
+                let field = field.trim();
+                field.chars().count() == 3 && decimal_count(field) == 3
+            }));
+            let mut safe = visible
+                .split('\u{1f}')
+                .enumerate()
+                .map(|(i, text)| {
+                    if structural && matches!(i, 0 | 1 | 4) && !text.trim().is_empty() {
+                        return "****".to_string();
+                    }
+                    if matches!(i, 0 | 1 | 4) {
+                        let masked = mask_approval_text_inner(text, code_screen, digit_box, transfer_screen && !password_value);
+                        if password_value && masked == text && !text.trim().is_empty()
+                            && !is_explicit_quantity(text) && !is_transfer_detail(text)
+                        {
+                            "****".to_string()
+                        } else {
+                            masked
+                        }
+                    } else {
+                        text.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1f}");
+            safe.push_str(&line[visible.len()..]);
+            safe
+        })
+        .collect()
+}
+
+/// A narrowly structured recipient field is deliberately readable by the operator.
+fn is_recipient_name(text: &str) -> bool {
+    static RECIPIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:받는\s*(?:분|사람)|수취인)\s*[:：]?\s+[가-힣]{2,5}$").unwrap()
+    });
+    RECIPIENT.is_match(text.trim())
+}
+
+/// Unambiguous transfer fields are not the loose password value after a standalone label.
+fn is_transfer_detail(text: &str) -> bool {
+    static AMOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[₩$€¥£]\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*원)$").unwrap()
+    });
+    is_recipient_name(text) || AMOUNT.is_match(text.trim())
+}
+
+/// Preserve the account suffix on remasking; never expose any other digits of an account.
+fn is_masked_account(text: &str) -> bool {
+    static ACCOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:계좌(?:\s*번호)?\s*[:：]?\s+)?\*{3}-\*{3}-\*{2}[0-9]{4}$").unwrap()
+    });
+    ACCOUNT.is_match(text.trim())
+}
+
+fn is_explicit_quantity(text: &str) -> bool {
+    static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:수량|qty|quantity)\s*:?\s*\d+\s*(?:개|items?)?$").unwrap()
+    });
+    QUANTITY.is_match(text.trim())
+}
+
+pub(crate) fn label_may_repeat_credential(label: &str, lines: &[String]) -> bool {
+    let mut after_password_label = false;
+    for line in lines {
+        for field in visible_fields(line).map(str::trim).filter(|s| !s.is_empty()) {
+            if after_password_label && !password_label(field) && label.contains(field) {
+                return true;
+            }
+            after_password_label = password_label(field);
+        }
+    }
+    false
+}
+
+pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
+    let trimmed = text.trim();
+    let digits = decimal_count(trimmed);
+    let possible_box = code_screen && digits != 0 && trimmed.chars().count() == digits;
+    mask_approval_text_inner(text, code_screen, possible_box, false)
+}
+
+fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool, transfer_screen: bool) -> String {
+    if let Some(value) = assigned_credential(text) {
+        return format!("{}****", &text[..text.len() - value.len()]);
+    }
+    if code_screen && standalone_code(text) {
+        return "****".to_string();
+    }
+    // Only join comma/slash groups if no currency/amount context identifies these
+    // digits as an amount. Do not run the normal mask on a code one group at a time.
+    let text_trimmed = text.trim();
+    let digits = decimal_count(text_trimmed);
+    if code_screen && text_trimmed.contains([',', '/']) && digits >= 4
+        && text_trimmed.chars().filter(|c| !c.is_whitespace() && !",/".contains(*c)).count() == digits
+    {
+        return "****".to_string();
+    }
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\p{Nd}(?:[\p{Zs}\t.\-‐‑–－\u{200B}-\u{200D}\u{2060}]*\p{Nd})*").unwrap()
+    });
+    static AMOUNT_BEFORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:[₩$€¥£]|금액|잔액|가격|합계|\b(?:amount|balance|price|total|USD|KRW|EUR|JPY|GBP)\b)\s*[:=]?\s*$").unwrap()
+    });
+    static AMOUNT_AFTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:원|[₩$€¥£]|(?:USD|KRW|EUR|JPY|GBP)\b)").unwrap()
+    });
+    static GROUPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^0-9,])[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?(?:[^0-9,]|$)")
+            .unwrap()
+    });
+    let groups: Vec<_> = GROUPED.find_iter(text).collect();
+    let code_screen = code_screen || has_code_cue(text);
+    // These structured fields are for the operator, not the AX observation PII filter.
+    if is_recipient_name(text) {
+        return text.to_string();
+    }
+    if is_masked_account(text) {
+        return text.to_string();
+    }
+    static ACCOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:(계좌(?:\s*번호)?\s*[:：]?\s+))?[0-9]{3}-[0-9]{3}-[0-9]{2}([0-9]{4})$").unwrap()
+    });
+    if let Some(parts) = ACCOUNT.captures(text.trim())
+        && (parts.get(1).is_some() || transfer_screen)
+    {
+        return format!("{}***-***-**{}", parts.get(1).map_or("", |m| m.as_str()), &parts[2]);
+    }
+    let masked = NUMBER.replace_all(text, |found: &regex::Captures<'_>| {
+        let found = found.get(0).unwrap();
+        let number = found.as_str();
+        let before = text[..found.start()].trim_end();
+        let after = text[found.end()..].trim_start();
+        let digits = decimal_count(number);
+        let cue_tail = before.trim_end_matches([':', '：', '=', ' ', '(', '[', '“', '"', '-']);
+        let explicit_code = code_cue().find_iter(cue_tail).last().is_some_and(|cue| {
+            let tail = cue_tail[cue.end()..].trim();
+            matches!(tail, "" | "번호" | "코드" | "를" | "을")
+        });
+        // Attach a currency suffix to its own amount, not to an earlier code in the same
+        // run. Require a substantial separate value; otherwise the suffix is ambiguous.
+        if code_screen
+            && AMOUNT_AFTER.is_match(after)
+            && let Some(split) = number.rfind(char::is_whitespace)
+        {
+            let (first, last) = number.split_at(split);
+            let first_digits = decimal_count(first);
+            let last = last.trim_start();
+            if ((4..=8).contains(&first_digits) || explicit_code)
+                && last.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && decimal_count(last) >= 4
+            {
+                return format!(
+                    "****{}{}",
+                    &number[first.trim_end().len()..number.len() - last.len()],
+                    last
+                );
+            }
+        }
+        // The numeric run can include the hour of a timestamp, separated by a space.
+        let date_part = if after.starts_with(':') {
+            number.rsplit_once(' ').map_or(number, |(date, _)| date)
+        } else {
+            number
+        };
+        let date = ["%Y-%m-%d", "%Y.%m.%d", "%Y%m%d"].into_iter().any(|fmt| {
+            chrono::NaiveDate::parse_from_str(date_part, fmt).is_ok_and(|d| {
+                use chrono::Datelike;
+                (1900..=2199).contains(&d.year()) && matches!(date_part.len(), 8 | 10)
+            })
+        });
+        let date_unit = after.starts_with(['년', '월', '일'])
+            && digits <= 4
+            && !number.contains([' ', '-', '.']);
+        let amount = AMOUNT_BEFORE.is_match(before)
+            || AMOUNT_AFTER.is_match(after)
+                && (!code_screen || !number.contains(char::is_whitespace))
+            || groups
+                .iter()
+                .any(|m| m.start() <= found.start() && found.end() <= m.end());
+        let time = (after.starts_with(':')
+            || before.ends_with(':')
+                && before
+                    .trim_end_matches(':')
+                    .ends_with(|c: char| c.is_ascii_digit()))
+            && digits <= 2;
+        let bare_compact_date = code_screen && date_part == text.trim()
+            && date_part.len() == 8 && date_part.bytes().all(|b| b.is_ascii_digit());
+        if (amount || date && !bare_compact_date || date_unit || time) && !explicit_code {
+            return number.to_string();
+        }
+        if digit_box && digits <= 3
+            || explicit_code && digits >= 3
+            || code_screen && digits >= 4
+        {
+            return "****".to_string();
+        }
+        if digits < 6 {
+            return number.to_string();
+        }
+        let mut result = String::with_capacity(number.len());
+        let mut prev = 0;
+        for digit in decimal_matches(number).take(digits - 4) {
+            result.push_str(&number[prev..digit.start()]);
+            result.push('*');
+            prev = digit.end();
+        }
+        result.push_str(&number[prev..]);
+        result
+    });
+    crate::privacy::redact_text(
+        &masked,
+        false,
+        crate::privacy::RedactionMode::Irreversible,
+        None,
+    )
+    .0
+}
+
+pub(crate) fn drop_comparison_tag(line: &str) -> &str {
+    match line.rsplit_once('\u{1f}') {
+        Some((safe, tag)) if tag.starts_with("masked=") => safe,
+        _ => line,
+    }
+}
+
+/// What changed between the screen an approval was given for and the screen up now: the lines that
+/// went, then the lines that came, each in the order it stands.
+pub fn screen_change(approved: &[String], now: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut left = approved.to_vec();
+    let mut came = Vec::new();
+    for line in now {
+        match left.iter().position(|kept| kept == line) {
+            Some(at) => {
+                left.remove(at);
+            }
+            None => came.push(line.clone()),
+        }
+    }
+    (left, came)
+}
+
 /// HMAC-SHA256-authenticated, single-use receipt proving a human operator approved one exact
-/// action. Bound to `action_digest`, `package`, `control_epoch`, and an expiry.
+/// action. Bound to `action_digest`, `package`, `control_epoch`, an expiry, and `screen_digest`:
+/// the screen the gate judged when it asked. Empty on a receipt minted before that, or for a card
+/// that was never shown a screen; such a receipt is refused rather than pressed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalReceipt {
     pub receipt_id: String,
@@ -2540,6 +3109,9 @@ pub struct ApprovalReceipt {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub mac_b64url: String,
+    /// [`ApprovalBroker::screen_digest`] of the screen approved. Absent on a receipt from before.
+    #[serde(default)]
+    pub screen_digest: String,
 }
 
 /// Unforgeable proof that an [`ApprovalReceipt`] passed MAC, binding, epoch, expiry and
@@ -2585,6 +3157,9 @@ fn receipt_mac_parts(r: &ApprovalReceipt) -> Vec<Vec<u8>> {
     parts.push(r.control_epoch.to_be_bytes().to_vec());
     parts.push(r.issued_at_ms.to_be_bytes().to_vec());
     parts.push(r.expires_at_ms.to_be_bytes().to_vec());
+    // The screen is part of what was approved: a receipt with the digest swapped does not pass.
+    parts.push((r.screen_digest.len() as u64).to_be_bytes().to_vec());
+    parts.push(r.screen_digest.as_bytes().to_vec());
     parts
 }
 
@@ -2617,10 +3192,186 @@ impl ApprovalBroker {
         key.to_vec()
     }
 
+    /// The screen the gate judged last time it was asked, so a receipt minted by hand for that ask
+    /// is of the same screen.
+    pub fn last_asked_screen(&self) -> Option<Vec<String>> {
+        let last = self
+            .last_asked_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        last.clone()
+    }
+
+    pub fn remember_last_screen(&self, shown: &[String]) {
+        let mut last = self
+            .last_asked_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Some(shown.to_vec());
+    }
+
+    /// Keep an opaque equality tag for masked lines. It is used only when comparing old and new
+    /// screens, and is never sent as part of a refusal or shown on a card.
+    pub(crate) fn comparison_screen(&self, shown: &[String]) -> Vec<String> {
+        let mut safe = masked_screen(shown);
+        for (original, safe) in shown.iter().zip(&mut safe) {
+            if original != safe {
+                safe.push('\u{1f}');
+                safe.push_str("masked=");
+                safe.push_str(&self.keyed_digest(original.as_bytes()));
+            }
+        }
+        safe
+    }
+
+    /// Remember the screen a pending or decided card was asked on. A card that already has a
+    /// screen keeps it. Returns the digest now on the card.
+    pub fn remember_screen(&self, card_id: &str, shown: &[String]) -> String {
+        let digest = self.screen_digest(shown);
+        let safe = self.comparison_screen(shown);
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let Some(card) = st.cards.get_mut(card_id) else {
+            return String::new();
+        };
+        if card.screen_digest.is_empty() {
+            card.screen_digest.clone_from(&digest);
+        }
+        let kept = card.screen_digest.clone();
+        if kept == digest {
+            st.shown_screens.insert(kept.clone(), safe);
+        }
+        let _ = self.persist_to_disk_locked(&st);
+        kept
+    }
+
+    /// Remember the screen lines a card was asked on, so a press that does not match can name
+    /// what changed. The digest on the card is unchanged.
+    pub(crate) fn note_press_screen(
+        &self,
+        card_id: &str,
+        shown: &[String],
+        picture: crate::service::approval_picture::ApprovalPicture,
+    ) {
+        // Before the gate below: the key is read under it.
+        let of_shown = self.press_screen_digest(shown, &picture);
+        let safe = self.comparison_screen(shown);
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let Some(digest) = st.cards.get(card_id).map(|card| card.screen_digest.clone()) else {
+            return;
+        };
+        if digest != of_shown {
+            return;
+        }
+        // Lines of cards that can no longer back a receipt are dropped.
+        let now_ms = now_epoch_ms();
+        let BrokerState {
+            cards,
+            shown_screens,
+            approval_pictures,
+            ..
+        } = &mut *st;
+        let keeps = |kept: &String| {
+            cards.values().any(|c| c.screen_digest == *kept && !c.is_expired_at(now_ms))
+        };
+        shown_screens.retain(|kept, _| keeps(kept));
+        approval_pictures.retain(|kept, _| keeps(kept));
+        approval_pictures.insert(digest.clone(), picture);
+        shown_screens.insert(digest, safe);
+        let _ = self.persist_to_disk_locked(&st);
+    }
+
+    pub(crate) fn approval_picture_for(
+        &self,
+        digest: &str,
+    ) -> Option<crate::service::approval_picture::ApprovalPicture> {
+        let _gate = self.acquire_disk_gate().ok()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.approval_pictures.get(digest).cloned()
+    }
+
+    /// Track distinct approvals that missed their screen. With no failed approval this is an
+    /// observation on a request for a card, including while card creation is suppressed.
+    pub(crate) fn wait_for_stable_screen(
+        &self,
+        action_digest: &str,
+        screen_digest: &str,
+        failed_receipt: Option<&str>,
+    ) -> CoreResult<bool> {
+        let _gate = self.acquire_disk_gate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let now = now_epoch_ms();
+        st.unstable_screens
+            .retain(|_, entry| now.saturating_sub(entry.observed_at) < SCREEN_HISTORY_MS);
+        if let Some(entry) = st.unstable_screens.get_mut(action_digest) {
+            let new_picture = screen_digest != entry.latest_digest;
+            entry.observe(screen_digest, now);
+            if failed_receipt.is_some_and(|receipt| new_picture || receipt != entry.first_receipt) {
+                entry.quiet_required = true;
+            }
+            let blocked =
+                entry.quiet_required && now.saturating_sub(entry.changed_at) < SCREEN_STABLE_MS;
+            if entry.quiet_required && !blocked {
+                st.unstable_screens.remove(action_digest);
+            }
+            self.persist_to_disk_locked(&st)?;
+            return Ok(blocked);
+        }
+        if let Some(receipt) = failed_receipt {
+            st.unstable_screens.insert(
+                action_digest.to_string(),
+                ScreenInstability {
+                    first_receipt: receipt.to_string(),
+                    quiet_required: false,
+                    latest_digest: screen_digest.to_string(),
+                    changed_at: now,
+                    observed_at: now,
+                },
+            );
+            self.persist_to_disk_locked(&st)?;
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn clear_screen_instability(&self, action_digest: &str) {
+        let Ok(_gate) = self.acquire_disk_gate() else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        if st.unstable_screens.remove(action_digest).is_some() {
+            let _ = self.persist_to_disk_locked(&st);
+        }
+    }
+
+    /// The screen lines remembered for `digest`, if this broker still has them.
+    pub fn shown_for(&self, digest: &str) -> Option<Vec<String>> {
+        self.comparison_screen_for(digest).map(|rows| {
+            rows.into_iter()
+                .map(|line| drop_comparison_tag(&line).to_owned())
+                .collect()
+        })
+    }
+
+    pub(crate) fn comparison_screen_for(&self, digest: &str) -> Option<Vec<String>> {
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.shown_screens
+            .get(digest)
+            .map(|lines| masked_screen(lines))
+    }
+
     /// Convert an operator-approved card into a single-use, HMAC-bound [`ApprovalReceipt`].
     ///
     /// The card must be `Decided` with an allow decision and unexpired; it is transitioned to
-    /// `Consumed` so the same human decision can never back two actions.
+    /// `Consumed` so the same human decision can never back two actions. The receipt carries the
+    /// screen the card was asked on.
     pub fn issue_receipt_for_card(
         &self,
         card_id: &str,
@@ -2696,6 +3447,7 @@ impl ApprovalBroker {
         }
         card.status = ApprovalCardStatus::Consumed;
         let action_digest = approval_action_digest(&card.binding, &package);
+        let screen_digest = card.screen_digest.clone();
         let expires_at_ms = card
             .expires_at_ms
             .min(now_ms.saturating_add(DEFAULT_APPROVAL_RECEIPT_TTL_SECS * 1000));
@@ -2708,6 +3460,7 @@ impl ApprovalBroker {
             issued_at_ms: now_ms,
             expires_at_ms,
             mac_b64url: String::new(),
+            screen_digest,
         };
         let key = Self::receipt_key_locked(&mut st);
         receipt.mac_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -2745,6 +3498,44 @@ impl ApprovalBroker {
         expected_package: &str,
         current_control_epoch: u64,
         now_ms: u64,
+    ) -> CoreResult<VerifiedApprovalReceipt> {
+        self.check_receipt_at(
+            receipt,
+            expected_action_digest,
+            expected_package,
+            current_control_epoch,
+            now_ms,
+            true,
+        )
+    }
+
+    // Only a genuine, live receipt for this action can affect its screen stability history.
+    pub(crate) fn check_receipt_before_screen_mismatch(
+        &self,
+        receipt: &ApprovalReceipt,
+        action_digest: &str,
+        package: &str,
+        epoch: u64,
+    ) -> CoreResult<()> {
+        self.check_receipt_at(
+            receipt,
+            action_digest,
+            package,
+            epoch,
+            now_epoch_ms(),
+            false,
+        )
+        .map(drop)
+    }
+
+    fn check_receipt_at(
+        &self,
+        receipt: &ApprovalReceipt,
+        expected_action_digest: &str,
+        expected_package: &str,
+        current_control_epoch: u64,
+        now_ms: u64,
+        consume: bool,
     ) -> CoreResult<VerifiedApprovalReceipt> {
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2787,9 +3578,11 @@ impl ApprovalBroker {
             ));
         }
         // Authentic and fresh: burn it now so any mismatch below cannot be retried.
-        st.consumed_receipts
-            .insert(receipt.receipt_id.clone(), receipt.expires_at_ms);
-        self.persist_to_disk_locked(&st)?;
+        if consume {
+            st.consumed_receipts
+                .insert(receipt.receipt_id.clone(), receipt.expires_at_ms);
+            self.persist_to_disk_locked(&st)?;
+        }
         let pkg_ok = receipt
             .package
             .eq_ignore_ascii_case(expected_package.trim());
@@ -2990,9 +3783,9 @@ mod tests {
     fn canonical_args_digest_is_key_order_invariant() {
         let a = json!({"b": 2, "a": {"y": true, "x": [1, 2]}});
         let b = json!({"a": {"x": [1, 2], "y": true}, "b": 2});
-        assert_eq!(sha256_canonical_args(&a), sha256_canonical_args(&b));
+        assert_eq!(canonical_json_bytes(&a), canonical_json_bytes(&b));
         let c = json!({"a": {"x": [2, 1], "y": true}, "b": 2});
-        assert_ne!(sha256_canonical_args(&a), sha256_canonical_args(&c));
+        assert_ne!(canonical_json_bytes(&a), canonical_json_bytes(&c));
     }
 
     #[test]
@@ -4026,7 +4819,7 @@ mod tests {
             .unwrap();
         let other_args = json!({"x": 999});
         let other_digest = approval_action_digest(
-            &ApprovalBinding::new("sess-r", "dev-r", "lease-r", "tap", &other_args),
+            &broker.bind("sess-r", "dev-r", "lease-r", "tap", &other_args),
             "com.example.chat",
         );
         assert_eq!(

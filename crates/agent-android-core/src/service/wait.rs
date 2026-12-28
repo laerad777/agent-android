@@ -250,7 +250,7 @@ impl AndroidClient {
                 Err(e) => probe_errors.push(format!("list_apps: {e}")),
             }
         }
-        let notifications = if probes.need_notifications {
+        let mut notifications = if probes.need_notifications {
             match self
                 .backend
                 .query_notifications(self.eff_serial(serial_ref))
@@ -266,7 +266,7 @@ impl AndroidClient {
             Vec::new()
         };
         // P0-CO-09: Pass `tail: true` + `baseline_logcat_seq` cursor so recent logcat lines are never blinded!
-        let logcat_lines = self
+        let mut logcat_lines: Vec<String> = self
             .logcat
             .read(&LogcatFilter {
                 after: baseline_logcat_seq,
@@ -287,6 +287,17 @@ impl AndroidClient {
                 })
             })
             .unwrap_or_default();
+        // An assertion that matches a secret would say what it is.
+        self.backend.withhold_secrets(
+            logcat_lines
+                .iter_mut()
+                .chain(
+                    notifications
+                        .iter_mut()
+                        .flat_map(|n| [&mut n.title, &mut n.text]),
+                )
+                .collect(),
+        )?;
         let mut visible_texts: Vec<String> = elems.into_iter().map(|e| e.label).collect();
         visible_texts.extend(toasts);
         Ok((

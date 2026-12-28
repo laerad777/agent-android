@@ -20,17 +20,15 @@ use agent_android_core::{
     FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions,
     Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SteeringQueue, TaskEvalSpec,
     WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
-    find_script, flow_report_to_junit, format_bench_summary_markdown,
+    check_latency_regression, claim_user_runtime_dir, compute_latency_stats, daemon_is_alive,
+    default_ipc_endpoint, ensure_private_dir, find_script, flow_report_to_junit, format_bench_summary_markdown,
     format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
-    parse_flow_file, register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir,
+    parse_flow_file, render_junit_xml, resolve_runtime_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_safety_bench, run_script, serve_ipc,
-    unregister_active_agent_pids_in_dir, write_private_bytes,
+    run_safety_bench, run_script, serve_ipc, write_private_bytes,
 };
 use agent_android_mcp::{
-    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
-    serve_http_mcp_with_options, validate_catalog,
+    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile, validate_catalog,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -49,7 +47,12 @@ struct Cli {
     serial: Option<String>,
 
     /// Explicitly authorize mutating device actions (default: read-only).
-    #[arg(long, global = true, env = "AGENT_ANDROID_ALLOW_CONTROL")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_ANDROID_ALLOW_CONTROL",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     allow_control: bool,
 
     /// Hard-block financial/banking/wallet/crypto packages without confirm_risky override.
@@ -473,6 +476,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Scroll up/down/left/right, optionally `--until <selector>` (--allow-control).
     Scroll {
@@ -489,6 +495,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve sliding a payment, transfer or sign-in control, or scrolling sideways on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Multi-touch pinch/zoom gesture around center `(x, y)` (--allow-control).
     Pinch {
@@ -548,6 +557,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Tap a target (`@eN` or selector) and type Korean/Unicode text (--allow-control).
     Fill {
@@ -569,7 +581,7 @@ enum Commands {
         #[arg(long)]
         control_epoch: Option<u64>,
     },
-    /// Type a stored secret (by alias) into a target field; the value is never printed, logged or journaled (--allow-control).
+    /// Type a stored secret (by alias) into a password field of a host-bound app; the value is never printed, logged or journaled (--allow-control).
     FillSecret {
         /// Secret alias resolved host-side by the configured secret provider.
         #[arg(long)]
@@ -580,7 +592,7 @@ enum Commands {
         /// Foreground package allowlist (exact name, or prefix ending with `.`); repeatable.
         #[arg(long = "allowed-package")]
         allowed_package: Vec<String>,
-        /// Permit any foreground package that is not financial / auth / keyguard / SystemUI.
+        /// Do not narrow the host binding by package (financial / auth / keyguard / SystemUI stay refused).
         #[arg(long)]
         allow_any_non_sensitive: bool,
         /// Target element ref (e.g. `@e3`).
@@ -601,6 +613,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve the press that `--submit` makes on a payment or sign-in screen.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Send a named key or modifier combo (enter, backspace, ctrl+a, ...) (--allow-control).
     Key {
@@ -616,6 +631,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Press a hardware/navigation button (--allow-control).
     Button {
@@ -686,6 +704,7 @@ enum Commands {
         steps: Option<String>,
         #[arg(long)]
         args: Option<String>,
+        /// Go on after a step that fails. A step refused by a safety check always ends the batch.
         #[arg(long)]
         continue_on_error: bool,
         #[arg(long)]
@@ -768,6 +787,26 @@ enum Commands {
         #[command(subcommand)]
         command: commands::ilux::IluxCommand,
     },
+    /// Offline ADB multiplexer simulation, benchmark, lease, and mock breaker controls.
+    Mux {
+        #[command(subcommand)]
+        command: commands::mux_cli::MuxCommand,
+    },
+    /// Accessibility tree diff, fail-closed sensitive-screen guard, and canonical PII redaction.
+    Screen {
+        #[command(subcommand)]
+        command: commands::screen_cli::ScreenCommand,
+    },
+    /// Defensive action replay, policy, and loop-breaker stream checker.
+    ActionGuard {
+        #[command(subcommand)]
+        command: commands::guard_cli::ActionGuardCommand,
+    },
+    /// Exact-won purchase preflight, UI triage classifier, and attestation verifier (never initiates payment).
+    Purchase {
+        #[command(subcommand)]
+        command: commands::purchase_cli::PurchaseCommand,
+    },
     /// Hand off Keyguard/BiometricPrompt/FLAG_SECURE screen to human owner and wait for completion.
     WaitAuth {
         #[arg(long)]
@@ -845,9 +884,10 @@ enum Commands {
         /// Target Android package to bind into the issued `ApprovalReceipt` when approving.
         #[arg(long)]
         package: Option<String>,
-        /// Control epoch to bind into the issued `ApprovalReceipt` when approving.
-        #[arg(long, default_value_t = 0)]
-        epoch: u64,
+        /// Control epoch to bind into the issued `ApprovalReceipt` when approving (default: the
+        /// current one).
+        #[arg(long)]
+        epoch: Option<u64>,
     },
     /// Exclusive multi-worker control lock: status | acquire | renew (extend TTL, same control_epoch) | preempt (take over an expired/stale lock with a fresh control_epoch) | release | wait.
     Lock {
@@ -1064,6 +1104,9 @@ enum Commands {
         /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
         #[arg(long)]
         control_epoch: Option<u64>,
+        /// Approve a press on a payment, transfer or sign-in control, or on a screen that cannot be read.
+        #[arg(long)]
+        confirm_risky: bool,
     },
     /// Execute a declarative multi-engine Vision DAG JSON file against redacted screen state.
     VisionDag {
@@ -1126,7 +1169,7 @@ enum Commands {
         /// MCP server executable (default: sibling `agent-android-mcp`, else `PATH`).
         #[arg(long)]
         binary_path: Option<String>,
-        /// MCP tool profile: full (40 tools) or compact (5 tools).
+        /// MCP tool profile: full (47 tools) or compact (7 tools: observe, act, wait, script, status, pause, estop).
         #[arg(long, default_value = "full")]
         profile: String,
         /// Remove only the agent-android entry.
@@ -1163,7 +1206,7 @@ enum Commands {
         tools: Option<String>,
         #[arg(long, default_value = "gemini")]
         schema_profile: String,
-        /// MCP tool profile: full (40 tools, default) or compact (5 tools).
+        /// MCP tool profile: full (47 tools, default) or compact (7 tools: observe, act, wait, script, status, pause, estop).
         #[arg(long, default_value = "full", env = "AGENT_ANDROID_MCP_PROFILE")]
         profile: String,
         #[arg(long)]
@@ -1321,6 +1364,50 @@ async fn run_cli(mut cli: Cli) -> i32 {
         return finish_result("ilux", res, &cli);
     }
 
+    // `mux`, `screen`, `action-guard`, `purchase`: offline-first ADR-005 safety kernel commands.
+    if let Commands::Mux { ref command } = cli.command {
+        if let Err(err) = enforce_cli_local_control(&cli) {
+            return finish_result("mux", Err(err), &cli);
+        }
+        let res = match command {
+            commands::mux_cli::MuxCommand::Lease {
+                action,
+                serial,
+                owner,
+                ttl_ms,
+                lease_dir,
+            } => {
+                let client = build_client(&cli, &rt_dir);
+                client
+                    .mux_lease_op(
+                        action,
+                        serial,
+                        owner.as_deref(),
+                        *ttl_ms,
+                        lease_dir.as_deref(),
+                        sess_key.as_deref(),
+                        cli.mock,
+                        true,
+                    )
+                    .and_then(|report| Ok(serde_json::to_value(report)?))
+            }
+            _ => commands::mux_cli::run_mux(command, &rt_dir, sess_key.as_deref(), cli.mock),
+        };
+        return finish_result("mux", res, &cli);
+    }
+    if let Commands::Screen { ref command } = cli.command {
+        let res = commands::screen_cli::run_screen(command);
+        return finish_result("screen", res, &cli);
+    }
+    if let Commands::ActionGuard { ref command } = cli.command {
+        let res = commands::guard_cli::run_action_guard(command);
+        return finish_result("action-guard", res, &cli);
+    }
+    if let Commands::Purchase { ref command } = cli.command {
+        let res = commands::purchase_cli::run_purchase(command, &rt_dir);
+        return finish_result("purchase", res, &cli);
+    }
+
     // `health`: non-invasive read-only preflight (fleet alias aware, no daemon split).
     if let Commands::Health {
         ref serial,
@@ -1381,6 +1468,11 @@ async fn run_cli(mut cli: Cli) -> i32 {
             remove,
         );
         return finish_result("add-mcp", res, &cli);
+    }
+
+    // Everything below may write state into the runtime directory.
+    if let Err(err) = claim_user_runtime_dir(cli.runtime_dir.as_deref()) {
+        return finish_result(cmd_name, Err(err), &cli);
     }
 
     // `serve-mirror`: loopback-only live viewer; read-only unless the human passed --allow-control.
@@ -1487,8 +1579,18 @@ async fn run_cli(mut cli: Cli) -> i32 {
                         ),
                     ))
                 } else {
-                    let client = build_client(&cli, &rt_dir);
-                    let _ = client.recover_orphaned_settings().await;
+                    // The default socket lives in the tool's runtime directory: keep that private.
+                    if ep.parent() == Some(rt_dir.as_path())
+                        && let Err(err) = ensure_private_dir(&rt_dir)
+                    {
+                        return finish_result("daemon", Err(err), &cli);
+                    }
+                    let mut client = new_client(&cli, &rt_dir);
+                    let session = match client.start_resident_session().await {
+                        Ok(session) => session,
+                        Err(err) => return finish_result("daemon", Err(err), &cli),
+                    };
+                    let client = Arc::new(client);
                     let disp: Arc<dyn RpcDispatcher> = client.clone();
                     let serve_res = if let Some(uid) = operator_uid {
                         #[cfg(unix)]
@@ -1511,14 +1613,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     } else {
                         serve_ipc(ep.clone(), disp).await
                     };
-                    if let Err(err) = serve_res {
-                        Err(err)
-                    } else {
-                        client.sleep_session().await;
-                        Ok(
-                            json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() }),
-                        )
+                    if let Err(err) = client.close_resident_session(session).await {
+                        eprintln!("agent-android daemon: cleanup on exit failed: {err}");
                     }
+                    serve_res.map(|()| {
+                        json!({ "ok": true, "daemon": "stopped", "socket": ep.display().to_string() })
+                    })
                 }
             }
             other => Err(CoreError::coded(
@@ -1568,7 +1668,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 return EXIT_FAILED;
             }
         };
-        let client = build_client(&cli, &rt_dir);
+        let mut client = new_client(&cli, &rt_dir);
+        let session = match client.start_resident_session().await {
+            Ok(session) => session,
+            Err(err) => return finish_result("mcp", Err(err), &cli),
+        };
+        let client = Arc::new(client);
         let filter: Option<Vec<String>> = tools.as_ref().map(|s| {
             s.split(',')
                 .map(|p| p.trim().to_string())
@@ -1585,35 +1690,18 @@ async fn run_cli(mut cli: Cli) -> i32 {
         } else {
             Some(default_ipc_endpoint(Some(&rt_dir)))
         };
-        let runtime_dir = client.runtime_dir().to_path_buf();
         let srv = Arc::new(
-            McpServer::new(client, tool_prefix.clone(), filter.as_deref(), profile)
-                .with_tool_profile(tool_profile)
-                .with_optional_daemon_endpoint(daemon_ep),
+            McpServer::new(
+                Arc::clone(&client),
+                tool_prefix.clone(),
+                filter.as_deref(),
+                profile,
+            )
+            .with_tool_profile(tool_profile)
+            .with_optional_daemon_endpoint(daemon_ep),
         );
-        struct ActiveAgentPidGuard {
-            runtime_dir: PathBuf,
-            pid: u32,
-        }
-        impl Drop for ActiveAgentPidGuard {
-            fn drop(&mut self) {
-                let _ = unregister_active_agent_pids_in_dir(&self.runtime_dir, &[self.pid]);
-            }
-        }
-        let pid = std::process::id();
-        let _pid_guard = ActiveAgentPidGuard {
-            runtime_dir: runtime_dir.clone(),
-            pid,
-        };
-        if let Err(err) = register_active_agent_pids_in_dir(&runtime_dir, pid) {
-            eprintln!("agent-android mcp: failed to register active agent PID: {err}");
-        }
-        let res = if http {
-            serve_http_mcp_with_options(srv, host, port, enable_oauth).await
-        } else {
-            srv.run_stdio().await.map_err(CoreError::Io)
-        };
-        return match res {
+        let http = http.then_some((host.as_str(), port, enable_oauth));
+        return match srv.serve_until_shutdown(session, http).await {
             Ok(()) => EXIT_OK,
             Err(err) => {
                 emit_output(
@@ -1703,18 +1791,19 @@ async fn run_cli(mut cli: Cli) -> i32 {
             if daemon_is_alive(&ep).await {
                 let res = match rpc_prep {
                     Ok((method, mut params)) => {
-                        if matches!(method, "act" | "push" | "visual_ground" | "vision_dag") {
+                        if matches!(
+                            method,
+                            "act" | "push" | "visual_ground" | "vision_dag" | "fill_secret"
+                        ) {
                             if let Some(obj) = params.as_object_mut() {
                                 if let Some(ref tok) = cli.approval_token {
-                                    obj.entry("approval_token".to_string())
-                                        .or_insert_with(|| Value::String(tok.clone()));
+                                    fill_absent(obj, "approval_token", Value::String(tok.clone()));
                                 }
                                 if let Some(raw_rcpt) = cli.approval_receipt.as_deref() {
                                     match parse_cli_approval_receipt(Some(raw_rcpt)) {
                                         Ok(Some(rcpt)) => {
                                             if let Ok(v) = serde_json::to_value(rcpt) {
-                                                obj.entry("approval_receipt".to_string())
-                                                    .or_insert(v);
+                                                fill_absent(obj, "approval_receipt", v);
                                             }
                                         }
                                         Ok(None) => {}
@@ -2013,8 +2102,20 @@ fn enforce_cli_local_control(cli: &Cli) -> CoreResult<()> {
                 "start_accessory" | "key" | "mouse" | "abs_touch" | "tap"
             )
         }
+        // The daemon that keeps the log capture may have control the caller does not.
+        Commands::Logcat { action, .. } if action.trim().eq_ignore_ascii_case("start") => true,
         // P0-CL-01: `record start` captures the screen; `stop` / `status` stay read-only.
         Commands::Record { action, .. } if action.trim().eq_ignore_ascii_case("start") => true,
+        Commands::Mux { command } => match command {
+            commands::mux_cli::MuxCommand::Lease { action, .. } => matches!(
+                action.trim().to_ascii_lowercase().as_str(),
+                "acquire" | "release" | "renew"
+            ),
+            commands::mux_cli::MuxCommand::Breaker { action, .. } => {
+                action.trim().eq_ignore_ascii_case("reset")
+            }
+            _ => false,
+        },
         _ => false,
     };
     if denied {
@@ -2032,6 +2133,15 @@ fn has_strict_local_override(cli: &Cli) -> bool {
         || cli.strict_block
         || cli.direct_adb
         || cli.approval_mode.is_some()
+}
+
+/// Set `key` unless the request already says something there; a request serialized from a struct
+/// carries `null` for what it does not have.
+fn fill_absent(obj: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
+    let slot = obj.entry(key.to_string()).or_insert(Value::Null);
+    if slot.is_null() {
+        *slot = value;
+    }
 }
 
 fn parse_cli_approval_receipt(
@@ -2110,7 +2220,12 @@ fn cli_to_daemon_rpc(
 ) -> Option<CoreResult<(&'static str, Value)>> {
     let sk = session_key.map(ToString::to_string);
     match &cli.command {
-        Commands::Health { .. } | Commands::Ilux { .. } => None,
+        Commands::Health { .. }
+        | Commands::Ilux { .. }
+        | Commands::Mux { .. }
+        | Commands::Screen { .. }
+        | Commands::ActionGuard { .. }
+        | Commands::Purchase { .. } => None,
         Commands::Doctor { device } => Some(Ok((
             "doctor",
             json!({ "device_checks": device, "serial": cli.serial }),
@@ -2510,6 +2625,7 @@ fn cli_to_daemon_rpc(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let mut act = AndroidAction {
                 action: "swipe".into(),
@@ -2519,6 +2635,7 @@ fn cli_to_daemon_rpc(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -2543,6 +2660,7 @@ fn cli_to_daemon_rpc(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let act = AndroidAction {
                 action: "scroll".into(),
@@ -2553,6 +2671,7 @@ fn cli_to_daemon_rpc(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -2624,6 +2743,7 @@ fn cli_to_daemon_rpc(
             verify,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let act = AndroidAction {
                 action: "type_text".into(),
@@ -2635,6 +2755,7 @@ fn cli_to_daemon_rpc(
                 verify: *verify,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -2693,6 +2814,7 @@ fn cli_to_daemon_rpc(
             submit,
             observation_id,
             control_epoch,
+            confirm_risky,
         } => {
             let req = FillSecretRequest {
                 alias: alias.clone(),
@@ -2709,6 +2831,8 @@ fn cli_to_daemon_rpc(
                 serial: cli.serial.clone(),
                 session_key: sk,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
+                approval_receipt: None,
             };
             Some(
                 serde_json::to_value(req)
@@ -2723,6 +2847,7 @@ fn cli_to_daemon_rpc(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let act = AndroidAction {
                 action: "press_key".into(),
@@ -2733,6 +2858,7 @@ fn cli_to_daemon_rpc(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: sk,
                 ..Default::default()
             };
@@ -3212,6 +3338,7 @@ fn cli_to_daemon_rpc(
             x,
             y,
             control_epoch,
+            confirm_risky,
         } => Some(Ok((
             "otg",
             json!({
@@ -3225,6 +3352,7 @@ fn cli_to_daemon_rpc(
                 "serial": cli.serial,
                 "session_key": sk,
                 "control_epoch": control_epoch,
+                "confirm_risky": confirm_risky,
             }),
         ))),
         Commands::VisionDag {
@@ -3395,6 +3523,10 @@ fn display_power_action(
 }
 
 fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
+    Arc::new(new_client(cli, rt_dir))
+}
+
+fn new_client(cli: &Cli, rt_dir: &Path) -> AndroidClient {
     let client = if cli.mock {
         AndroidClient::mock(
             cli.allow_control,
@@ -3414,14 +3546,13 @@ fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
             cli.direct_adb,
         )
     };
-    let client = if let Some(ref raw_mode) = cli.approval_mode {
+    if let Some(ref raw_mode) = cli.approval_mode {
         client.with_approval_mode(agent_android_core::ApprovalPolicyMode::from_env_value(
             Some(raw_mode.as_str()),
         ))
     } else {
         client
-    };
-    Arc::new(client)
+    }
 }
 
 fn is_policy_error_code(code: &str) -> bool {
@@ -3857,6 +3988,7 @@ async fn dispatch_command(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             let mut act = AndroidAction {
                 action: "swipe".into(),
@@ -3866,6 +3998,7 @@ async fn dispatch_command(
                 display_id: *display_id,
                 observe_after: *observe_after,
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
                 session_key: session_key.map(ToString::to_string),
                 ..Default::default()
             };
@@ -3886,6 +4019,7 @@ async fn dispatch_command(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             run_cli_act(
                 &client,
@@ -3899,6 +4033,7 @@ async fn dispatch_command(
                     display_id: *display_id,
                     observe_after: *observe_after,
                     control_epoch: *control_epoch,
+                    confirm_risky: *confirm_risky,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -4001,6 +4136,7 @@ async fn dispatch_command(
             verify,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             run_cli_act(
                 &client,
@@ -4015,6 +4151,7 @@ async fn dispatch_command(
                     verify: *verify,
                     observe_after: *observe_after,
                     control_epoch: *control_epoch,
+                    confirm_risky: *confirm_risky,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -4066,6 +4203,7 @@ async fn dispatch_command(
             submit,
             observation_id,
             control_epoch,
+            confirm_risky,
         } => {
             let req = FillSecretRequest {
                 alias: alias.clone(),
@@ -4082,6 +4220,8 @@ async fn dispatch_command(
                 serial: cli.serial.clone(),
                 session_key: session_key.map(ToString::to_string),
                 control_epoch: *control_epoch,
+                confirm_risky: *confirm_risky,
+                approval_receipt: parse_cli_approval_receipt(cli.approval_receipt.as_deref())?,
             };
             client.fill_secret(req).await
         }
@@ -4092,6 +4232,7 @@ async fn dispatch_command(
             display_id,
             observe_after,
             control_epoch,
+            confirm_risky,
         } => {
             run_cli_act(
                 &client,
@@ -4105,6 +4246,7 @@ async fn dispatch_command(
                     display_id: *display_id,
                     observe_after: *observe_after,
                     control_epoch: *control_epoch,
+                    confirm_risky: *confirm_risky,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -4339,7 +4481,12 @@ async fn dispatch_command(
                 })
                 .await
         }
-        Commands::Health { .. } | Commands::Ilux { .. } => {
+        Commands::Health { .. }
+        | Commands::Ilux { .. }
+        | Commands::Mux { .. }
+        | Commands::Screen { .. }
+        | Commands::ActionGuard { .. }
+        | Commands::Purchase { .. } => {
             // `health` and `ilux` are intercepted in `run_cli` before dispatch (they bypass
             // the daemon split). Keep dispatch total: a direct call gets an explicit error.
             Err(CoreError::coded(
@@ -4433,13 +4580,17 @@ async fn dispatch_command(
             }
         }
         Commands::Quarantine { action } => match action.trim().to_ascii_lowercase().as_str() {
-            "status" | "" => client.quarantine_status(serial),
+            "status" | "" => {
+                client.identify_device(serial).await;
+                client.quarantine_status(serial)
+            }
             "clear" => {
                 authorize_operator_resume(
                     std::io::stdin().is_terminal(),
                     std::io::stdout().is_terminal(),
                     confirm_resume_on_tty,
                 )?;
+                client.identify_device(serial).await;
                 client.quarantine_clear_local(serial)
             }
             other => Err(CoreError::coded(
@@ -4464,7 +4615,7 @@ async fn dispatch_command(
             let broker = client.approval_broker();
             match action.trim().to_ascii_lowercase().as_str() {
                 "list" | "" => {
-                    let pending = broker.list_pending();
+                    let pending = broker.list_pending_for_operator();
                     Ok(json!({
                         "ok": true,
                         "outcome": "done",
@@ -4493,7 +4644,11 @@ async fn dispatch_command(
                         if let Some(pkg) =
                             package.as_deref().map(str::trim).filter(|p| !p.is_empty())
                         {
-                            Some(broker.issue_receipt_for_card(cid, pkg, *epoch)?)
+                            let epoch = match epoch {
+                                Some(epoch) => *epoch,
+                                None => client.current_control_epoch()?,
+                            };
+                            Some(broker.issue_receipt_for_card(cid, pkg, epoch)?)
                         } else {
                             None
                         }
@@ -4800,6 +4955,7 @@ async fn dispatch_command(
             x,
             y,
             control_epoch,
+            confirm_risky,
         } => {
             let text_eff = text.clone().or_else(|| match (*x, *y) {
                 (Some(xv), Some(yv)) => Some(format!("{xv},{yv}")),
@@ -4815,6 +4971,7 @@ async fn dispatch_command(
                     serial,
                     session_key,
                     *control_epoch,
+                    *confirm_risky,
                 )
                 .await
         }
@@ -5277,6 +5434,75 @@ mod tests {
 
         let direct = parse_cli(["agent-android", "--direct-adb", "status"]).unwrap();
         assert!(direct.direct_adb);
+    }
+
+    #[tokio::test]
+    async fn cli_presses_on_payment_and_auth_controls_need_approval() {
+        let press = |label: &'static str, args: Vec<&'static str>| async move {
+            let backend = Arc::new(agent_android_core::MockAndroidBackend::new());
+            {
+                let mut state = backend.state.lock().unwrap();
+                state.mock_ax_fail = label == "unreadable";
+                state.foreground_package = "com.example.shop".to_string();
+                state.custom_ax_xml = Some(format!(
+                    r#"<hierarchy><node class="android.widget.FrameLayout" package="com.example.shop" bounds="[0,0][1080,2400]">
+                    <node text="고객센터" class="android.widget.TextView" package="com.example.shop" bounds="[40,2200][1040,2300]"/>
+                    <node text="{label}" class="android.widget.Button" package="com.example.shop" clickable="true" enabled="true" focused="true" bounds="[40,900][1040,1260]"/>
+                    </node></hierarchy>"#
+                ));
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let client = Arc::new(AndroidClient::with_backend(
+                backend.clone(),
+                Some("SYNTH-CLI-1".to_string()),
+                true,
+                true,
+                false,
+                None,
+                tmp.path().to_path_buf(),
+            ));
+            let mut argv = vec!["agent-android", "--mock", "--no-daemon", "--allow-control"];
+            argv.extend(args);
+            let cli = parse_cli(argv).unwrap();
+            let result = dispatch_command(client, &cli, None).await;
+            let sent = backend.state.lock().unwrap().action_log.len();
+            (result, sent)
+        };
+        let presses: &[&[&str]] = &[
+            &["tap", "540", "1000"],
+            &["tap", "--long", "540", "1000"],
+            &["tap", "--double", "540", "1000"],
+            &["act", "tap", "--x", "540", "--y", "1000", "--label", "닫기"],
+            &["swipe", "100", "1000", "1000", "1000"],
+            &["scroll", "left"],
+            &["key", "enter"],
+            &["key", "space"],
+            &["type", "\n"],
+            &["otg", "tap", "--x", "16383", "--y", "13653"],
+            &["otg", "mouse", "--buttons", "1"],
+            &["otg", "key", "--text", "ENTER"],
+        ];
+        for args in presses {
+            for label in ["Checkout", "입금", "Face ID", "2FA", "구매하기", "unreadable"] {
+                let (result, sent) = press(label, args.to_vec()).await;
+                let err = result.expect_err(label);
+                assert_eq!(err.code(), "APPROVAL_REQUIRED", "{label} {args:?}: {err}");
+                assert_eq!(
+                    err.to_string().contains("could not be read"),
+                    label == "unreadable",
+                    "{args:?}: {err}"
+                );
+                assert_eq!(sent, 0, "{label} {args:?}");
+                let approved = args.iter().copied().chain(["--confirm-risky"]).collect();
+                let (result, _) = press(label, approved).await;
+                assert!(result.is_ok(), "{label} {args:?}: {result:?}");
+            }
+            let (result, _) = press("장바구니", args.to_vec()).await;
+            assert!(result.is_ok(), "{args:?}: {result:?}");
+        }
+        let (approved, sent) = press("Checkout", vec!["tap", "540", "1000", "--confirm-risky"]).await;
+        assert!(approved.is_ok(), "{approved:?}");
+        assert_eq!(sent, 1);
     }
 
     #[tokio::test]

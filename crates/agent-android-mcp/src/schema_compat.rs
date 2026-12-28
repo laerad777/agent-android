@@ -406,7 +406,7 @@ mod tests {
     };
 
     #[test]
-    fn all_40_tools_validate_cleanly_across_all_four_schema_profiles() {
+    fn all_47_tools_validate_cleanly_across_all_four_schema_profiles() {
         for profile in [
             SchemaProfile::StrictMcp,
             SchemaProfile::Gemini,
@@ -414,7 +414,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let catalog = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(catalog.len(), 41);
+            assert_eq!(catalog.len(), 47);
             assert!(!catalog.iter().any(|t| t.name.ends_with("resume")));
             assert!(!catalog.iter().any(|t| t.name.ends_with("estop_clear")));
             assert!(!catalog.iter().any(|t| t.name.ends_with("quarantine_clear")));
@@ -424,7 +424,7 @@ mod tests {
                 "profile {profile:?} reported schema violations: {violations:?}",
             );
             let compact = filter_tools_for_profile(catalog, "android_", ToolProfile::Compact);
-            assert_eq!(compact.len(), 5);
+            assert_eq!(compact.len(), 7);
             let compact_violations = validate_catalog(&compact, profile);
             assert!(
                 compact_violations.is_empty(),

@@ -3,7 +3,7 @@
 //!
 //! Opt-in only (`enable_oauth: true`); default HTTP `/mcp` uses the static `0600` Bearer token.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,8 @@ struct TokenRecord {
 struct OAuthState {
     clients: HashMap<String, OAuthClientRegistration>,
     client_order: VecDeque<String>,
+    /// Clients that have completed a token exchange; the others are evicted first.
+    exchanged_clients: HashSet<String>,
     pending_consents: HashMap<String, PendingConsentRecord>,
     consent_order: VecDeque<String>,
     codes: HashMap<String, AuthCodeRecord>,
@@ -284,6 +286,7 @@ impl OAuthState {
         Self {
             clients: HashMap::new(),
             client_order: VecDeque::new(),
+            exchanged_clients: HashSet::new(),
             pending_consents: HashMap::new(),
             consent_order: VecDeque::new(),
             codes: HashMap::new(),
@@ -425,11 +428,28 @@ impl OAuthServer {
             .lock()
             .map_err(|_| oauth_poisoned_error())?;
         if st.clients.len() >= self.config.max_clients {
-            return Err(OAuthError::new(
-                429,
-                "rate_limit_exceeded",
-                "Client registration capacity reached.",
-            ));
+            // `/register` is unauthenticated, so a full table must not lock new clients out:
+            // drop the oldest one that never got a token, else the oldest without a live one.
+            let now = Instant::now();
+            st.tokens.retain(|t| t.expires_at > now);
+            let evictable = st
+                .client_order
+                .iter()
+                .position(|id| !st.exchanged_clients.contains(id))
+                .or_else(|| {
+                    st.client_order
+                        .iter()
+                        .position(|id| !st.tokens.iter().any(|t| &t.client_id == id))
+                });
+            let Some(evicted) = evictable.and_then(|i| st.client_order.remove(i)) else {
+                return Err(OAuthError::new(
+                    429,
+                    "rate_limit_exceeded",
+                    "Client registration capacity reached.",
+                ));
+            };
+            st.clients.remove(&evicted);
+            st.exchanged_clients.remove(&evicted);
         }
         st.client_order.push_back(client_id.clone());
         st.clients.insert(client_id, reg.clone());
@@ -736,6 +756,9 @@ impl OAuthServer {
             Uuid::new_v4().simple()
         );
         let token_sha256: [u8; 32] = Sha256::digest(access_token.as_bytes()).into();
+        if st.clients.contains_key(&rec.client_id) {
+            st.exchanged_clients.insert(rec.client_id.clone());
+        }
         st.tokens.push_back(TokenRecord {
             token_sha256,
             client_id: rec.client_id,
@@ -1197,67 +1220,100 @@ mod tests {
     }
 
     #[test]
-    fn capacity_returns_429_without_evicting_and_revoke_token_removes_token() {
+    fn capacity_returns_429_only_while_every_client_holds_a_live_token() {
         let mut cfg = OAuthConfig::new("http://127.0.0.1:4321", "http://127.0.0.1:4321/mcp");
         cfg.max_clients = 1;
         cfg.max_codes = 1;
         let srv = OAuthServer::with_config(cfg);
+        let reg = register(&srv).unwrap();
 
-        let reg = srv
-            .register_client(OAuthRegisterRequest {
-                client_name: Some("first".into()),
-                redirect_uris: vec!["http://127.0.0.1:45678/cb".into()],
-                grant_types: None,
-                response_types: None,
-                token_endpoint_auth_method: None,
-            })
-            .unwrap();
-        let err = srv
-            .register_client(OAuthRegisterRequest {
-                client_name: Some("second".into()),
-                redirect_uris: vec!["http://127.0.0.1:45679/cb".into()],
-                grant_types: None,
-                response_types: None,
-                token_endpoint_auth_method: None,
-            })
-            .unwrap_err();
-        assert_eq!(err.status, 429);
-        assert_eq!(err.error, "rate_limit_exceeded");
-
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345";
-        let q = OAuthAuthorizeQuery {
-            response_type: "code".into(),
-            client_id: reg.client_id.clone(),
-            redirect_uri: "http://127.0.0.1:45678/cb".into(),
-            code_challenge: compute_pkce_s256(verifier),
-            code_challenge_method: "S256".into(),
-            state: None,
-            scope: None,
-        };
+        let q = authorize_query(&reg.client_id);
         let c1 = srv.request_consent(&q).unwrap();
         let c2_err = srv.request_consent(&q).unwrap_err();
         assert_eq!(c2_err.status, 429);
         assert_eq!(c2_err.error, "rate_limit_exceeded");
 
-        let a1 = srv
-            .authorize_with_consent(&q, &c1.consent_nonce, srv.consent_token())
-            .unwrap();
-        let tok = srv
-            .exchange_token(&OAuthTokenRequest {
-                grant_type: "authorization_code".into(),
-                code: a1.code,
-                redirect_uri: "http://127.0.0.1:45678/cb".into(),
-                client_id: reg.client_id.clone(),
-                code_verifier: verifier.into(),
-            })
-            .unwrap();
+        let tok = exchange(&srv, &q, &c1);
         assert_eq!(
             srv.validate_bearer_client_id(&tok.access_token).as_deref(),
             Some(reg.client_id.as_str())
         );
+        let err = register(&srv).unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(err.error, "rate_limit_exceeded");
+
         assert!(srv.revoke_token(&tok.access_token));
         assert!(!srv.validate_bearer(&tok.access_token));
         assert!(!srv.revoke_token(&tok.access_token));
+        // Without a live token the old registration makes room.
+        register(&srv).unwrap();
+        assert_eq!(
+            srv.request_consent(&q).unwrap_err().error,
+            "unauthorized_client"
+        );
+    }
+
+    #[test]
+    fn unused_registrations_are_evicted_before_clients_that_got_a_token() {
+        let mut cfg = OAuthConfig::new("http://127.0.0.1:4321", "http://127.0.0.1:4321/mcp");
+        cfg.max_clients = 3;
+        let srv = OAuthServer::with_config(cfg);
+        let used = register(&srv).unwrap();
+        let q = authorize_query(&used.client_id);
+        let consent = srv.request_consent(&q).unwrap();
+        let tok = exchange(&srv, &q, &consent);
+        // Revoked, so only the completed exchange protects it.
+        assert!(srv.revoke_token(&tok.access_token));
+
+        let flood: Vec<_> = (0..10).map(|_| register(&srv).unwrap()).collect();
+        srv.request_consent(&q).unwrap();
+        srv.request_consent(&authorize_query(&flood[9].client_id))
+            .unwrap();
+        let oldest = srv.request_consent(&authorize_query(&flood[0].client_id));
+        assert_eq!(oldest.unwrap_err().error, "unauthorized_client");
+    }
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk12345";
+    const REDIRECT: &str = "http://127.0.0.1:45678/cb";
+
+    fn register(srv: &OAuthServer) -> Result<OAuthClientRegistration, OAuthError> {
+        srv.register_client(OAuthRegisterRequest {
+            client_name: None,
+            redirect_uris: vec![REDIRECT.into()],
+            grant_types: None,
+            response_types: None,
+            token_endpoint_auth_method: None,
+        })
+    }
+
+    fn authorize_query(client_id: &str) -> OAuthAuthorizeQuery {
+        OAuthAuthorizeQuery {
+            response_type: "code".into(),
+            client_id: client_id.into(),
+            redirect_uri: REDIRECT.into(),
+            code_challenge: compute_pkce_s256(VERIFIER),
+            code_challenge_method: "S256".into(),
+            state: None,
+            scope: None,
+        }
+    }
+
+    fn exchange(
+        srv: &OAuthServer,
+        query: &OAuthAuthorizeQuery,
+        consent: &OAuthConsentChallenge,
+    ) -> OAuthTokenResponse {
+        let auth = srv
+            .authorize_with_consent(query, &consent.consent_nonce, srv.consent_token())
+            .unwrap();
+        srv.exchange_token(&OAuthTokenRequest {
+            grant_type: "authorization_code".into(),
+            code: auth.code,
+            redirect_uri: REDIRECT.into(),
+            client_id: query.client_id.clone(),
+            code_verifier: VERIFIER.into(),
+        })
+        .unwrap()
     }
     // ----- hardening: edge / boundary / roundtrip -----
 

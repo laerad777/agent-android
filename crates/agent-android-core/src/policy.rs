@@ -14,13 +14,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use agent_android_protocol::AxNode;
+use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
+use android_core_platform::{
+    Keyword, SensitiveKind, SplitLabel, TextPiece, find_split_labels, fold_confusables,
+    match_sensitive_text, rejoin_spaced_letters,
+};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::approval::{ApprovalBroker, ApprovalReceipt, VerifiedApprovalReceipt};
+use crate::backend::MASKED_STATE;
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::privacy::normalize_for_matching;
 use crate::runtime_paths::{ensure_private_dir, read_private_bytes, write_private_bytes};
@@ -131,13 +136,44 @@ pub fn is_safe_label(raw: &str) -> bool {
     re.is_match(&norm)
 }
 
+/// Area below which a node counts as a control rather than a page section. Dumps often leave out
+/// the empty root containers, so the screen size is taken from how far the nodes reach.
+pub(crate) fn small_control_limit(nodes: &[AxNode]) -> f64 {
+    page_area(nodes) * TAP_SCOPE_MAX_AREA_RATIO
+}
+
+/// Run a label matcher on the text as shown and, failing that, on the readings a disguised label
+/// hides behind: decomposed or look-alike letters, and words spelled one letter at a time.
+fn match_any_reading(raw: &str, matcher: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let norm = normalize_for_matching(raw);
+    if let Some(hit) = matcher(norm.trim()) {
+        return Some(hit);
+    }
+    let folded = fold_confusables(raw);
+    if !folded.eq_ignore_ascii_case(&norm)
+        && let Some(hit) = matcher(folded.trim())
+    {
+        return Some(hit);
+    }
+    matcher(&rejoin_spaced_letters(&folded))
+}
+
 /// Match a button/control label against Korean & English risky action patterns (payment, transfer,
 /// send, delete, call, install, permission allow, subscription/free-trial upsells, voice/microphone).
 ///
-/// Applies NFKC + zero-width stripping, honors `is_safe_label`, and ignores body-length strings (>40 chars).
+/// Payment, transfer and authentication wording shared with the screen policy (`Checkout`, `입금`,
+/// `Face ID`, `2FA`, ...) counts as well. Honors `is_safe_label` and ignores body-length strings.
 pub fn match_risky_label(raw: &str) -> Option<String> {
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_any_reading(raw, match_risky_reading).or_else(|| {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() > RISKY_LABEL_MAX_CHARS || is_safe_label(trimmed) {
+            return None;
+        }
+        sensitive_keyword(trimmed).map(|keyword| keyword.name.to_string())
+    })
+}
+
+fn match_risky_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > RISKY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -165,6 +201,11 @@ pub fn match_risky_label(raw: &str) -> Option<String> {
     if let Some(m) = ko_re.find(trimmed) {
         return Some(m.as_str().to_string());
     }
+    static OTHER_RE: OnceLock<Regex> = OnceLock::new();
+    let other_re = OTHER_RE.get_or_init(|| other_language_re(|r| r != Reach::Ordinary));
+    if let Some(word) = other_language_word(other_re, trimmed) {
+        return Some(word.to_string());
+    }
     if let Some(m) = ko_exact_re.find(trimmed) {
         return Some(m.as_str().trim().to_string());
     }
@@ -174,12 +215,113 @@ pub fn match_risky_label(raw: &str) -> Option<String> {
     None
 }
 
+/// How a word of another language than Korean and English counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Needs approval wherever it stands in a label.
+    Say,
+    /// Needs approval as the whole label; inside a longer one it says something else, as "sent",
+    /// "shipping" or "translate into" do.
+    SayLabel,
+    /// Like `Say`, and a button of it makes the screen a payment screen.
+    Pay,
+    /// Like `SayLabel`, for paying.
+    PayLabel,
+    /// Needs no approval, though the English payment keywords read into it.
+    Ordinary,
+}
+
+/// Paying, ordering, moving money and sending in other languages than Korean and English. The one
+/// table of them: `|` separates words, which are regular expressions.
+const OTHER_LANGUAGE_WORDS: &[(Reach, &str)] = {
+    use Reach::{Ordinary, Pay, PayLabel, Say, SayLabel};
+    &[
+        // German
+        (
+            Pay,
+            "bezahlen|überweisen|jetzt bestellen|zahlungspflichtig bestellen|kostenpflichtig bestellen",
+        ),
+        (Say, "kaufen|senden"),
+        (SayLabel, "absenden"),
+        // French
+        (Pay, "payer|virer"),
+        (PayLabel, "commander"),
+        (Say, "envoyer|acheter"),
+        // Spanish and Portuguese
+        (Pay, "pagar|finalizar compra"),
+        (Say, "comprar|enviar"),
+        // Italian
+        (Pay, "ordina ora"),
+        (Say, "paga|acquista|invia"),
+        // Dutch
+        (Say, "betalen"),
+        (SayLabel, "verzenden"),
+        // Russian
+        (Pay, "оплатить|заказать"),
+        (PayLabel, "перевести(?: деньги)?"),
+        (Say, "оплата|купить|отправить"),
+        // Chinese
+        (Pay, "支付|付款|转账|下单|下單"),
+        (Say, "购买|購買|轉賬|发送|發送"),
+        // Japanese
+        (Pay, "支払|購入|送金|振込|注文する"),
+        (Say, "送信|注文を確定"),
+        // Turkish, Polish, Vietnamese, Indonesian, Arabic, Thai: the send button of a chat
+        (SayLabel, "gönder|wyślij|gửi|kirim|إرسال|أرسل|ส่ง|ส่งข้อความ"),
+        // Turkish "share"
+        (Ordinary, r"paylaş\p{L}*"),
+    ]
+};
+
+/// Finds the words of [`OTHER_LANGUAGE_WORDS`] that `counts`. Scripts from CJK on are written
+/// without spaces, so their words need no boundaries.
+fn other_language_re(counts: impl Fn(Reach) -> bool) -> Regex {
+    let (mut words, mut unspaced, mut labels) = (Vec::new(), Vec::new(), Vec::new());
+    for &(reach, list) in OTHER_LANGUAGE_WORDS {
+        if !counts(reach) {
+            continue;
+        }
+        let list = list.replace(' ', r"\s+");
+        match reach {
+            Reach::SayLabel | Reach::PayLabel => labels.push(list),
+            _ if list.starts_with(|c| c >= '\u{3000}') => unspaced.push(list),
+            _ => words.push(list),
+        }
+    }
+    let forms = [
+        (words, r"(?:^|[^\p{L}])(", r")(?:$|[^\p{L}])"),
+        (unspaced, "(", ")"),
+        (labels, r"^[^\p{L}]*(", r")[^\p{L}]*$"),
+    ];
+    let forms: Vec<String> = forms
+        .into_iter()
+        .filter(|(list, ..)| !list.is_empty())
+        .map(|(list, head, tail)| format!("{head}{}{tail}", list.join("|")))
+        .collect();
+    crate::error::static_regex(&format!("(?i){}", forms.join("|")))
+}
+
+/// [`match_sensitive_text`], past the words of [`OTHER_LANGUAGE_WORDS`] it reads wrongly.
+pub(crate) fn sensitive_keyword(text: &str) -> Option<Keyword> {
+    static ORDINARY_RE: OnceLock<Regex> = OnceLock::new();
+    let ordinary = ORDINARY_RE.get_or_init(|| other_language_re(|r| r == Reach::Ordinary));
+    match_sensitive_text(&ordinary.replace_all(text, " "))
+}
+
+/// The word of `re` found in `label`.
+fn other_language_word<'a>(re: &Regex, label: &'a str) -> Option<&'a str> {
+    let caps = re.captures(label)?;
+    caps.iter().skip(1).flatten().next().map(|m| m.as_str())
+}
+
 /// Match irreversible destructive control labels (factory reset, wipe, delete account, erase all,
 /// format storage). These map to `RiskCategory::IrreversibleDestructive` whose ceiling is `Block`
 /// and are ALWAYS refused (`IRREVERSIBLE_ACTION_BLOCKED`), even when `confirm_risky = true`.
 pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_any_reading(raw, match_irreversible_reading)
+}
+
+fn match_irreversible_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -214,8 +356,10 @@ pub fn match_irreversible_destructive_label(raw: &str) -> Option<String> {
 /// and Korean equivalents) that monotonically escalate to non-bypassable `Block` inside a
 /// sensitive financial/banking/wallet package even when `strict_block = false` and `confirm_risky = true`.
 pub fn match_financial_action_label(raw: &str) -> Option<String> {
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+    match_any_reading(raw, match_financial_reading).or_else(|| match_risky_label(raw))
+}
+
+fn match_financial_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -243,7 +387,7 @@ pub fn match_financial_action_label(raw: &str) -> Option<String> {
     if let Some(caps) = en_re.captures(trimmed) {
         return caps.get(1).map(|m| m.as_str().to_string());
     }
-    match_risky_label(trimmed)
+    None
 }
 
 /// Risk finding discovered by inspecting the AX container/child scope around a tap target
@@ -253,6 +397,159 @@ pub struct TapRisk {
     pub kind: &'static str,
     pub matched: String,
     pub package: Option<String>,
+    /// Whether the press may pay, order or transfer money. `matched` is only the first risky
+    /// wording there, so a "Send" button may move money too.
+    pub payment: bool,
+}
+
+/// [`TapRisk::kind`] of a press on a screen nobody could look at.
+const SCREEN_UNREADABLE: &str = "screen_unreadable";
+
+impl TapRisk {
+    pub(crate) fn screen_unreadable(reason: String) -> Self {
+        Self {
+            kind: SCREEN_UNREADABLE,
+            matched: reason,
+            package: None,
+            payment: false,
+        }
+    }
+
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.kind == SCREEN_UNREADABLE
+    }
+
+    /// The label to judge the press by. A reason for not reading the screen is not a label, and
+    /// neither is what the screen as a whole is for.
+    pub(crate) fn label(&self) -> Option<&str> {
+        (self.kind != SCREEN_UNREADABLE && self.kind != crate::press_gate::SENSITIVE_SCREEN)
+            .then_some(self.matched.as_str())
+    }
+
+    /// Whether the press lands on a payment, transfer, sign-in or destructive control. A settings
+    /// switch may be flipped back and forth.
+    pub(crate) fn is_control(&self) -> bool {
+        self.label().is_some() && self.kind != "settings_toggle"
+    }
+
+    /// Refusal of an unapproved press, saying what stopped it.
+    pub(crate) fn approval_required(&self, action: &str) -> CoreError {
+        let message = if self.kind == SCREEN_UNREADABLE {
+            format!(
+                "Action '{action}' was not sent: the screen could not be read ({}), so there is no telling what it would press. Read the screen again, or approve the press with --confirm-risky (confirm_risky=true).",
+                self.matched
+            )
+        } else {
+            format!(
+                "Action '{action}' targets risky control ({}: {:?}); pass --confirm-risky (confirm_risky=true) to proceed.",
+                self.kind, self.matched
+            )
+        };
+        CoreError::policy_with_details(
+            "APPROVAL_REQUIRED",
+            message,
+            json!({
+                "risk_kind": self.kind,
+                "matched": self.matched,
+                "package": self.package,
+            }),
+        )
+    }
+}
+
+/// How much of an accessibility dump is about the app rather than the bars around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenContent {
+    /// The app shows text or controls.
+    App,
+    /// Only the system UI does: an open notification shade, or just the status bar.
+    SystemUi {
+        top: i32,
+        bottom: i32,
+    },
+    /// Nothing does, as in a game that draws its own picture.
+    Blank,
+}
+
+fn page_area(nodes: &[AxNode]) -> f64 {
+    let reach = |edge: fn(&AxNode) -> i32| nodes.iter().map(edge).max().unwrap_or(0).max(1);
+    f64::from(reach(|n| n.bounds.x2())) * f64::from(reach(|n| n.bounds.y2()))
+}
+
+/// Whether the node tells what it is: text, an input field, or a button known by its id.
+fn says_something(n: &AxNode, page_area: f64) -> bool {
+    n.password
+        || n.role == "input"
+        || [&n.text, &n.content_desc, &n.label, &n.hint]
+            .into_iter()
+            .any(|s| !s.trim().is_empty())
+        // The surface a game draws on may have an id too.
+        || (n.clickable
+            && !n.resource_id.is_empty()
+            && (n.bounds.area() as f64) < page_area * 0.5)
+}
+
+pub(crate) fn screen_content(nodes: &[AxNode]) -> ScreenContent {
+    let page_area = page_area(nodes);
+    let mut system_ui: Option<(i32, i32)> = None;
+    for n in nodes.iter().filter(|n| says_something(n, page_area)) {
+        if n.package != "com.android.systemui" {
+            return ScreenContent::App;
+        }
+        let (top, bottom) = system_ui.unwrap_or((i32::MAX, i32::MIN));
+        system_ui = Some((top.min(n.bounds.y), bottom.max(n.bounds.y2())));
+    }
+    match system_ui {
+        Some((top, bottom)) => ScreenContent::SystemUi { top, bottom },
+        None => ScreenContent::Blank,
+    }
+}
+
+/// A `WebView`, but not the page elements that WebView debugging adds (`WebView#button`).
+fn is_web_page(node: &AxNode) -> bool {
+    node.class_name.contains("WebView") && !node.class_name.contains('#')
+}
+
+/// Web pages that expose nothing but perhaps their title, each as the range of its nodes.
+fn silent_web_pages(nodes: &[AxNode]) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let page_area = page_area(nodes);
+    let tells = move |n: &AxNode| !is_web_page(n) && says_something(n, page_area);
+    nodes.iter().enumerate().filter(|(_, n)| is_web_page(n)).filter_map(move |(start, web)| {
+        let inner = nodes[start + 1..].iter().take_while(|n| n.depth > web.depth);
+        let end = start + 1 + inner.clone().count();
+        let debugged = nodes[end..]
+            .iter()
+            .filter(|n| n.class_name.contains("WebView#") && node_inside(n, web));
+        (!inner.chain(debugged).any(tells)).then_some(start..end)
+    })
+}
+
+/// Whether the point lies on a web page whose content the app does not expose. A labelled control
+/// that lies over the page answers for itself.
+pub(crate) fn is_on_silent_web_page(nodes: &[AxNode], x: i32, y: i32) -> bool {
+    silent_web_pages(nodes).any(|page| {
+        let web = &nodes[page.start];
+        node_contains_point(web, x, y)
+            && !nodes.iter().enumerate().any(|(i, n)| {
+                !page.contains(&i)
+                    && !is_web_page(n)
+                    && !n.label.trim().is_empty()
+                    && node_contains_point(n, x, y)
+                    && node_inside(n, web)
+                    && n.bounds.area() < web.bounds.area()
+            })
+    })
+}
+
+/// Whether a press without a known landing point (see [`inspect_untargeted_press_risk`]) may land
+/// on such a page.
+pub(crate) fn may_press_silent_web_page(nodes: &[AxNode], by_focus: bool) -> bool {
+    if by_focus && let Some(focused) = nodes.iter().position(|n| n.focused) {
+        return silent_web_pages(nodes).any(|page| page.contains(&focused));
+    }
+    // Apps keep pages of a few pixels for scripts and measurements.
+    let noticeable = page_area(nodes) * 0.02;
+    silent_web_pages(nodes).any(|page| nodes[page.start].bounds.area() as f64 >= noticeable)
 }
 
 const SAFETY_HITBOX_MARGIN_PX: i32 = 12;
@@ -277,12 +574,12 @@ fn node_contains_point_with_margin(node: &AxNode, x: i32, y: i32, margin: i32) -
         && y <= b.y.saturating_add(b.height).saturating_add(margin)
 }
 
-fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
-    if let Some(kw) = match_irreversible_destructive_label(raw) {
-        return Some(kw);
-    }
-    let norm = normalize_for_matching(raw);
-    let trimmed = norm.trim();
+pub(crate) fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
+    match_irreversible_destructive_label(raw)
+        .or_else(|| match_any_reading(raw, match_payment_button_reading))
+}
+
+fn match_payment_button_reading(trimmed: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.chars().count() > HIGH_SEVERITY_LABEL_MAX_CHARS
         || is_safe_label(trimmed)
@@ -292,10 +589,43 @@ fn is_high_severity_payment_or_irreversible(raw: &str) -> Option<String> {
     static PAY_RE: OnceLock<Regex> = OnceLock::new();
     let re = PAY_RE.get_or_init(|| {
         crate::error::static_regex(
-            r"(?i)(?:결제|송금|이체|출금|정기\s?결제|(?:^|[^A-Za-z0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|purchase|buy\s+now|checkout|transfer)(?:$|[^A-Za-z0-9]))",
+            r"(?i)(?:결제|송금|이체|출금|입금하기|충전하기|구매하기|주문하기|바로\s?구매|(?:^|[^\p{L}0-9])(pay(?:\s+now)?|confirm\s+payment|place\s+order|wire\s+money|send\s+money|withdraw|purchase|buy\s+now|checkout|transfer)(?:$|[^\p{L}0-9]))",
         )
     });
-    re.find(trimmed).map(|m| m.as_str().trim().to_string())
+    static OTHER_RE: OnceLock<Regex> = OnceLock::new();
+    let other_re = OTHER_RE
+        .get_or_init(|| other_language_re(|r| matches!(r, Reach::Pay | Reach::PayLabel)));
+    re.find(trimmed)
+        .map(|m| m.as_str().trim())
+        .or_else(|| other_language_word(other_re, trimmed))
+        .map(str::to_string)
+}
+
+/// Whether the wording or the id of the node names a payment, an order or a transfer.
+fn names_payment(node: &AxNode) -> bool {
+    let is_payment =
+        |s: &str| sensitive_keyword(s).is_some_and(|k| k.kind == SensitiveKind::Payment);
+    let texts = [&node.text, &node.content_desc, &node.label];
+    if texts.into_iter().any(|s| {
+        match_any_reading(s, match_payment_button_reading).is_some()
+            || (s.chars().count() <= RISKY_LABEL_MAX_CHARS && is_payment(s))
+    }) {
+        return true;
+    }
+    if node.resource_id.is_empty() || texts.into_iter().any(|s| is_safe_label(s)) {
+        return false;
+    }
+    is_payment(node.resource_id.rsplit('/').next().unwrap_or_default())
+        || split_resource_id_tokens(&node.resource_id)
+            .iter()
+            .any(|token| matches!(token.as_str(), "pay" | "purchase" | "buy" | "transfer"))
+}
+
+/// The first of the risks of one press, which is about a payment if any of them is.
+pub(crate) fn first_risk(mut risks: impl Iterator<Item = TapRisk>) -> Option<TapRisk> {
+    let mut first = risks.next()?;
+    first.payment = first.payment || risks.any(|risk| risk.payment);
+    Some(first)
 }
 
 fn node_inside(child: &AxNode, parent: &AxNode) -> bool {
@@ -311,7 +641,7 @@ fn node_inside(child: &AxNode, parent: &AxNode) -> bool {
         && a.y.saturating_add(a.height) <= b.y.saturating_add(b.height)
 }
 
-fn split_resource_id_tokens(resource_id: &str) -> Vec<String> {
+pub(crate) fn split_resource_id_tokens(resource_id: &str) -> Vec<String> {
     let tail = resource_id.rsplit('/').next().unwrap_or(resource_id);
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -391,13 +721,7 @@ pub fn inspect_tap_risk_with_packages(
     if nodes.is_empty() && target.is_none() {
         return (None, Vec::new());
     }
-    let max_area = nodes
-        .iter()
-        .map(|n| n.bounds.area())
-        .max()
-        .unwrap_or(1)
-        .max(1) as f64;
-    let small_limit = max_area * TAP_SCOPE_MAX_AREA_RATIO;
+    let small_limit = small_control_limit(nodes);
 
     let mut scope: Vec<&AxNode> = Vec::new();
     let mut scope_packages: Vec<String> = Vec::new();
@@ -466,8 +790,14 @@ pub fn inspect_tap_risk_with_packages(
                 .iter()
                 .filter(|k| !k.text.is_empty() || !k.content_desc.is_empty())
                 .count();
-            if text_kid_count <= 2 {
-                for k in kids {
+            // A card with many texts is mostly content, but tapping anywhere on it still
+            // presses the payment button it spells out.
+            for k in kids {
+                let is_button_text = text_kid_count <= 2
+                    || [&k.text, &k.content_desc, &k.label]
+                        .into_iter()
+                        .any(|s| is_high_severity_payment_or_irreversible(s).is_some());
+                if is_button_text {
                     push_pkg(&k.package);
                     if !scope.iter().any(|s| std::ptr::eq(*s, k)) {
                         scope.push(k);
@@ -476,6 +806,19 @@ pub fn inspect_tap_risk_with_packages(
             }
         }
     }
+
+    let is_pressed = |label: &SplitLabel| {
+        label
+            .button
+            .is_some_and(|i| clickable_box.is_some_and(|pressed| std::ptr::eq(pressed, &nodes[i])))
+            || label.pieces.iter().any(|&i| node_contains_point(&nodes[i], x, y))
+    };
+    let presses_payment = |scope: &[&AxNode]| {
+        scope.iter().any(|n| names_payment(n))
+            || split_labels(nodes)
+                .iter()
+                .any(|label| label.keyword.kind == SensitiveKind::Payment && is_pressed(label))
+    };
 
     // 1. Risky label or resource-id token check inside direct scope
     for m in &scope {
@@ -486,6 +829,7 @@ pub fn inspect_tap_risk_with_packages(
                         kind: "risky_label",
                         matched: kw,
                         package: (!m.package.is_empty()).then(|| m.package.clone()),
+                        payment: presses_payment(&scope),
                     }),
                     scope_packages,
                 );
@@ -503,20 +847,30 @@ pub fn inspect_tap_risk_with_packages(
         }
         if !m.resource_id.is_empty() {
             let tokens = split_resource_id_tokens(&m.resource_id);
+            let id_name = m.resource_id.rsplit('/').next().unwrap_or_default();
             if let Some(tok) = tokens
                 .iter()
-                .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(&t.as_str()))
+                .map(String::as_str)
+                .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(t))
+                .or_else(|| sensitive_keyword(id_name).map(|keyword| keyword.name))
             {
                 return (
                     Some(TapRisk {
                         kind: "risky_resource_id",
                         matched: format!("id:{tok}"),
                         package: (!m.package.is_empty()).then(|| m.package.clone()),
+                        payment: presses_payment(&scope),
                     }),
                     scope_packages,
                 );
             }
         }
+    }
+
+    let split = split_labels(nodes);
+    let pressed = split.iter().filter(|label| is_pressed(label));
+    if let Some(risk) = first_risk(pressed.map(|label| split_label_risk(nodes, label))) {
+        return (Some(risk), scope_packages);
     }
 
     // 1b. 12px safety hitbox margin around Payment / Irreversible buttons
@@ -533,6 +887,7 @@ pub fn inspect_tap_risk_with_packages(
                             kind: "risky_label",
                             matched: kw,
                             package: (!n.package.is_empty()).then(|| n.package.clone()),
+                            payment: names_payment(n),
                         }),
                         scope_packages,
                     );
@@ -566,6 +921,7 @@ pub fn inspect_tap_risk_with_packages(
                     kind: "settings_toggle",
                     matched,
                     package: (!m.package.is_empty()).then(|| m.package.clone()),
+                    payment: false,
                 }),
                 scope_packages,
             );
@@ -584,6 +940,236 @@ pub fn inspect_tap_risk(
     target: Option<&AxNode>,
 ) -> Option<TapRisk> {
     inspect_tap_risk_with_packages(nodes, x, y, target).0
+}
+
+/// Inspect a press whose landing point the caller does not control: a mouse button at the current
+/// pointer position, or ENTER / SPACE / D-pad center on whatever holds the focus.
+///
+/// With `by_focus`, a small focused control answers for itself. Otherwise any payment, transfer,
+/// authentication or irreversible control on screen could be the one pressed.
+pub fn inspect_untargeted_press_risk(nodes: &[AxNode], by_focus: bool) -> Option<TapRisk> {
+    if by_focus && let Some(focused) = nodes.iter().find(|n| n.focused) {
+        if (focused.bounds.area() as f64) < small_control_limit(nodes) {
+            let (x, y) = focused.center();
+            return inspect_tap_risk_with_packages(nodes, x, y, Some(focused)).0;
+        }
+    }
+    let split = std::iter::once_with(|| split_labels(nodes)).flatten();
+    first_risk(
+        nodes
+            .iter()
+            .filter_map(sensitive_node_risk)
+            .chain(split.map(|label| split_label_risk(nodes, &label))),
+    )
+}
+
+/// Payment, transfer and authentication words that several nodes spell together.
+pub(crate) fn split_labels(nodes: &[AxNode]) -> Vec<SplitLabel> {
+    let pieces: Vec<TextPiece<'_>> = nodes
+        .iter()
+        .map(|n| TextPiece {
+            depth: n.depth,
+            clickable: n.clickable,
+            text: [&n.text, &n.content_desc]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .map_or("", String::as_str),
+            bounds: (n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height),
+        })
+        .collect();
+    find_split_labels(&pieces)
+}
+
+fn split_label_risk(nodes: &[AxNode], label: &SplitLabel) -> TapRisk {
+    TapRisk {
+        kind: "risky_label",
+        matched: label.keyword.name.to_string(),
+        package: label
+            .pieces
+            .iter()
+            .map(|&i| nodes[i].package.clone())
+            .find(|package| !package.is_empty()),
+        payment: label.keyword.kind == SensitiveKind::Payment,
+    }
+}
+
+/// Whether the node is a text input or search field rather than a pressable control.
+pub(crate) fn is_text_input_node(node: &AxNode) -> bool {
+    let class = node.class_name.to_ascii_lowercase();
+    // A node only masked as a password one stays what it was: a blanked button is a button.
+    (node.password && node.state_desc != MASKED_STATE)
+        || node.role == "input"
+        || class.contains("edittext")
+        || class.contains("textinput")
+        || class.contains("autocompletetextview")
+}
+
+/// Whether pressing at this node presses a button-like control rather than a field or blank area.
+pub(crate) fn is_button_like_node(node: &AxNode) -> bool {
+    if is_text_input_node(node) {
+        return false;
+    }
+    let class = node.class_name.to_ascii_lowercase();
+    node.clickable
+        || class.contains("button")
+        || matches!(
+            node.role.as_str(),
+            "button" | "tab" | "switch" | "checkbox" | "radio" | "link"
+        )
+}
+
+/// Payment, transfer or authentication wording in a control's resource-id.
+fn risky_resource_id(node: &AxNode) -> Option<String> {
+    if node.resource_id.is_empty() {
+        return None;
+    }
+    let tokens = split_resource_id_tokens(&node.resource_id);
+    let id_name = node.resource_id.rsplit('/').next().unwrap_or_default();
+    tokens
+        .iter()
+        .map(String::as_str)
+        .find(|t| RISKY_RESOURCE_ID_TOKENS.contains(t))
+        .or_else(|| sensitive_keyword(id_name).map(|keyword| keyword.name))
+        .map(|tok| format!("id:{tok}"))
+}
+
+/// Payment, transfer, authentication or irreversible wording on the node itself.
+fn sensitive_node_risk(node: &AxNode) -> Option<TapRisk> {
+    let texts = [&node.text, &node.content_desc, &node.label];
+    let matched = texts
+        .iter()
+        .copied()
+        .find_map(|s| {
+            let short = s.chars().count() <= RISKY_LABEL_MAX_CHARS;
+            is_high_severity_payment_or_irreversible(s).or_else(|| {
+                short
+                    .then(|| sensitive_keyword(s))
+                    .flatten()
+                    .map(|keyword| keyword.name.to_string())
+            })
+        })
+        .or_else(|| risky_resource_id(node))?;
+    Some(TapRisk {
+        kind: "risky_label",
+        matched,
+        package: (!node.package.is_empty()).then(|| node.package.clone()),
+        payment: names_payment(node),
+    })
+}
+
+/// Whether the screen shows a payment, a transfer or authentication, so that pressing the same
+/// thing over and over may cost money or try a secret.
+pub(crate) fn is_sensitive_screen(nodes: &[AxNode]) -> bool {
+    crate::press_gate::is_sensitive_screen(nodes)
+        || inspect_untargeted_press_risk(nodes, false).is_some()
+}
+
+/// Bounds of the button at the point. A finger that stays on them presses it.
+pub(crate) fn pressed_control(
+    nodes: &[AxNode],
+    (x, y): (i32, i32),
+    screen: ScreenGeometry,
+) -> Option<AxBounds> {
+    // A clickable page or map is not a button.
+    let limit = f64::from(screen.width) * f64::from(screen.height) * TAP_SCOPE_MAX_AREA_RATIO;
+    nodes
+        .iter()
+        .filter(|n| n.clickable && node_contains_point(n, x, y) && (n.bounds.area() as f64) < limit)
+        .map(|n| n.bounds)
+        .min_by_key(AxBounds::area)
+}
+
+/// Bounds of what a key press without a target lands on.
+pub(crate) fn focused_control(nodes: &[AxNode]) -> Option<AxBounds> {
+    nodes.iter().find(|n| n.focused).map(|n| n.bounds)
+}
+
+/// Whether the node tells the user to slide it (`밀어서 결제`, `Slide to pay`).
+fn asks_to_slide(node: &AxNode) -> bool {
+    [&node.text, &node.content_desc, &node.label].into_iter().any(|s| {
+        let folded = fold_confusables(s);
+        ["밀어", "슬라이드", "스와이프", "slide", "swipe"]
+            .iter()
+            .any(|word| folded.contains(word))
+    })
+}
+
+/// Wording of the control a finger is put down on. The knob of a slider has no text of its own; the
+/// track it lies on, or a text drawn over that track, has it. Texts that belong to a separate
+/// button nearby do not count.
+fn control_wording_at(
+    nodes: &[AxNode],
+    (x, y): (i32, i32),
+) -> impl Iterator<Item = (&AxNode, TapRisk)> {
+    let small_limit = small_control_limit(nodes);
+    let under_finger: Vec<&AxNode> = nodes
+        .iter()
+        .filter(|n| node_contains_point(n, x, y) && (n.bounds.area() as f64) < small_limit)
+        .collect();
+    nodes.iter().filter_map(move |n| {
+        let on_control = node_contains_point(n, x, y)
+            || nodes.iter().all(|other| {
+                !other.clickable || node_contains_point(other, x, y) || !node_inside(n, other)
+            });
+        let in_reach = on_control && under_finger.iter().any(|control| node_inside(n, control));
+        in_reach.then(|| sensitive_node_risk(n)).flatten().map(|risk| (n, risk))
+    })
+}
+
+/// Risk of putting a finger down at `from` and lifting it at `to`: pressing one button, or sliding
+/// a payment, transfer or sign-in control. Scrolling a page up or down stays free wherever it
+/// starts, unless the control there asks to be slid or is tall enough to hold the whole gesture.
+pub fn inspect_slide_risk(
+    nodes: &[AxNode],
+    from: (i32, i32),
+    to: (i32, i32),
+    sideways: bool,
+) -> Option<TapRisk> {
+    if sideways
+        && inspect_tap_risk_with_packages(nodes, to.0, to.1, None).0.is_some()
+        && let (Some(risk), _) = inspect_tap_risk_with_packages(nodes, from.0, from.1, None)
+    {
+        return Some(risk);
+    }
+    let stays_on = |n: &AxNode| {
+        n.clickable && node_contains_point(n, from.0, from.1) && node_contains_point(n, to.0, to.1)
+    };
+    let wording = control_wording_at(nodes, from)
+        .filter(|(n, _)| sideways || asks_to_slide(n) || stays_on(n));
+    if let Some(risk) = first_risk(wording.map(|(_, risk)| risk)) {
+        return Some(risk);
+    }
+    if !sideways {
+        return None;
+    }
+    // The track may be missing from the dump. Its text still lies across the finger's path.
+    const SAMPLES: i32 = 32;
+    let on_path = |n: &AxNode| {
+        (0..=SAMPLES).any(|i| {
+            let at = |a: i32, b: i32| {
+                (i64::from(a) + (i64::from(b) - i64::from(a)) * i64::from(i) / i64::from(SAMPLES))
+                    as i32
+            };
+            node_contains_point(n, at(from.0, to.0), at(from.1, to.1))
+        })
+    };
+    first_risk(
+        nodes
+            .iter()
+            .filter(|n| asks_to_slide(n) && on_path(n))
+            .filter_map(sensitive_node_risk),
+    )
+}
+
+/// Risk of a finger going down where a slide may begin, before it is known where it goes.
+pub fn inspect_slide_start(nodes: &[AxNode], point: (i32, i32)) -> Option<TapRisk> {
+    let wording = control_wording_at(nodes, point).filter(|(n, _)| asks_to_slide(n));
+    first_risk(wording.map(|(_, risk)| risk))
+}
+
+/// Risk of moving a slider whose centre is at `point`.
+pub fn inspect_slider_risk(nodes: &[AxNode], point: (i32, i32)) -> Option<TapRisk> {
+    first_risk(control_wording_at(nodes, point).map(|(_, risk)| risk))
 }
 
 const READ_ONLY_ACTIONS: &[&str] = &[
@@ -1941,11 +2527,17 @@ fn redact_audit_value(val: &Value) -> Value {
                         | "code"
                         | "args"
                 ) {
-                    let len = v
-                        .as_str()
-                        .map(|s| s.chars().count())
-                        .unwrap_or_else(|| v.to_string().chars().count());
-                    out.insert(format!("{k}_len"), Value::Number(len.into()));
+                    // Of typed text not even the length is kept.
+                    if !matches!(
+                        lower.as_str(),
+                        "text" | "password" | "pin" | "otp" | "secret"
+                    ) {
+                        let len = v
+                            .as_str()
+                            .map(|s| s.chars().count())
+                            .unwrap_or_else(|| v.to_string().chars().count());
+                        out.insert(format!("{k}_len"), Value::Number(len.into()));
+                    }
                     out.insert(k.clone(), Value::String("<REDACTED>".into()));
                 } else if lower == "labels" {
                     let count = v.as_array().map(|a| a.len()).unwrap_or(0);

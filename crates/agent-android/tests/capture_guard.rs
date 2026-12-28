@@ -166,6 +166,14 @@ mod with_daemon {
             assert_eq!(code, 0, "{payload}");
             assert_eq!(is_active(), false);
         }
+        // D9: a read-only program may still stop the log capture of a daemon that has control.
+        let (code, payload) = run(cli(tmp.path(), &["--allow-control", "logcat", "start"]));
+        assert_eq!(code, 0, "{payload}");
+        let (code, payload) = run(cli(tmp.path(), &["logcat", "stop"]));
+        assert_eq!(code, 0, "read-only logcat stop: {payload}");
+        let (code, payload) = run(cli(tmp.path(), &["logcat", "status"]));
+        assert_eq!(code, 0, "{payload}");
+        assert_eq!(payload["running"], false, "{payload}");
 
         // A crashed daemon leaves its socket behind; start still has to be refused.
         daemon.0.kill().unwrap();

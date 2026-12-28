@@ -587,19 +587,13 @@ impl SelectorQuery {
                 }
                 if let Some(a) = above_anchor {
                     let (_, ay) = a.center();
-                    if std::ptr::eq(*n, a)
-                        || ny >= ay
-                        || n.bounds.y + n.bounds.height > a.bounds.y + a.bounds.height
-                    {
+                    if std::ptr::eq(*n, a) || ny >= ay || n.bounds.y2() > a.bounds.y2() {
                         return false;
                     }
                 }
                 if let Some(a) = left_anchor {
                     let (ax, _) = a.center();
-                    if std::ptr::eq(*n, a)
-                        || nx >= ax
-                        || n.bounds.x + n.bounds.width > a.bounds.x + a.bounds.width
-                    {
+                    if std::ptr::eq(*n, a) || nx >= ax || n.bounds.x2() > a.bounds.x2() {
                         return false;
                     }
                 }
@@ -622,9 +616,9 @@ impl SelectorQuery {
             let (ax, ay) = anchor.center();
             matched.sort_by_key(|n| {
                 let (nx, ny) = n.center();
-                let dx = i64::from(nx - ax);
-                let dy = i64::from(ny - ay);
-                dx * dx + dy * dy
+                let dx = i64::from(nx).abs_diff(i64::from(ax));
+                let dy = i64::from(ny).abs_diff(i64::from(ay));
+                (dx * dx).saturating_add(dy * dy)
             });
         }
 
@@ -840,6 +834,28 @@ mod tests {
         assert_eq!(q.find_matches(std::slice::from_ref(&n)).len(), 1);
         let q_re = SelectorQuery::parse_str(r#"id=/wifi_switch$/"#).unwrap();
         assert_eq!(q_re.find_matches(&[n]).len(), 1);
+    }
+
+    #[test]
+    fn spatial_anchors_survive_extreme_bounds() {
+        let node = |label: &str, bounds| AxNode {
+            label: label.into(),
+            bounds,
+            ..Default::default()
+        };
+        let edge = i32::MAX - 10;
+        let nodes = [
+            node("anchor", AxBounds::new(edge, edge, 100, 100)),
+            node("target", AxBounds::new(i32::MIN, i32::MIN, 100, 100)),
+        ];
+        for query in [
+            "label=target above=anchor",
+            "label=target left_of=anchor",
+            "label=anchor below=target",
+        ] {
+            let q = SelectorQuery::parse_str(query).unwrap();
+            assert_eq!(q.find_matches(&nodes).len(), 1, "{query}");
+        }
     }
 
     #[test]

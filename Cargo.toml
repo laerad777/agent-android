@@ -21,6 +21,10 @@ agent-android-vision = { path = "crates/agent-android-vision", version = "0.9.6"
 agent-android-core = { path = "crates/agent-android-core", version = "0.9.6" }
 agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.9.6" }
 android-ilux-cutover = { path = "crates/android-ilux-cutover", version = "0.1.0" }
+android-core-platform = { path = "crates/android-core-platform", version = "0.1.0" }
+android-execution-kernel = { path = "crates/android-execution-kernel", version = "0.1.0" }
+agent-android-screen-diff = { path = "crates/agent-android-screen-diff", version = "0.1.0" }
+agent-android-adb-mux = { path = "crates/agent-android-adb-mux", version = "0.1.0" }
 
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive", "env"] }

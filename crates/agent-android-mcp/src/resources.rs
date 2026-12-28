@@ -24,6 +24,12 @@ use serde::{Deserialize, Serialize};
 /// Canonical MCP Apps resource URI for the live Android screen mirror card.
 pub const LIVE_MIRROR_RESOURCE_URI: &str = "ui://agent-android/live-mirror";
 
+/// Canonical MCP resource URI for the ADB multiplexer status snapshot.
+pub const MUX_STATUS_RESOURCE_URI: &str = "agent-android://mux/status";
+
+/// Canonical MCP resource URI for the redacted bounded safety audit ring.
+pub const SAFETY_AUDIT_RESOURCE_URI: &str = "agent-android://safety/audit-ring";
+
 /// MCP Apps HTML resource MIME type (`text/html;profile=mcp-app`).
 pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
@@ -62,13 +68,29 @@ pub struct McpResourceContent {
 
 /// Return the static catalog of MCP resources exposed by `agent-android-mcp`.
 pub fn list_mcp_resources() -> Vec<McpResourceDefinition> {
-    vec![McpResourceDefinition {
-        uri: LIVE_MIRROR_RESOURCE_URI.to_string(),
-        name: "Android Live Mirror".to_string(),
-        description: "Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease."
-            .to_string(),
-        mime_type: MCP_APP_MIME_TYPE.to_string(),
-    }]
+    vec![
+        McpResourceDefinition {
+            uri: LIVE_MIRROR_RESOURCE_URI.to_string(),
+            name: "Android Live Mirror".to_string(),
+            description: "Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease."
+                .to_string(),
+            mime_type: MCP_APP_MIME_TYPE.to_string(),
+        },
+        McpResourceDefinition {
+            uri: MUX_STATUS_RESOURCE_URI.to_string(),
+            name: "ADB Mux Status".to_string(),
+            description: "Read-only ADB multiplexer lease authority, TTL, and breaker status snapshot."
+                .to_string(),
+            mime_type: "application/json".to_string(),
+        },
+        McpResourceDefinition {
+            uri: SAFETY_AUDIT_RESOURCE_URI.to_string(),
+            name: "Safety Audit Ring".to_string(),
+            description: "Bounded, monotonic, PII-redacted MCP safety audit ring buffer."
+                .to_string(),
+            mime_type: "application/json".to_string(),
+        },
+    ]
 }
 
 /// Return the static catalog of MCP resource templates exposed by `agent-android-mcp`.
@@ -556,7 +578,7 @@ mod tests {
         assert_eq!(DEFAULT_FRAME_LEASE_SECS, 5);
 
         let resources = list_mcp_resources();
-        assert_eq!(resources.len(), 1);
+        assert_eq!(resources.len(), 3);
         let res = &resources[0];
         assert_eq!(res.uri, LIVE_MIRROR_RESOURCE_URI);
         assert_eq!(res.mime_type, MCP_APP_MIME_TYPE);

@@ -1234,7 +1234,7 @@ pub fn pid_liveness(pid: u32) -> PidLiveness {
         if Path::new(&format!("/proc/{pid}")).exists() {
             return PidLiveness::Alive;
         }
-        return PidLiveness::Dead;
+        PidLiveness::Dead
     }
     #[cfg(not(target_os = "linux"))]
     {

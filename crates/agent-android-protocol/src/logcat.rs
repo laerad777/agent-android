@@ -286,6 +286,10 @@ impl LogcatCapture {
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Another device's lines must not be read as this one's. Cursors keep counting.
+            if st.serial.as_deref() != Some(serial) {
+                st.entries.clear();
+            }
             st.running = true;
             st.serial = Some(serial.to_string());
             st.max_entries = max_entries.clamp(100, 50_000);
@@ -462,6 +466,8 @@ impl LogcatCapture {
     pub async fn stop(&self) -> serde_json::Value {
         if let Some((child, handle)) = self.child.lock().await.take() {
             handle.abort();
+            // Until the reader is gone it can still add a line.
+            let _ = handle.await;
             if let Some(mut child) = child {
                 let _ = child.kill().await;
             }
