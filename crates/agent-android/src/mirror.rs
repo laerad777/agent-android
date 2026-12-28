@@ -1141,7 +1141,7 @@ async fn route(req: &Request, shared: &Shared) -> Response {
             }
         }
         ("/api/approvals", "GET") => {
-            let pending = shared.approval_broker.list_pending();
+            let pending = shared.approval_broker.list_pending_for_operator();
             Response::json(
                 200,
                 json!({
@@ -4096,6 +4096,11 @@ mod tests {
             false,
         );
 
+        broker.remember_screen(&card1.card_id, &[
+            "받는 분 김민수".into(), "50,000원".into(), "계좌 110-123-456789".into(),
+            "인증번호".into(), "735192".into(),
+        ]);
+
         // 1. Unauthenticated -> 401
         let unauth_list = raw_request(&h, "GET", "/api/approvals", &[]).await;
         assert_eq!(unauth_list.status, 401);
@@ -4130,6 +4135,10 @@ mod tests {
         assert_eq!(list_json["ok"], true);
         let pending = list_json["pending"].as_array().unwrap();
         assert_eq!(pending.len(), 2);
+        let transfer = pending.iter().find(|c| c["card_id"] == card1.card_id).unwrap();
+        let summary = transfer["summary"].as_str().unwrap();
+        assert!(summary.contains("받는 분 김민수") && summary.contains("50,000원") && summary.contains("6789"));
+        assert!(!summary.contains("735192") && !summary.contains("110-123-456789"));
 
         // 4. POST /api/approvals/decide (approve & deny, or 403 OPERATOR_ONLY under agent lineage)
         let approve_body = json!({

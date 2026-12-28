@@ -2646,6 +2646,15 @@ impl ApprovalBroker {
     }
 
     pub fn list_pending_at(&self, now_ms: u64) -> Vec<ApprovalCard> {
+        self.list_pending_inner(now_ms, false)
+    }
+
+    /// For the local operator CLI and authenticated mirror only, not daemon or MCP listings.
+    pub fn list_pending_for_operator(&self) -> Vec<ApprovalCard> {
+        self.list_pending_inner(now_epoch_ms(), true)
+    }
+
+    fn list_pending_inner(&self, now_ms: u64, operator: bool) -> Vec<ApprovalCard> {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
@@ -2666,6 +2675,23 @@ impl ApprovalBroker {
         }
         if dirty {
             let _ = self.persist_to_disk_locked(&st);
+        }
+        if operator {
+            for card in &mut pending {
+                if let Some(lines) = st.shown_screens.get(&card.screen_digest) {
+                    let safe = masked_screen(lines);
+                    let mut details = Vec::new();
+                    for field in safe.iter().flat_map(|line| visible_fields(drop_comparison_tag(line))).map(str::trim) {
+                        if (is_transfer_detail(field) || is_masked_account(field)) && !details.contains(&field) {
+                            details.push(field);
+                        }
+                    }
+                    if !details.is_empty() {
+                        card.summary.push_str(" — ");
+                        card.summary.push_str(&details.join(" · "));
+                    }
+                }
+            }
         }
         pending.sort_by_key(|c| c.created_at_ms);
         pending
@@ -2773,7 +2799,7 @@ fn assigned_credential(text: &str) -> Option<&str> {
 
 fn password_label(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "password" | "new password" | "password field" | "비밀번호" | "비밀 번호")
+    matches!(lower.as_str(), "password" | "new password" | "password field" | "비밀번호" | "비밀 번호" | "비밀번호 입력" | "비밀 번호 입력")
 }
 
 fn standalone_code(text: &str) -> bool {
@@ -2799,6 +2825,9 @@ fn decimal_matches(text: &str) -> regex::Matches<'static, '_> {
 /// a label and neighbouring digit boxes are handled together, including non-editable boxes.
 pub fn masked_screen(lines: &[String]) -> Vec<String> {
     let code_screen = screen_has_code_cue(lines);
+    let transfer_screen = lines.iter().any(|line| {
+        visible_fields(drop_comparison_tag(line)).any(is_recipient_name)
+    });
     let mut password_value_next = false;
     // Numeric-only nodes can be a split field even with a label between boxes.
     // Do not classify counts with descriptive words as digit boxes.
@@ -2835,9 +2864,9 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
                         return "****".to_string();
                     }
                     if matches!(i, 0 | 1 | 4) {
-                        let masked = mask_approval_text_inner(text, code_screen, digit_box);
+                        let masked = mask_approval_text_inner(text, code_screen, digit_box, transfer_screen && !password_value);
                         if password_value && masked == text && !text.trim().is_empty()
-                            && !is_explicit_quantity(text)
+                            && !is_explicit_quantity(text) && !is_transfer_detail(text)
                         {
                             "****".to_string()
                         } else {
@@ -2853,6 +2882,30 @@ pub fn masked_screen(lines: &[String]) -> Vec<String> {
             safe
         })
         .collect()
+}
+
+/// A narrowly structured recipient field is deliberately readable by the operator.
+fn is_recipient_name(text: &str) -> bool {
+    static RECIPIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:받는\s*(?:분|사람)|수취인)\s*[:：]?\s+[가-힣]{2,5}$").unwrap()
+    });
+    RECIPIENT.is_match(text.trim())
+}
+
+/// Unambiguous transfer fields are not the loose password value after a standalone label.
+fn is_transfer_detail(text: &str) -> bool {
+    static AMOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[₩$€¥£]\s*[0-9][0-9,.]*|[0-9][0-9,.]*\s*원)$").unwrap()
+    });
+    is_recipient_name(text) || AMOUNT.is_match(text.trim())
+}
+
+/// Preserve the account suffix on remasking; never expose any other digits of an account.
+fn is_masked_account(text: &str) -> bool {
+    static ACCOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:계좌(?:\s*번호)?\s*[:：]?\s+)?\*{3}-\*{3}-\*{2}[0-9]{4}$").unwrap()
+    });
+    ACCOUNT.is_match(text.trim())
 }
 
 fn is_explicit_quantity(text: &str) -> bool {
@@ -2879,10 +2932,10 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
     let trimmed = text.trim();
     let digits = decimal_count(trimmed);
     let possible_box = code_screen && digits != 0 && trimmed.chars().count() == digits;
-    mask_approval_text_inner(text, code_screen, possible_box)
+    mask_approval_text_inner(text, code_screen, possible_box, false)
 }
 
-fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool) -> String {
+fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool, transfer_screen: bool) -> String {
     if let Some(value) = assigned_credential(text) {
         return format!("{}****", &text[..text.len() - value.len()]);
     }
@@ -2913,6 +2966,21 @@ fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool) -> S
     });
     let groups: Vec<_> = GROUPED.find_iter(text).collect();
     let code_screen = code_screen || has_code_cue(text);
+    // These structured fields are for the operator, not the AX observation PII filter.
+    if is_recipient_name(text) {
+        return text.to_string();
+    }
+    if is_masked_account(text) {
+        return text.to_string();
+    }
+    static ACCOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:(계좌(?:\s*번호)?\s*[:：]?\s+))?[0-9]{3}-[0-9]{3}-[0-9]{2}([0-9]{4})$").unwrap()
+    });
+    if let Some(parts) = ACCOUNT.captures(text.trim())
+        && (parts.get(1).is_some() || transfer_screen)
+    {
+        return format!("{}***-***-**{}", parts.get(1).map_or("", |m| m.as_str()), &parts[2]);
+    }
     let masked = NUMBER.replace_all(text, |found: &regex::Captures<'_>| {
         let found = found.get(0).unwrap();
         let number = found.as_str();

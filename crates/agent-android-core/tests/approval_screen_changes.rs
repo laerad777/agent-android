@@ -610,6 +610,24 @@ async fn codes_never_reach_refusals_cards_or_disk_but_amounts_and_dates_do() {
     }
 }
 
+#[tokio::test]
+async fn transfer_details_are_visible_beside_password_and_otp_fields() {
+    for cue in ["비밀번호 입력", "인증번호"] {
+        for account in ["계좌 110-123-456789", "110-123-456789"] {
+            let device = Device::new();
+            device.show(&screen(&(
+                text(cue, 100) + &text("735192", 180) + &text(account, 400) + &text("50,000원", 600)
+            )));
+            let card = device.ask(&json!({"action": "tap", "x": 540, "y": 950})).await;
+            let broker = device.client.approval_broker();
+            let shown = broker.list_pending_for_operator().into_iter().find(|c| c.card_id == card).unwrap().summary;
+            assert!(shown.contains("6789") && shown.contains("받는 분 김민수") && shown.contains("50,000원"), "{shown}");
+            assert!(!shown.contains("735192") && !shown.contains("110-123-456789"));
+            assert!(!broker.get_card(&card).unwrap().summary.contains("김민수"));
+        }
+    }
+}
+
 #[test]
 fn loading_legacy_whole_screen_removes_it_and_keeps_human_readable_values() {
     let dir = TempDir::new().unwrap();

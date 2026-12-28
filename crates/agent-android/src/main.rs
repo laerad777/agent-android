@@ -4615,7 +4615,7 @@ async fn dispatch_command(
             let broker = client.approval_broker();
             match action.trim().to_ascii_lowercase().as_str() {
                 "list" | "" => {
-                    let pending = broker.list_pending();
+                    let pending = broker.list_pending_for_operator();
                     Ok(json!({
                         "ok": true,
                         "outcome": "done",
