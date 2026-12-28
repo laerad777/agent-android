@@ -1208,6 +1208,15 @@ pub trait AndroidBackend: Send + Sync {
         display_id: Option<u32>,
         timeout: Option<Duration>,
     ) -> CoreResult<ScreenCapture>;
+    /// A current display capture, not the last cached video frame. Nothing is returned to the agent.
+    async fn capture_approval_screen(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenCapture> {
+        self.capture_screen(serial, true, display_id, Some(Duration::from_secs(5))).await
+    }
+
     async fn capture_screen_with_options(
         &self,
         serial: Option<&str>,
@@ -4489,6 +4498,53 @@ impl AndroidBackend for AdbBackend {
             .await?;
         cover_secret_fields(self, &self.typed_secrets, capture, serial, display_id).await
     }
+
+    async fn capture_approval_screen(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenCapture> {
+        // A direct memory-only PNG: no potentially stale/lossy video, no on-device temp file.
+        let target = self.resolve_serial(serial).await?;
+        let timeout = Duration::from_secs(5);
+        let secure = self.get_flag_secure_state(Some(&target)).await?;
+        let geometry = self.get_verified_geometry(Some(&target), display_id).await?;
+        let mut png_bytes = Vec::new();
+        if !secure.flag_secure && !secure.capture_blocked {
+            if let Some(id) = display_id.filter(|&id| id != 0) {
+                if let Some(helper) = self.helper_for(&target).await
+                    && let Ok(reply) = helper.vdisplay_capture(id, timeout).await
+                    && let Some(png) = reply.get("png_base64").and_then(Value::as_str)
+                    && let Ok(decoded) = B64.decode(png)
+                {
+                    png_bytes = decoded;
+                } else {
+                    let sf_id = self.adb.screencap_display_id(&target, Some(id)).await
+                        .unwrap_or_else(|| id.to_string());
+                    png_bytes = self.adb.exec_out(&target, &["screencap", "-d", &sf_id, "-p"], timeout).await?;
+                }
+            } else {
+                png_bytes = self.adb.exec_out(&target, &["screencap", "-p"], timeout).await?;
+            }
+            match complete_png(&png_bytes)? {
+                Some(png) if png.len() == png_bytes.len() => {}
+                Some(png) => png_bytes = png.to_vec(),
+                None => png_bytes.clear(),
+            }
+        }
+        Ok(ScreenCapture {
+            png_bytes,
+            width: geometry.width,
+            height: geometry.height,
+            capture_format: "approval_png".into(),
+            geometry,
+            flag_secure: secure.flag_secure,
+            capture_blocked: secure.capture_blocked,
+            foreground_package: None,
+            secure_windows: Vec::new(),
+        })
+    }
+
     async fn capture_screen_fast(
         &self,
         serial: Option<&str>,
@@ -7232,11 +7288,15 @@ pub struct MockState {
     pub vdisplay_geometries: HashMap<u32, ScreenGeometry>,
     /// Fail the next geometry request for this secondary display, then use its normal geometry.
     pub mock_geometry_fail_once: Option<u32>,
+    pub mock_approval_geometry_missing: bool,
     pub settings: HashMap<(String, String), String>,
     pub typed_text: String,
     pub toasts: Vec<String>,
     pub custom_ax_xml: Option<String>,
     pub mock_png_override: Option<Vec<u8>>,
+    /// Frames returned by successive approval captures. The last frame stays.
+    pub next_approval_png: VecDeque<Vec<u8>>,
+    pub approval_capture_count: usize,
     pub action_log: Vec<Value>,
     pub mock_content_rows: HashMap<String, Vec<String>>,
     pub mock_device_files: HashMap<String, Vec<u8>>,
@@ -7288,11 +7348,14 @@ impl Default for MockState {
             geometry: ScreenGeometry::new(1080, 2400, 420, 0),
             vdisplay_geometries: HashMap::new(),
             mock_geometry_fail_once: None,
+            mock_approval_geometry_missing: false,
             settings,
             typed_text: String::new(),
             toasts: Vec::new(),
             custom_ax_xml: None,
             mock_png_override: None,
+            next_approval_png: VecDeque::new(),
+            approval_capture_count: 0,
             action_log: Vec::new(),
             mock_content_rows: HashMap::new(),
             mock_device_files: HashMap::new(),
@@ -7415,6 +7478,17 @@ impl AndroidBackend for MockAndroidBackend {
             }
         }
         Ok(st.geometry)
+    }
+
+    async fn get_verified_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).mock_approval_geometry_missing {
+            return Err(CoreError::coded("GEOMETRY_UNAVAILABLE", "Mock geometry unavailable"));
+        }
+        self.get_geometry(serial, display_id).await
     }
 
     async fn get_foreground_state(&self, _serial: Option<&str>) -> CoreResult<ForegroundState> {
@@ -7568,6 +7642,46 @@ impl AndroidBackend for MockAndroidBackend {
                     .unwrap_or(true)
             })
             .collect())
+    }
+
+    async fn capture_approval_screen(
+        &self,
+        _serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenCapture> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.approval_capture_count += 1;
+        if let Some(next) = st.next_approval_png.pop_front() {
+            st.mock_png_override = Some(next);
+        }
+        let g = display_id.and_then(|id| st.vdisplay_geometries.get(&id).copied()).unwrap_or(st.geometry);
+        // Small uniform PNG for synthetic screens without an explicit picture. Its aspect
+        // ratio still follows the capture display and its pixels stand in for the AX fixture.
+        let png_bytes = if st.flag_secure {
+            Vec::new()
+        } else if let Some(png) = &st.mock_png_override {
+            png.clone()
+        } else {
+            let width = g.width.min(120);
+            let height = (u64::from(g.height) * u64::from(width) / u64::from(g.width.max(1))).max(1) as u32;
+            let img = RgbaImage::from_pixel(width, height, Rgba([248, 249, 252, 255]));
+            let mut png = Vec::new();
+            DynamicImage::ImageRgba8(img)
+                .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+                .map_err(|_| CoreError::coded("PNG_ENCODE_ERROR", "Could not encode mock picture."))?;
+            png
+        };
+        Ok(ScreenCapture {
+            png_bytes,
+            width: g.width,
+            height: g.height,
+            capture_format: "mock_approval_png".into(),
+            geometry: g,
+            flag_secure: st.flag_secure,
+            capture_blocked: st.flag_secure,
+            foreground_package: Some(st.foreground_package.clone()),
+            secure_windows: Vec::new(),
+        })
     }
 
     async fn capture_screen(

@@ -504,6 +504,7 @@ async fn an_unreadable_screen_is_bound_to_its_picture_or_refused() {
     assert_eq!(got["error"], "APPROVAL_RECEIPT_BINDING_MISMATCH", "{got}");
     assert_eq!(device.presses(), 0);
     assert!(got["details"]["card_id"].is_null());
+    tokio::time::sleep(Duration::from_millis(55)).await;
     assert_ne!(device.ask(&value).await, receipt.card_id);
     // Another activity of the same app: asks again.
     let device = Device::new();

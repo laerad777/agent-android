@@ -997,7 +997,8 @@ fn finalize_dump(
             vis && (!node.label.is_empty()
                 || !node.resource_id.is_empty()
                 || is_inter
-                || node.class_name.contains("WebView"))
+                || node.class_name.contains("WebView")
+                || node.class_name == "android.widget.ProgressBar")
         } else {
             true
         };

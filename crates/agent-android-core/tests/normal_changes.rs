@@ -1,5 +1,5 @@
 //! Normal changes between an approval and a press, in the categories of the integration review:
-//! 159 generated pairs. Before D10, 60 were asked again; after D10 the ones that carry a time,
+//! 139 AX pairs here; the 20 PNG pairs are in `approval_pictures`. After D10 the ones that carry a time,
 //! date or day count ask again. Explicit passive second/minute countdowns can tick, but the same
 //! change on an actionable control must ask again.
 
@@ -181,7 +181,7 @@ async fn normal_changes_between_approval_and_press() {
             )),
         ));
     }
-    // 60 pressed before: relative age in the past (20), textless animation (20), picture only (20).
+    // 40 pressed before: relative age in the past (20) and textless AX movement (20).
     for i in 0..20 {
         cases.push((
             base(&node(
@@ -203,10 +203,7 @@ async fn normal_changes_between_approval_and_press() {
             base(&node("View", "", [40, y + 1, 300, y + 21])),
         ));
     }
-    for _ in 0..20 {
-        // A picture-only change is the same tree; the digest does not see pixels.
-        cases.push((base(""), base("")));
-    }
+    // Picture-only changes now use distinct synthetic PNGs in approval_pictures.rs.
     // 60 asked before and after: battery or percent in the app (12), progress (3), image
     // description appearing (12), loading text going away (6), rotating notice (6), typing marks
     // appearing (6), viewers or stock (6), and countdown text on the button (all 9).
@@ -316,7 +313,7 @@ async fn normal_changes_between_approval_and_press() {
             b("송금 00:58 left".to_string()),
         ));
     }
-    assert_eq!(cases.len(), 159);
+    assert_eq!(cases.len(), 139);
     let mut asked = 0usize;
     for (i, (a, b)) in cases.iter().enumerate() {
         let again = asked_again(a, b).await;
@@ -326,5 +323,5 @@ async fn normal_changes_between_approval_and_press() {
         asked += usize::from(again);
     }
     // Two explicit passive minute countdowns now tick, unlike the nine actionable ones.
-    assert_eq!(asked, 85, "asked again {asked}/159");
+    assert_eq!(asked, 85, "asked again {asked}/139");
 }

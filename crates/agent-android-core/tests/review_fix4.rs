@@ -10,7 +10,7 @@ use agent_android_core::{
     FlowRunOptions, InMemorySecretProvider, MockAndroidBackend, ObserveOptions, RpcDispatcher,
     ScriptRunOptions, execute_flow, parse_flow_str, run_script,
 };
-use agent_android_protocol::{AxBounds, InputFastEvent, parse_uiautomator_dump};
+use agent_android_protocol::{AxBounds, InputFastEvent};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -82,13 +82,6 @@ impl Device {
     fn show(&self, nodes: &str) {
         self.backend.state.lock().unwrap().custom_ax_xml =
             Some(format!(r#"<hierarchy rotation="0">{nodes}</hierarchy>"#));
-    }
-
-    /// The screen a banner reads first: the one queued ahead of the screen it closes onto.
-    fn first_queued_screen(&self) -> Option<Vec<String>> {
-        let xml = self.backend.state.lock().unwrap().next_ax_xml.front().cloned()?;
-        let nodes = parse_uiautomator_dump(&xml, false, true).ok()?.nodes;
-        Some(agent_android_core::screen_of(&nodes, None))
     }
 
     /// Fill `value` into the field of a login screen.
@@ -931,8 +924,8 @@ async fn receipt_for(device: &Device, value: &Value) -> Value {
     let asked = device.client.act(&action).await;
     device.backend.state.lock().unwrap().next_ax_xml = queued;
     let Err(err) = asked else {
-        // A screen that needs no approval has no card. The receipt is of the screen the press
-        // judges first, which a banner reads from the queue.
+        // A screen that needs no approval has no card. This deliberately makes a legacy receipt
+        // without picture evidence; it must never authorize the second screen.
         let card = broker.request_approval(
             "sess",
             "REVIEW-FIX4",
@@ -943,7 +936,7 @@ async fn receipt_for(device: &Device, value: &Value) -> Value {
             Some(60),
             false,
         );
-        let screen = device.first_queued_screen().or_else(|| broker.last_asked_screen());
+        let screen = broker.last_asked_screen();
         if let Some(screen) = screen {
             broker.remember_screen(&card.card_id, &screen);
         }

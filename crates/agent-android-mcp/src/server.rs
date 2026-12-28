@@ -9463,7 +9463,8 @@ mod tests {
                     "x": 100.0,
                     "y": 200.0,
                     "label": "Pay Now",
-                    "confirm_risky": true
+                    "confirm_risky": true,
+                    "session_key": "sess-mcp"
                 }),
             )
             .await;
@@ -9476,27 +9477,7 @@ mod tests {
         );
 
         // 2. Same risky act WITH broker-issued ApprovalReceipt succeeds via MCP android_act
-        let base_act = AndroidAction {
-            action: "tap".into(),
-            x: Some(100.0),
-            y: Some(200.0),
-            label: Some("Pay Now".into()),
-            confirm_risky: true,
-            restrict_output_to_runtime: true,
-            session_key: Some("sess-mcp".into()),
-            ..Default::default()
-        };
-        let args_val = serde_json::to_value(&base_act).unwrap();
-        let card = client.approval_broker().request_approval(
-            "sess-mcp",
-            agent_android_core::MOCK_DEVICE_SERIAL,
-            "",
-            "tap",
-            &args_val,
-            "Tap Pay Now",
-            None,
-            false,
-        );
+        let card = client.approval_broker().list_pending().into_iter().next().unwrap();
         client
             .approval_broker()
             .decide(
@@ -9506,12 +9487,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        // The receipt is of the screen the ask above was refused on.
-        if let Some(screen) = client.approval_broker().last_asked_screen() {
-            client
-                .approval_broker()
-                .remember_screen(&card.card_id, &screen);
-        }
         let receipt = client
             .approval_broker()
             .issue_receipt_for_card(&card.card_id, "com.android.settings", 0)

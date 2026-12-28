@@ -11,8 +11,7 @@ use agent_android_protocol::{
 };
 use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-
+use super::approval_picture::{ApprovalPicture, PictureFrame, PictureLayout, point_box};
 use super::*;
 use crate::backend::{
     MASKED_STATE, SecretField, is_valid_android_component, redact_telling_apart, resolve_app_alias,
@@ -1039,9 +1038,7 @@ impl AndroidClient {
                 | crate::policy::RiskLevel::Block
         ) || tap_risk_triggered
             || dangerous_key_triggered;
-        // D11: under `broker_required`, a screen that could not be read is bound to its package,
-        // activity and the picture without the system bars, so a different one asks again. Without
-        // a usable picture there is nothing a person could approve: the press is refused.
+        // A screen that cannot be read or pictured has no evidence to approve.
         let screen_unreadable_now = tap_risk.as_ref().is_some_and(TapRisk::is_unreadable)
             || screen_unreadable.is_some()
             || unread
@@ -1064,10 +1061,15 @@ impl AndroidClient {
             && (action_is_risky || req.approval_receipt.is_some());
         let press_geometry = if policy_res.is_ok() && (binds_approval
             || (req_display.is_some_and(|id| id != 0) && !presses.is_empty())) {
-            Some(match live_geometry {
-                Some(geometry) => geometry,
-                None => self.press_display_geometry(serial_opt, req_display).await?,
-            })
+            match live_geometry {
+                Some(geometry) => Some(geometry),
+                None => match self.press_display_geometry(serial_opt, req_display).await {
+                    Ok(geometry) => Some(geometry),
+                    // No coordinate or secondary-display geometry is invented for dispatch.
+                    Err(_) if binds_approval && req_display.unwrap_or(0) == 0 => None,
+                    Err(err) => return Err(err),
+                },
+            }
         } else {
             None
         };
@@ -1095,24 +1097,27 @@ impl AndroidClient {
             press_geometry,
             req_display,
         );
-        let mut asked_unreadable = false;
-        if policy_res.is_ok()
-            && screen_unreadable_now
-            && self.policy.approval_mode == ApprovalPolicyMode::BrokerRequired
-            && (action_is_risky || req.approval_receipt.is_some())
-        {
-            match self
-                .unreadable_screen_binding(serial_opt, req_display, fg_state.as_ref(), asked_nodes)
-                .await
-            {
-                Ok(line) => {
-                    asked_unreadable = true;
-                    asked_screen.push(line);
-                }
-                Err(err) => policy_res = Err(err),
-            }
+        if binds_approval && screen_unreadable_now {
+            asked_screen.push(unreadable_context(fg_state.as_ref(), asked_nodes));
         }
-        let asked_screen_digest = self.approval_broker.screen_digest(&asked_screen);
+        let picture_ime = unread.as_ref().and_then(|s| s.ime_bounds).or(resolved_ime_bounds);
+        let picture_landings = |nodes: &[AxNode], target: Option<usize>, point: Option<(i32, i32)>, presses: &[PressAt]| {
+            let mut boxes: Vec<_> = target.and_then(|i| nodes.get(i)).map(|n| n.bounds).into_iter().collect();
+            boxes.extend(point.into_iter().map(|p| point_box(nodes, p)));
+            for press in presses {
+                match *press {
+                    PressAt::Touch { from, to, .. } | PressAt::SecondFinger { from, to, .. } => {
+                        boxes.extend([point_box(nodes, from), point_box(nodes, to)]);
+                    }
+                    PressAt::Submit(x, y) | PressAt::Digits(Some((x, y))) => boxes.push(point_box(nodes, (x, y))),
+                    _ => {}
+                }
+            }
+            if presses_focused_control(&act_name, req) {
+                boxes.extend(focused_control(nodes));
+            }
+            boxes
+        };
         let is_code_screen = crate::approval::screen_has_code_cue(&asked_screen);
         // What the card says is pressed: the words on the screen there, not the caller's.
         let pressed_name = || {
@@ -1163,10 +1168,53 @@ impl AndroidClient {
                 json!({ "keeps_changing": true, "package": expected_pkg, "action_digest": expected_action_digest }),
             )
         };
-        // A receipt covers the screen it was given for, and no other. Checked before the receipt
-        // is consumed, so a mismatch asks again instead of burning it. One minted before a screen
-        // was recorded has none, and is refused without a press. A clock, a battery, an animation
-        // frame or a tick is already left out of `asked_screen`, so the same screen still matches.
+        let receipt = req.approval_receipt.as_ref();
+        let mut asked_picture = ApprovalPicture::Unavailable;
+        let mut picture_notice = String::new();
+        let mut approved_picture = None;
+        let mut approved_matches = false;
+        let mut asked_screen_digest = self.approval_broker.screen_digest(&asked_screen);
+        if binds_approval && policy_res.is_ok() && !receipt.is_some_and(|r| r.screen_digest.is_empty()) {
+            if let Some(r) = receipt {
+                self.approval_broker.check_receipt_before_screen_mismatch(
+                    r, &expected_action_digest, expected_pkg, current_epoch,
+                )?;
+                approved_picture = self.approval_broker.approval_picture_for(&r.screen_digest);
+            }
+            let landings = picture_landings(asked_nodes, landing(asked_nodes, resolved_target_idx), anchor_point, &presses);
+            let layout = press_geometry.map(|geometry| PictureLayout {
+                nodes: asked_nodes, geometry, unreadable: screen_unreadable_now, ime: picture_ime, landings: &landings,
+            });
+            let frame = self.press_picture(serial_opt, req_display, layout).await;
+            let candidate = match (&frame, &approved_picture) {
+                (Some(frame), Some(ApprovalPicture::Checked { moving, .. })) => frame.bind(moving, &self.approval_broker),
+                (None, Some(ApprovalPicture::Unavailable)) => Some(ApprovalPicture::Unavailable),
+                _ => None,
+            };
+            approved_matches = receipt.zip(candidate.as_ref()).is_some_and(|(r, p)| {
+                r.screen_digest == self.approval_broker.press_screen_digest(&asked_screen, p)
+            });
+            if let Some(candidate) = candidate.filter(|_| approved_matches) {
+                asked_picture = candidate;
+            } else {
+                // For a receipt that caught a picture-only change, observe for one banner dwell
+                // when two short samples agree. This distinguishes a slow, cycling banner from
+                // the still frame that started the first approval; never widen the old receipt.
+                let compare_slow = frame.is_some() && receipt.zip(approved_picture.as_ref()).is_some_and(|(r, p)| {
+                    matches!(p, ApprovalPicture::Checked { .. })
+                        && r.screen_digest == self.approval_broker.press_screen_digest(&asked_screen, p)
+                });
+                (asked_picture, picture_notice) = self.sample_press_picture(
+                    serial_opt, req_display, layout, frame, compare_slow, &changing,
+                ).await?;
+            }
+            if screen_unreadable_now && asked_picture == ApprovalPicture::Unavailable {
+                return Err(unreadable_picture_refusal());
+            }
+            asked_screen_digest = self.approval_broker.press_screen_digest(&asked_screen, &asked_picture);
+        }
+        // Only the exact screen on the receipt can press. Legacy receipts have no picture
+        // record and cannot compare equal to the versioned screen digest above.
         if policy_res.is_ok()
             && let Some(receipt) = req.approval_receipt.as_ref()
         {
@@ -1175,20 +1223,15 @@ impl AndroidClient {
                     "APPROVAL_RECEIPT_NO_SCREEN",
                     "This approval has no screen. It was given before the screen was recorded, so it cannot be pressed. Ask again for the screen that is up.",
                 ));
-            } else if receipt.screen_digest != asked_screen_digest {
-                self.approval_broker.check_receipt_before_screen_mismatch(
-                    receipt,
-                    &expected_action_digest,
-                    expected_pkg,
-                    current_epoch,
-                )?;
+            } else if binds_approval && !approved_matches || receipt.screen_digest != asked_screen_digest {
                 let still_changing = self.approval_broker.wait_for_stable_screen(
                     &expected_action_digest,
                     &asked_screen_digest,
                     Some(&receipt.receipt_id),
                 )?;
-                let (changed, went, came) =
-                    self.describe_screen_change(&receipt.screen_digest, &asked_screen);
+                let (changed, went, came) = self.describe_screen_change(
+                    &receipt.screen_digest, &asked_screen, approved_picture.as_ref() != Some(&asked_picture),
+                );
                 if still_changing {
                     return Err(CoreError::policy_with_details(
                         "APPROVAL_RECEIPT_REQUIRED",
@@ -1207,7 +1250,7 @@ impl AndroidClient {
                     &act_name,
                     &args_val,
                     format!(
-                        "Approve '{act_name}' on the screen that is up now{} ({changed})",
+                        "Approve '{act_name}' on the screen that is up now{} ({changed}){picture_notice}",
                         pressed_name()
                     ),
                     None,
@@ -1215,7 +1258,7 @@ impl AndroidClient {
                     &asked_screen_digest,
                 );
                 self.approval_broker
-                    .note_shown(&card.card_id, &asked_screen);
+                    .note_press_screen(&card.card_id, &asked_screen, asked_picture.clone());
                 policy_res = Err(CoreError::policy_with_details(
                     "APPROVAL_RECEIPT_REQUIRED",
                     format!(
@@ -1265,7 +1308,7 @@ impl AndroidClient {
                     } else {
                         format!("Approve risky '{act_name}' on {pkg_display}")
                     };
-                    let summary = summary + &pressed_name();
+                    let summary = summary + &pressed_name() + &picture_notice;
                     // The card remembers the screen this read judged, so the receipt minted from
                     // it can be held to that screen on the later call that presses.
                     let card = self.approval_broker.find_or_request_approval_for_screen(
@@ -1280,7 +1323,7 @@ impl AndroidClient {
                         &asked_screen_digest,
                     );
                     self.approval_broker
-                        .note_shown(&card.card_id, &asked_screen);
+                        .note_press_screen(&card.card_id, &asked_screen, asked_picture.clone());
                     policy_res = Err(CoreError::policy_with_details(
                         "APPROVAL_RECEIPT_REQUIRED",
                         format!(
@@ -1703,6 +1746,7 @@ impl AndroidClient {
                 .await;
             unreadable_again = screen.unreadable;
             resolved_target_idx = None;
+            resolved_ime_bounds = screen.ime_bounds;
             resolved_ax_nodes = screen.nodes;
             looked_again = true;
         }
@@ -1715,29 +1759,24 @@ impl AndroidClient {
             } else {
                 resolved_ime_bounds
             };
-            let mut judged_screen_now = shown_for_press(
-                nodes,
-                resolved_target_idx,
-                landing(nodes, resolved_target_idx),
-                anchor_point,
-                &effective_fg_pkgs,
-                judged_ime,
-                if press_geometry.is_some() {
-                    Some(self.press_display_geometry(serial_opt, req_display).await?)
-                } else {
-                    None
-                },
-                req_display,
-            );
-            if asked_unreadable {
-                let fg_now = self.backend.get_foreground_state(serial_opt).await.ok();
-                match self
-                    .unreadable_screen_binding(serial_opt, req_display, fg_now.as_ref(), nodes)
-                    .await
-                {
-                    Ok(line) => judged_screen_now.push(line),
+            let geometry_now = if binds_approval || press_geometry.is_some() {
+                match self.press_display_geometry(serial_opt, req_display).await {
+                    Ok(geometry) => Some(geometry),
+                    Err(_) if binds_approval && req_display.unwrap_or(0) == 0 => None,
                     Err(err) => return Err(err),
                 }
+            } else {
+                None
+            };
+            let point_now = resolved_xy.or_else(|| path.map(|path| path.from));
+            let mut judged_screen_now = shown_for_press(
+                nodes, resolved_target_idx, landing(nodes, resolved_target_idx), point_now,
+                &effective_fg_pkgs, judged_ime, geometry_now, req_display,
+            );
+            let unreadable_now = screen_unreadable_now || unreadable_again.is_some();
+            if binds_approval && unreadable_now {
+                let fg_now = self.backend.get_foreground_state(serial_opt).await.ok();
+                judged_screen_now.push(unreadable_context(fg_now.as_ref(), nodes));
             }
             // The acts the first read checks for a keypad.
             if matches!(
@@ -1828,13 +1867,27 @@ impl AndroidClient {
                     None => None,
                 })
                 .or_else(|| shown_now.risk().cloned());
-            let same = first_shown
+            let mut picture_changed = false;
+            let mut digest = self.approval_broker.screen_digest(&judged_screen_now);
+            if binds_approval {
+                let landings = picture_landings(nodes, landing(nodes, resolved_target_idx), point_now, &presses);
+                let layout = geometry_now.map(|geometry| PictureLayout {
+                    nodes, geometry, unreadable: unreadable_now, ime: resolved_ime_bounds.or(picture_ime), landings: &landings,
+                });
+                let now = match self.press_picture(serial_opt, req_display, layout).await {
+                    Some(frame) => frame.bind(asked_picture.moving(), &self.approval_broker).ok_or_else(changing)?,
+                    None if unreadable_now => return Err(unreadable_picture_refusal()),
+                    None => ApprovalPicture::Unavailable,
+                };
+                picture_changed = now != asked_picture;
+                digest = self.approval_broker.press_screen_digest(&judged_screen_now, &now);
+            }
+            let same = !picture_changed && first_shown
                 .as_ref()
                 .is_some_and(|first| *first == judged_screen_now);
             if let Some(receipt) = req.approval_receipt.as_ref()
-                && judged_screen_now != asked_screen
+                && (picture_changed || judged_screen_now != asked_screen)
             {
-                let digest = self.approval_broker.screen_digest(&judged_screen_now);
                 if self.approval_broker.wait_for_stable_screen(
                     &expected_action_digest,
                     &digest,
@@ -1843,7 +1896,7 @@ impl AndroidClient {
                     return Err(changing());
                 }
                 let (changed, went, came) =
-                    self.describe_screen_change(&receipt.screen_digest, &judged_screen_now);
+                    self.describe_screen_change(&receipt.screen_digest, &judged_screen_now, picture_changed);
                 return Err(CoreError::policy_with_details(
                     "APPROVAL_RECEIPT_REQUIRED",
                     format!(
@@ -2813,6 +2866,7 @@ impl AndroidClient {
         &self,
         approved_digest: &str,
         screen: &[String],
+        picture_changed: bool,
     ) -> (String, Vec<String>, Vec<String>) {
         use crate::approval::{drop_comparison_tag, screen_change};
         let now = self.approval_broker.comparison_screen(screen);
@@ -2854,6 +2908,15 @@ impl AndroidClient {
                 screen_lines(&went),
                 screen_lines(&came)
             )
+        };
+        let changed = if picture_changed {
+            if went.is_empty() && came.is_empty() {
+                "the picture changed or could not be checked".to_string()
+            } else {
+                format!("the picture changed or could not be checked; {changed}")
+            }
+        } else {
+            changed
         };
         (changed, went, came)
     }
@@ -2914,57 +2977,74 @@ impl AndroidClient {
         }
     }
 
-    /// D11: what an approval of an unreadable screen is bound to: the package, the activity and
-    /// a hash of the picture without the system bars. A screen that cannot be pictured or is
-    /// black because the app protects it is refused, not approved: a person has to do it on the
-    /// phone.
-    async fn unreadable_screen_binding(
+    async fn press_picture(
         &self,
         serial: Option<&str>,
         display_id: Option<u32>,
-        fg: Option<&agent_android_protocol::ForegroundState>,
-        nodes: &[AxNode],
-    ) -> CoreResult<String> {
-        let refused = || {
-            CoreError::policy(
-                "SCREEN_UNREADABLE",
-                "This screen cannot be read or pictured here, so the person must do it on the phone.",
-            )
-        };
-        let capture = self
-            .backend
-            .capture_screen(serial, true, display_id, Some(Duration::from_secs(5)))
-            .await
-            .map_err(|_| refused())?;
-        if capture.capture_blocked || capture.flag_secure || capture.png_bytes.is_empty() {
-            return Err(refused());
+        layout: Option<PictureLayout<'_>>,
+    ) -> Option<PictureFrame> {
+        let layout = layout?;
+        let capture = self.backend.capture_approval_screen(serial, display_id).await.ok()?;
+        if capture.capture_blocked || capture.flag_secure || capture.geometry != layout.geometry {
+            return None;
         }
-        let geometry = self.press_display_geometry(serial, display_id).await?;
-        let picture = screenshot_hash_without_system_bars(&capture.png_bytes, nodes, geometry)
-            .ok_or_else(refused)?;
-        let package = fg
-            .and_then(|f| {
-                f.focused_package
-                    .clone()
-                    .or_else(|| f.primary_package.clone())
-            })
-            .or_else(|| {
-                nodes
-                    .iter()
-                    .find(|n| !n.package.trim().is_empty() && n.package != "com.android.systemui")
-                    .map(|n| n.package.clone())
-            })
-            .unwrap_or_default();
-        let activity = fg
-            .and_then(|f| {
-                f.primary_activity
-                    .clone()
-                    .or_else(|| f.focused_window.clone())
-            })
-            .unwrap_or_default();
-        Ok(format!(
-            "\u{1f}\u{1f}0\u{1f}{package}\u{1f}unreadable package={package} activity={activity} picture={picture}"
-        ))
+        PictureFrame::read(&capture.png_bytes, &layout, &self.approval_broker)
+    }
+
+    async fn sample_press_picture(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+        layout: Option<PictureLayout<'_>>,
+        first: Option<PictureFrame>,
+        compare_slow: bool,
+        changing: impl Fn() -> CoreError,
+    ) -> CoreResult<(ApprovalPicture, String)> {
+        let unavailable = || (ApprovalPicture::Unavailable, ". The picture could not be checked.".to_string());
+        if layout.is_none() {
+            return Ok(unavailable());
+        }
+        if !self.is_mock() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let second = self.press_picture(serial, display_id, layout).await;
+        let (first, second) = match (first, second) {
+            (None, None) => return Ok(unavailable()),
+            (Some(a), Some(b)) => (a, b),
+            // Do not approve a transient failure as though the picture were always unavailable.
+            _ => return Err(changing()),
+        };
+        let mut moving = first.moving_between(&second).ok_or_else(&changing)?;
+        if moving.is_empty() && compare_slow {
+            // A window spanning a three-second dwell, without sampling only at its endpoints.
+            for _ in 0..2 {
+                if !self.is_mock() {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                let late = self.press_picture(serial, display_id, layout).await.ok_or_else(&changing)?;
+                moving = first.moving_between(&late).ok_or_else(&changing)?;
+                if !moving.is_empty() {
+                    break;
+                }
+            }
+        }
+        let notice = if moving.is_empty() {
+            String::new()
+        } else {
+            // Do not explain a transition as motion if the underlying accessibility screen
+            // changed too. Only moving tiles, never their position or digest, reach the card.
+            let layout = layout.expect("picture requires geometry");
+            let reread = self.read_press_screen(serial, display_id, false).await;
+            let screen = |nodes, ime| shown_for_press(nodes, None, None, None, &[], ime, Some(layout.geometry), display_id);
+            if reread.unreadable.is_some() && !layout.unreadable
+                || screen(layout.nodes, layout.ime) != screen(&reread.nodes, reread.ime_bounds)
+            {
+                return Err(changing());
+            }
+            format!(". The moving picture at the {} was not checked.", first.regions(&moving))
+        };
+        let picture = second.bind(&moving, &self.approval_broker).ok_or_else(changing)?;
+        Ok((picture, notice))
     }
 
     /// Where a swipe, drag or scroll goes.
@@ -3863,90 +3943,19 @@ pub(super) struct PressScreen {
 
 pub(super) const SILENT_WEB_PAGE: &str = "the web page there exposes no content";
 
-/// Check the app area for a protected black capture, then bind its pixels. Only AX identifies
-/// strips that can be excluded from the binding; an inferred strip is for black detection only.
-fn screenshot_hash_without_system_bars(
-    png: &[u8],
-    nodes: &[AxNode],
-    g: ScreenGeometry,
-) -> Option<String> {
-    let rgba = image::load_from_memory(png).ok()?.into_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 || g.height == 0 {
-        return None;
-    }
-    let scale = f64::from(h) / f64::from(g.height);
-    let to_px = |v: f64| (v * scale).round() as u32;
-    let dpi = f64::from(g.density_dpi) / 160.0;
-    let mut top = None;
-    let mut bottom = None;
-    for n in nodes.iter().filter(|n| is_passive_system_bar(n, g)) {
-        if let Some(a) = n.window_bounds
-            && a.width >= g.width as i32 / 2
-        {
-            if a.y == 0 {
-                top = Some(to_px(f64::from(a.y2())).min(h));
-            } else if a.y2() == g.height as i32 {
-                bottom = Some(to_px(f64::from(a.y)).min(h));
-            }
-        }
-    }
-    let strip = |max: u32, reverse: bool| {
-        let at = |x, y| *rgba.get_pixel(x, if reverse { h - 1 - y } else { y });
-        let base = at(0, 0);
-        (1..=max.min(h / 4))
-            .find(|&y| {
-                let inner = at(0, y);
-                inner != base
-                    && (0..w).all(|x| at(x, 0) == base && at(x, y - 1) == base && at(x, y) == inner)
-            })
-            .unwrap_or(0)
-    };
-    // A uniform edge strip is evidence for black-capture detection only. Without an
-    // identified System UI window, a full-width app header can look exactly the same.
-    let bright_top = top.unwrap_or_else(|| strip(to_px(48.0 * dpi), false));
-    let bright_bottom = bottom.unwrap_or_else(|| h - strip(to_px(64.0 * dpi), true));
-    if bright_top >= bright_bottom {
-        return None;
-    }
-    let top = top.unwrap_or(0);
-    let bottom = bottom.unwrap_or(h);
-    if top >= bottom {
-        return None;
-    }
-    let top_clickable = nodes.iter().any(|n| {
-        (n.clickable
-            || n.long_clickable
-            || !is_passive_system_bar(n, g) && (!n.text.is_empty() || !n.content_desc.is_empty()))
-            && n.bounds.y < 0i32.max((f64::from(top) / scale).ceil() as i32)
-    });
-    let bottom_clickable = nodes.iter().any(|n| {
-        (n.clickable
-            || n.long_clickable
-            || !is_passive_system_bar(n, g) && (!n.text.is_empty() || !n.content_desc.is_empty()))
-            && n.bounds.y2() > (f64::from(bottom) / scale).floor() as i32
-    });
-    // An isolated vertical stroke can be a caret, a character or part of a drawn value.
-    // A screenshot alone cannot distinguish them, so bind all pixels in the app area.
-    let stride = w as usize * 4;
-    let lit = rgba.as_raw()[bright_top as usize * stride..bright_bottom as usize * stride]
-        .as_chunks::<4>().0.iter()
-        .filter(|p| {
-            p[3] != 0
-                && (299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])) >= 8000
-        })
-        .count();
-    if lit * 100 <= w as usize * (bright_bottom - bright_top) as usize * 2 {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    for dim in [w, h, top, bottom] {
-        hasher.update(dim.to_be_bytes());
-    }
-    let first = if top_clickable { 0 } else { top };
-    let last = if bottom_clickable { h } else { bottom };
-    hasher.update(&rgba.as_raw()[first as usize * stride..last as usize * stride]);
-    Some(format!("{:x}", hasher.finalize()))
+fn unreadable_picture_refusal() -> CoreError {
+    CoreError::policy(
+        "SCREEN_UNREADABLE",
+        "This screen cannot be read or pictured here, so the person must do it on the phone.",
+    )
+}
+
+fn unreadable_context(fg: Option<&agent_android_protocol::ForegroundState>, nodes: &[AxNode]) -> String {
+    let package = fg.and_then(|f| f.focused_package.as_deref().or(f.primary_package.as_deref()))
+        .or_else(|| nodes.iter().find(|n| !n.package.trim().is_empty() && n.package != "com.android.systemui").map(|n| n.package.as_str()))
+        .unwrap_or_default();
+    let activity = fg.and_then(|f| f.primary_activity.as_deref().or(f.focused_window.as_deref())).unwrap_or_default();
+    format!("\u{1f}\u{1f}0\u{1f}{package}\u{1f}unreadable package={package} activity={activity}")
 }
 
 fn read_failure(err: &CoreError) -> String {

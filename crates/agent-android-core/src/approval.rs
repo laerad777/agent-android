@@ -1485,6 +1485,9 @@ struct BrokerState {
     /// does not match can say what changed. Kept with the cards; a restart reads the same file.
     #[serde(default)]
     shown_screens: HashMap<String, Vec<String>>,
+    /// Private picture evidence, never included in the card or in its screen lines.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    approval_pictures: HashMap<String, crate::service::approval_picture::ApprovalPicture>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     unstable_screens: HashMap<String, ScreenInstability>,
 }
@@ -1555,6 +1558,7 @@ impl ApprovalBroker {
             loaded
                 .shown_screens
                 .retain(|digest, _| keep.contains(digest));
+            loaded.approval_pictures.retain(|digest, _| keep.contains(digest));
             for lines in loaded.shown_screens.values_mut() {
                 *lines = masked_screen(lines);
             }
@@ -1575,10 +1579,26 @@ impl ApprovalBroker {
     /// Brokers on one runtime directory share the key, so that a card made by one process is
     /// recognised by the next.
     pub fn keyed_digest(&self, bytes: &[u8]) -> String {
+        hex_encode(&self.keyed_digest_bytes(&[bytes]))
+    }
+
+    pub(crate) fn keyed_digest_bytes(&self, parts: &[&[u8]]) -> [u8; 32] {
         let key = self
             .digest_key
             .get_or_init(|| self.shared_digest_key().unwrap_or_else(fresh_random_32));
-        hex_encode(&hmac_sha256(key, &[bytes]))
+        hmac_sha256(key, parts)
+    }
+
+    pub(crate) fn press_screen_digest(
+        &self,
+        shown: &[String],
+        picture: &crate::service::approval_picture::ApprovalPicture,
+    ) -> String {
+        hex_encode(&self.keyed_digest_bytes(&[
+            b"agent-android.approval-press-screen.v1\0",
+            self.screen_digest(shown).as_bytes(),
+            picture.digest().as_bytes(),
+        ]))
     }
 
     /// The key kept beside the approvals file, made on first use. `None` without a file, or when
@@ -3160,9 +3180,14 @@ impl ApprovalBroker {
 
     /// Remember the screen lines a card was asked on, so a press that does not match can name
     /// what changed. The digest on the card is unchanged.
-    pub fn note_shown(&self, card_id: &str, shown: &[String]) {
+    pub(crate) fn note_press_screen(
+        &self,
+        card_id: &str,
+        shown: &[String],
+        picture: crate::service::approval_picture::ApprovalPicture,
+    ) {
         // Before the gate below: the key is read under it.
-        let of_shown = self.screen_digest(shown);
+        let of_shown = self.press_screen_digest(shown, &picture);
         let safe = self.comparison_screen(shown);
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3178,15 +3203,27 @@ impl ApprovalBroker {
         let BrokerState {
             cards,
             shown_screens,
+            approval_pictures,
             ..
         } = &mut *st;
-        shown_screens.retain(|kept, _| {
-            cards
-                .values()
-                .any(|c| c.screen_digest == *kept && !c.is_expired_at(now_ms))
-        });
-        st.shown_screens.insert(digest, safe);
+        let keeps = |kept: &String| {
+            cards.values().any(|c| c.screen_digest == *kept && !c.is_expired_at(now_ms))
+        };
+        shown_screens.retain(|kept, _| keeps(kept));
+        approval_pictures.retain(|kept, _| keeps(kept));
+        approval_pictures.insert(digest.clone(), picture);
+        shown_screens.insert(digest, safe);
         let _ = self.persist_to_disk_locked(&st);
+    }
+
+    pub(crate) fn approval_picture_for(
+        &self,
+        digest: &str,
+    ) -> Option<crate::service::approval_picture::ApprovalPicture> {
+        let _gate = self.acquire_disk_gate().ok()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.approval_pictures.get(digest).cloned()
     }
 
     /// Track distinct approvals that missed their screen. With no failed approval this is an

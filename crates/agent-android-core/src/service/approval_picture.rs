@@ -1,0 +1,504 @@
+//! Private picture evidence for a brokered press. A frame never leaves this module as pixels.
+
+use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
+use serde::{Deserialize, Serialize};
+
+use super::helpers::{is_passive_system_bar, point_in_ax_bounds};
+use crate::approval::ApprovalBroker;
+
+// 32 capture pixels keep a small animation local (4,500 tiles at 1440×3200),
+// while taking an exact digest of every remaining pixel, not a downsample.
+const TILE: usize = 32;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ApprovalPicture {
+    Unavailable,
+    Checked { digest: String, moving: Vec<usize> },
+}
+
+impl std::fmt::Debug for ApprovalPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "Unavailable",
+            Self::Checked { .. } => "Checked",
+        })
+    }
+}
+
+impl ApprovalPicture {
+    pub(crate) fn digest(&self) -> &str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Checked { digest, .. } => digest,
+        }
+    }
+
+    pub(super) fn moving(&self) -> &[usize] {
+        match self {
+            Self::Checked { moving, .. } => moving,
+            Self::Unavailable => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: usize,
+    y: usize,
+    right: usize,
+    bottom: usize,
+}
+
+impl Rect {
+    fn intersects(self, other: Self) -> bool {
+        self.x < other.right
+            && other.x < self.right
+            && self.y < other.bottom
+            && other.y < self.bottom
+    }
+}
+
+pub(super) struct PictureFrame {
+    width: usize,
+    height: usize,
+    tiles: Vec<[u8; 32]>,
+    protected: Vec<Rect>,
+    // No identifiable landing (e.g. a press at an unknown mouse pointer): no motion exemption.
+    protect_all: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PictureLayout<'a> {
+    pub nodes: &'a [AxNode],
+    pub geometry: ScreenGeometry,
+    pub unreadable: bool,
+    pub ime: Option<AxBounds>,
+    pub landings: &'a [AxBounds],
+}
+
+impl PictureFrame {
+    pub(super) fn read(
+        png: &[u8],
+        layout: &PictureLayout<'_>,
+        broker: &ApprovalBroker,
+    ) -> Option<Self> {
+        let PictureLayout {
+            nodes,
+            geometry: g,
+            unreadable,
+            ime,
+            landings,
+        } = *layout;
+        let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 || g.width == 0 || g.height == 0 {
+            return None;
+        }
+        // Captures use the logical display orientation. Reject mismatched/cropped frames rather
+        // than putting the AX masks over the wrong pixels. Allow scaled captures and rounding.
+        let (sx, sy) = (
+            f64::from(w) / f64::from(g.width),
+            f64::from(h) / f64::from(g.height),
+        );
+        if (sx - sy).abs() > sx.max(sy) * 0.02 {
+            return None;
+        }
+        let (width, height) = (w as usize, h as usize);
+        let rect = |b: AxBounds| {
+            let x = |v| (f64::from(v) * sx).round().clamp(0.0, f64::from(w)) as usize;
+            let y = |v| (f64::from(v) * sy).round().clamp(0.0, f64::from(h)) as usize;
+            Rect {
+                x: x(b.x),
+                y: y(b.y),
+                right: x(b.x2()),
+                bottom: y(b.y2()),
+            }
+        };
+        let bars: Vec<_> = nodes
+            .iter()
+            .filter(|n| is_passive_system_bar(n, g))
+            .collect();
+        // A measured system window can mask the whole strip, but not over a foreground notice
+        // or control. Without window bounds, only the identified chrome node is known.
+        let bar_window = |bar: &AxNode| {
+            bar.window_bounds.filter(|b| {
+                let area = rect(*b);
+                nodes.iter().all(|n| {
+                    n.is_ime
+                        || is_passive_system_bar(n, g)
+                        || !has_own_words(n) && !n.is_click_target()
+                        || !area.intersects(rect(n.bounds))
+                }) && landings.iter().all(|b| !area.intersects(rect(*b)))
+            })
+        };
+        let mut bright_top = None;
+        let mut bright_bottom = None;
+        for b in bars.iter().filter_map(|n| n.window_bounds) {
+            if b.width >= g.width as i32 / 2 {
+                if b.y == 0 {
+                    bright_top = Some(rect(b).bottom);
+                } else if b.y2() == g.height as i32 {
+                    bright_bottom = Some(rect(b).y);
+                }
+            }
+        }
+        // As on the unreadable-screen path, infer a *uniform* system strip for the protected
+        // black check only. An unlabelled app header still belongs in the picture evidence.
+        let strip = |dp: f64, reverse: bool| {
+            let at = |x, y| *rgba.get_pixel(x, if reverse { h - 1 - y } else { y });
+            let base = at(0, 0);
+            let max = (dp * g.scale * sy).round() as u32;
+            (1..=max.min(h / 4))
+                .find(|&y| {
+                    let inner = at(0, y);
+                    inner != base
+                        && (0..w)
+                            .all(|x| at(x, 0) == base && at(x, y - 1) == base && at(x, y) == inner)
+                })
+                .unwrap_or(0) as usize
+        };
+        let top = bright_top.unwrap_or_else(|| strip(48.0, false));
+        let bottom = bright_bottom.unwrap_or_else(|| height - strip(64.0, true));
+        if top >= bottom {
+            return None;
+        }
+        let mut pixels = rgba.into_raw();
+        let stride = width * 4;
+        // Exact black (or transparent) is unavailable. Preserve dark themes and small bright
+        // text on black; the old percentage threshold dropped real low-contrast content.
+        let lit = |p: &[u8; 4]| p[3] != 0 && (p[0] != 0 || p[1] != 0 || p[2] != 0);
+        if !pixels[top * stride..bottom * stride]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(lit)
+        {
+            return None;
+        }
+        // Replace explicitly explained pixels with one canonical RGBA value, not an entire tile.
+        let mut clear = |b: Rect| {
+            for y in b.y..b.bottom {
+                pixels[y * stride + b.x * 4..y * stride + b.right * 4].fill(0);
+            }
+        };
+        for n in bars {
+            let b = n.bounds;
+            if !landings.iter().any(|a| rect(*a).intersects(rect(b))) {
+                clear(rect(bar_window(n).unwrap_or(b)));
+            }
+        }
+        for b in ime
+            .into_iter()
+            .chain(nodes.iter().filter(|n| n.is_ime).map(|n| n.bounds))
+        {
+            clear(rect(b));
+        }
+        if !unreadable {
+            for n in nodes.iter().filter(|n| !n.is_ime) {
+                let at_control = landings.iter().any(|b| rect(*b).intersects(rect(n.bounds)));
+                let progress = matches!(
+                    n.class_name.as_str(),
+                    "android.widget.SeekBar" | "android.widget.ProgressBar"
+                ) && !at_control
+                    && !n.focused
+                    && !n.is_click_target()
+                    && !n.checkable
+                    && !n.scrollable;
+                if progress || explains_own_box(n) {
+                    clear(rect(n.bounds));
+                }
+            }
+            // A blank native EditText has no text box to exclude. Only erase an isolated native
+            // caret near a leading/trailing inset, never a stroke elsewhere on the screen.
+            for n in nodes.iter().filter(|n| {
+                n.focused
+                    && n.text.trim().is_empty()
+                    && n.class_name == "android.widget.EditText"
+                    && !explains_own_box(n)
+            }) {
+                clear_empty_caret(&mut pixels, stride, rect(n.bounds), g.scale * sx);
+            }
+        }
+        // Expand the real landing by 12dp on every side, then protect every intersecting tile.
+        let pad = (12.0 * g.scale).ceil() as i32;
+        let protected = landings
+            .iter()
+            .map(|b| {
+                rect(AxBounds::new(
+                    b.x.saturating_sub(pad),
+                    b.y.saturating_sub(pad),
+                    b.width.saturating_add(2 * pad),
+                    b.height.saturating_add(2 * pad),
+                ))
+            })
+            .collect();
+        let mut tiles = Vec::with_capacity(width.div_ceil(TILE) * height.div_ceil(TILE));
+        let mut tile = [0; TILE * TILE * 4];
+        for y in (0..height).step_by(TILE) {
+            for x in (0..width).step_by(TILE) {
+                let row_len = TILE.min(width - x) * 4;
+                let mut len = 0;
+                for row in y..(y + TILE).min(height) {
+                    let start = row * stride + x * 4;
+                    tile[len..len + row_len].copy_from_slice(&pixels[start..start + row_len]);
+                    len += row_len;
+                }
+                tiles.push(
+                    broker.keyed_digest_bytes(&[b"approval-picture-tile.v1\0", &tile[..len]]),
+                );
+            }
+        }
+        Some(Self {
+            width,
+            height,
+            tiles,
+            protected,
+            protect_all: landings.is_empty(),
+        })
+    }
+
+    fn tile_rect(&self, index: usize) -> Rect {
+        let cols = self.width.div_ceil(TILE);
+        let (x, y) = (index % cols * TILE, index / cols * TILE);
+        Rect {
+            x,
+            y,
+            right: (x + TILE).min(self.width),
+            bottom: (y + TILE).min(self.height),
+        }
+    }
+
+    fn allows_motion(&self, moving: &[usize]) -> bool {
+        let mut area = 0;
+        for &index in moving {
+            if self.protect_all || index >= self.tiles.len() {
+                return false;
+            }
+            let tile = self.tile_rect(index);
+            if self.protected.iter().any(|&b| tile.intersects(b)) {
+                return false;
+            }
+            area += (tile.right - tile.x) * (tile.bottom - tile.y);
+        }
+        // A video tile or narrow banner can move; at least 85% of the screen must stay checked
+        // by AX, picture, or one of the explicitly identified chrome exceptions.
+        area * 100 <= self.width * self.height * 15
+    }
+
+    /// Compare normalized pixels without widening the exceptions already on a card.
+    pub(super) fn bind(
+        &self,
+        moving: &[usize],
+        broker: &ApprovalBroker,
+    ) -> Option<ApprovalPicture> {
+        if !self.allows_motion(moving) {
+            return None;
+        }
+        let mut different = moving.iter().copied().peekable();
+        let mut bytes = Vec::with_capacity(self.tiles.len() * 33 + 32);
+        bytes.extend_from_slice(b"approval-picture.v1\0");
+        bytes.extend_from_slice(&(self.width as u32).to_be_bytes());
+        bytes.extend_from_slice(&(self.height as u32).to_be_bytes());
+        for (i, tile) in self.tiles.iter().enumerate() {
+            if different.peek() == Some(&i) {
+                different.next();
+                bytes.push(0);
+            } else {
+                bytes.push(1);
+                bytes.extend_from_slice(tile);
+            }
+        }
+        Some(ApprovalPicture::Checked {
+            digest: broker.keyed_digest(&bytes),
+            moving: moving.to_vec(),
+        })
+    }
+
+    pub(super) fn moving_between(&self, other: &Self) -> Option<Vec<usize>> {
+        if (self.width, self.height) != (other.width, other.height) {
+            return None;
+        }
+        let moving: Vec<_> = self
+            .tiles
+            .iter()
+            .zip(&other.tiles)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect();
+        (self.allows_motion(&moving) && other.allows_motion(&moving)).then_some(moving)
+    }
+
+    pub(super) fn regions(&self, moving: &[usize]) -> String {
+        let mut bands = [false; 3];
+        for &i in moving {
+            let b = self.tile_rect(i);
+            bands[b.y * 3 / self.height..=(b.bottom - 1) * 3 / self.height].fill(true);
+        }
+        ["top", "middle", "bottom"]
+            .into_iter()
+            .zip(bands)
+            .filter_map(|(name, on)| on.then_some(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn has_own_words(n: &AxNode) -> bool {
+    !n.text.trim().is_empty() || !n.content_desc.trim().is_empty() || n.masked_identity != 0
+}
+
+fn explains_own_box(n: &AxNode) -> bool {
+    // A parent label (or an image's alternative description) does not account for the image or
+    // page. `child_count` counts children even if the AX dump did not keep the textless ones.
+    has_own_words(n)
+        && n.child_count == 0
+        && !n.scrollable
+        && !matches!(
+            n.class_name.rsplit('.').next().unwrap_or(""),
+            "ViewGroup"
+                | "FrameLayout"
+                | "LinearLayout"
+                | "RelativeLayout"
+                | "ConstraintLayout"
+                | "RecyclerView"
+                | "ScrollView"
+                | "ViewPager"
+                | "ComposeView"
+                | "SurfaceView"
+                | "TextureView"
+                | "ImageView"
+                | "ImageButton"
+                | "WebView"
+                | "FlutterView"
+                | "Canvas"
+        )
+}
+
+fn clear_empty_caret(pixels: &mut [u8], stride: usize, b: Rect, scale: f64) {
+    let width = (3.0 * scale).ceil() as usize;
+    let inset = (24.0 * scale).ceil() as usize;
+    let min_height = (9.0 * scale).ceil() as usize;
+    let max_height = (40.0 * scale).ceil() as usize;
+    if b.right - b.x < 4 || b.bottom - b.y < min_height + 2 {
+        return;
+    }
+    // The strip and both its neighbours must be flat for its whole height, with the
+    // same background at both ends. This does not discard a glyph run or underline.
+    let leading = b.x + 1..(b.x + inset + 1).min(b.right - 1);
+    let trailing = b.right.saturating_sub(inset).max(leading.end)..b.right - 1;
+    for x in leading.chain(trailing) {
+        for y in b.y + 1..b.bottom - min_height {
+            let at = |x, y| {
+                let start: usize = y * stride + x * 4;
+                <[u8; 4]>::try_from(&pixels[start..start + 4]).unwrap()
+            };
+            let bg = at(x - 1, y);
+            let ink = at(x, y);
+            if ink == bg || at(x, y - 1) != bg {
+                continue;
+            }
+            let w = (x..(x + width + 1).min(b.right))
+                .take_while(|&x| at(x, y) == ink)
+                .count();
+            if w > width || x + w >= b.right {
+                continue;
+            }
+            let row =
+                |y| at(x - 1, y) == bg && at(x + w, y) == bg && (x..x + w).all(|x| at(x, y) == ink);
+            let h = (y..(y + max_height + 1).min(b.bottom))
+                .take_while(|&y| row(y))
+                .count();
+            if (min_height..=max_height).contains(&h)
+                && y + h < b.bottom
+                && (x - 1..=x + w).all(|x| at(x, y - 1) == bg && at(x, y + h) == bg)
+            {
+                for y in y..y + h {
+                    for x in x..x + w {
+                        let start = y * stride + x * 4;
+                        pixels[start..start + 4].copy_from_slice(&bg);
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn point_box(nodes: &[AxNode], point: (i32, i32)) -> AxBounds {
+    nodes
+        .iter()
+        .filter(|n| n.is_click_target() && point_in_ax_bounds(point.0, point.1, n.bounds))
+        .min_by_key(|n| n.bounds.area())
+        .map_or(AxBounds::new(point.0, point.1, 1, 1), |n| n.bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "release timing; run explicitly"]
+    fn approval_picture_1440x3200_cost() {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        use std::{hint::black_box, io::Cursor, time::Instant};
+
+        let (w, h) = (1440, 3200);
+        let broker = ApprovalBroker::default();
+        let nodes: Vec<_> = (0..40)
+            .map(|i| AxNode {
+                class_name: "android.widget.TextView".into(),
+                text: "synthetic label".into(),
+                bounds: AxBounds::new(30 + i % 2 * 740, 120 + i / 2 * 110, 500, 84),
+                ..Default::default()
+            })
+            .collect();
+        let png = |shade: u8| {
+            let mut frame = RgbaImage::from_pixel(w, h, Rgba([235, 239, 242, 255]));
+            for (x, y, pixel) in frame.enumerate_pixels_mut() {
+                if x % 53 < 35 && y % 91 < 30 {
+                    *pixel = Rgba([(x % 115) as u8 + 30, (y % 95) as u8 + 35, 110, 255]);
+                }
+                if (540..680).contains(&x) && (450..480).contains(&y) {
+                    *pixel = Rgba([shade, 55, 77, 255]);
+                }
+            }
+            let mut out = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(frame)
+                .write_to(&mut out, ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let (a, b) = (png(80), png(90));
+        let landings = [AxBounds::new(1000, 2750, 220, 140)];
+        let layout = PictureLayout {
+            nodes: &nodes,
+            geometry: ScreenGeometry::new(w, h, 560, 0),
+            unreadable: false,
+            ime: None,
+            landings: &landings,
+        };
+        let sample = |bytes: &[u8]| PictureFrame::read(black_box(bytes), &layout, &broker).unwrap();
+        for _ in 0..2 {
+            black_box(sample(&a));
+        }
+        let mut ms = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let (first, second) = (sample(&a), sample(&b));
+            let moving = first.moving_between(&second).unwrap();
+            assert!(!moving.is_empty());
+            black_box(second.bind(&moving, &broker).unwrap());
+            ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        println!(
+            "1440x3200 synthetic PNG ({} bytes); two captures decoded, masked, tiled and bound: median {:.1} ms, min {:.1}, max {:.1} (n=5, excludes transport and sample delay)",
+            a.len(),
+            ms[2],
+            ms[0],
+            ms[4]
+        );
+    }
+}

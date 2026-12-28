@@ -3,6 +3,7 @@
 
 mod act;
 mod act_device;
+pub(crate) mod approval_picture;
 mod helpers;
 pub(crate) use helpers::is_press_keycode;
 mod observe;
