@@ -1,7 +1,7 @@
 //! Normal changes between an approval and a press, in the categories of the integration review:
 //! 159 generated pairs. Before D10, 60 were asked again; after D10 the ones that carry a time,
-//! date or day count ask again. `NORMAL_CHANGES_EXPECT` overrides the expected count when this
-//! file is run against an older tree.
+//! date or day count ask again. Explicit passive second/minute countdowns can tick, but the same
+//! change on an actionable control must ask again.
 
 use std::sync::Arc;
 
@@ -102,7 +102,7 @@ async fn asked_again(a: &str, b: &str) -> bool {
 async fn normal_changes_between_approval_and_press() {
     let mut cases: Vec<(String, String)> = Vec::new();
     // 39 pressed before: system bar clock and battery (12), in-app clock (15), countdown in its own
-    // text (12). Only the bar and second countdowns stay out after D10.
+    // text (12). Only the bar and explicit second/minute countdowns stay out now.
     for i in 0..8 {
         cases.push((
             bar(
@@ -305,6 +305,7 @@ async fn normal_changes_between_approval_and_press() {
             )),
         ));
     }
+    let first_button = cases.len();
     for _ in 0..9 {
         let b = |label: String| {
             node("TextView", r#"text="결제 금액""#, [40, 200, 640, 280])
@@ -318,11 +319,13 @@ async fn normal_changes_between_approval_and_press() {
     }
     assert_eq!(cases.len(), 159);
     let mut asked = 0usize;
-    for (a, b) in &cases {
-        if asked_again(a, b).await {
-            asked += 1;
+    for (i, (a, b)) in cases.iter().enumerate() {
+        let again = asked_again(a, b).await;
+        if i >= first_button {
+            assert!(again, "button case {} did not ask", i - first_button + 1);
         }
+        asked += usize::from(again);
     }
-    // Actionable button text is no longer treated as animated decoration.
-    assert_eq!(asked, 87, "asked again {asked}/159");
+    // Two explicit passive minute countdowns now tick, unlike the nine actionable ones.
+    assert_eq!(asked, 85, "asked again {asked}/159");
 }

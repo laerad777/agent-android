@@ -1,7 +1,7 @@
 # approved text	changed text	plain text	button	seek position
 3분 전	2분 전	press	ask	press
-2시간 전	1시간 전	press	ask	press
-1일 전	2일 전	press	ask	press
+2시간 전	1시간 전	ask	ask	ask
+1일 전	2일 전	ask	ask	ask
 방금 전	1분 전	press	ask	press
 30초 남음	29초 남음	press	ask	press
 1분 30초 남음	1분 29초 남음	press	ask	press
@@ -34,7 +34,7 @@
 12:30 예약	13:30 예약	ask	ask	ask
 2 minutes ago	1 minute ago	press	ask	press
 Just now	5 seconds ago	press	ask	press
-3 hours ago	2 hours ago	press	ask	press
+3 hours ago	2 hours ago	ask	ask	ask
 Message · 1 min ago	Message · 2 min ago	press	ask	press
 Mina · 1 min ago	Alex · 2 min ago	ask	ask	ask
 2 minutes ago sent $50	3 minutes ago sent $60	ask	ask	ask
@@ -64,8 +64,8 @@ Flat rate $3 / month	Flat rate $4 / month	ask	ask	ask
 Send 00:59 left	Send 00:58 left	ask	ask	ask
 Stage 3: 20 seconds	Stage 3: 18 seconds	ask	ask	ask
 Select 00:15	Select 00:19	ask	ask	ask
-3 seconds …	2 seconds …	press	ask	press
-3초	2초	press	ask	press
+3 seconds …	2 seconds …	ask	ask	ask
+3초	2초	ask	ask	ask
 30 seconds (ad)	31 seconds (ad)	ask	ask	ask
 View 9 items	View 8 items	ask	ask	ask
 Searching...	Searching…	press	ask	press

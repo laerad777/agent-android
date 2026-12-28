@@ -286,20 +286,24 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("ticking text regex")
 });
 
-/// Text that changes by itself while a screen stands still: how long ago something was, and
-/// countdowns that show seconds. Clocks, times of something, dates and day counts stay on the
-/// screen, so a different one is a different screen and asks again.
+/// Only explicit relative times in seconds and minutes tick for approval. Bare durations can be
+/// names or options; longer units change infrequently enough to ask again.
 static SHOWN_TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        // Match the entire annotation, never a prefix of '전화', '후원', or 'left turn'.
-        r"(?i)^(?:(?:[0-9]+|a|an|one)\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|months?|y|years?)\.?\s+ago|just now",
-        r"|(?:[0-9]+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+전|방금(?:\s*전)?",
-        r"|たった今|刚刚|(?:[0-9]+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+前",
-        r"|(?:(?:ends|expires|resets|starts)\s+in\s+)?(?:[0-9]+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)*[0-9]+\s*(?:s|secs?|seconds?)(?:\s+(?:left|remaining))?",
-        r"|[0-9]{1,2}:[0-5][0-9](?::[0-5][0-9])?\s*(?:left|remaining|남음|남았어요|남았습니다)",
-        r"|(?:[0-9]+\s*(?:시간|분)\s*)*[0-9]+\s*초(?:\s*(?:남음|남았어요|남았습니다))?",
-        r"|(?:残り|剩余|还剩|還剩)\s*(?:[0-9]+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*[0-9]+\s*秒",
-        r")\s*[.…‥]*$",
+    // Match the entire annotation, never a prefix of '전화', '후원', or 'left turn'.
+    const EN_UNIT: &str = r"(?:s|secs?|seconds?|m|mins?|minutes?)";
+    let duration = format!(
+        r"(?:(?:[0-9]+|a|an|one)\s*{EN_UNIT}\.?(?:\s+(?:[0-9]+|a|an|one)\s*{EN_UNIT}\.?)*)"
+    );
+    Regex::new(&format!(
+        concat!(
+            r"(?i)^(?:{0}\s+(?:ago|left|remaining)|(?:ends|expires|resets|starts)\s+in\s+{0}|just now",
+            r"|(?:[0-9]+\s*(?:초|분)\s*)+(?:전|남음|남았어요|남았습니다)|방금(?:\s*전)?",
+            r"|[0-9]{{1,2}}:[0-5][0-9]\s*(?:left|remaining|남음|남았어요|남았습니다)",
+            r"|たった今|刚刚|(?:[0-9]+\s*(?:秒|分钟|分鐘|分)\s*)+前",
+            r"|(?:残り|剩余|还剩|還剩)\s*(?:[0-9]+\s*(?:秒|分钟|分鐘|分)\s*)+",
+            r")\s*[.…‥]*$",
+        ),
+        duration
     ))
     .expect("approval ticking annotation regex")
 });

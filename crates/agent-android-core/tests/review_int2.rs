@@ -549,6 +549,7 @@ async fn times_that_mean_something_are_part_of_the_screen() {
         ("30일 후", "1일 후"),
         ("expires in 30 days", "1 day"),
         ("2026-12-25", "2026-12-28"),
+        ("2 hours ago", "1 hour ago"),
     ];
     // In one node, and with the label in a neighbouring node.
     let labelled = |label: &str, value: &str| {
@@ -608,10 +609,10 @@ async fn times_that_mean_something_are_part_of_the_screen() {
         device.act(&value, Some(&receipt)).await.is_ok(),
         "a system bar clock is not part of the screen"
     );
-    // Ticks still drop: a relative age in the past and a countdown that shows seconds.
+    // Only short, explicit relative ages and countdowns can tick.
     for (a, b) in [
         ("3분 전", "2분 전"),
-        ("2 hours ago", "1 hour ago"),
+        ("2 minutes ago", "1 minute ago"),
         ("00:59 left", "00:58 left"),
     ] {
         let device = Device::new();
