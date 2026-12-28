@@ -3360,16 +3360,18 @@ impl ApprovalBroker {
         )
     }
 
-    // A stale screen may cause a new approval prompt only for a genuine, live receipt.
+    // Only a genuine, live receipt for this action can affect its screen stability history.
     pub(crate) fn check_receipt_before_screen_mismatch(
         &self,
         receipt: &ApprovalReceipt,
+        action_digest: &str,
+        package: &str,
         epoch: u64,
     ) -> CoreResult<()> {
         self.check_receipt_at(
             receipt,
-            &receipt.action_digest,
-            &receipt.package,
+            action_digest,
+            package,
             epoch,
             now_epoch_ms(),
             false,

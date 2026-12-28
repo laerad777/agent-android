@@ -494,15 +494,17 @@ async fn an_unreadable_screen_is_bound_to_its_picture_or_refused() {
     let got = device.act(&value, Some(&receipt)).await.unwrap_err();
     assert_eq!(got["error"], "APPROVAL_RECEIPT_REQUIRED", "{got}");
     assert_eq!(device.presses(), 0);
-    // Another package in front, same picture and same unreadable tree: asks again.
+    // A receipt bound to the old package cannot open a new card for the new package.
     let device = Device::new();
     device.backend.state.lock().unwrap().mock_ax_fail = true;
     device.backend.state.lock().unwrap().mock_png_override = Some(light([248, 249, 252]));
     let receipt = device.approve(&device.ask(&value).await);
     device.backend.state.lock().unwrap().foreground_package = "com.other.app".into();
     let got = device.act(&value, Some(&receipt)).await.unwrap_err();
-    assert_eq!(got["error"], "APPROVAL_RECEIPT_REQUIRED", "{got}");
+    assert_eq!(got["error"], "APPROVAL_RECEIPT_BINDING_MISMATCH", "{got}");
     assert_eq!(device.presses(), 0);
+    assert!(got["details"]["card_id"].is_null());
+    assert_ne!(device.ask(&value).await, receipt.card_id);
     // Another activity of the same app: asks again.
     let device = Device::new();
     device.backend.state.lock().unwrap().mock_ax_fail = true;

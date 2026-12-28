@@ -1161,8 +1161,12 @@ impl AndroidClient {
                     "This approval has no screen. It was given before the screen was recorded, so it cannot be pressed. Ask again for the screen that is up.",
                 ));
             } else if receipt.screen_digest != asked_screen_digest {
-                self.approval_broker
-                    .check_receipt_before_screen_mismatch(receipt, current_epoch)?;
+                self.approval_broker.check_receipt_before_screen_mismatch(
+                    receipt,
+                    &expected_action_digest,
+                    expected_pkg,
+                    current_epoch,
+                )?;
                 let still_changing = self.approval_broker.wait_for_stable_screen(
                     &expected_action_digest,
                     &asked_screen_digest,
