@@ -126,6 +126,18 @@ impl Device {
     }
 }
 
+#[tokio::test]
+async fn an_accessibility_notice_in_a_clock_node_requires_a_new_approval() {
+    let device = Device::new();
+    let frame = |notice| screen(&system_ui("TextView", &format!(
+        r#"text="12:35" content-desc="{notice}" resource-id="com.android.systemui:id/clock""#), [30, 0, 300, 65]));
+    let action = json!({"action": "tap", "x": 540, "y": 950});
+    let before = frame("USB device disconnected");
+    let after = frame("USB device connected");
+    assert_eq!(device.swapped(&action, &before, &after).await.unwrap_err()["error"], "APPROVAL_RECEIPT_REQUIRED");
+    assert_eq!(device.presses(), 0);
+}
+
 /// A landscape status bar clock is left out (a clock asks no more at 90 degrees), while a system
 /// dialog an inch below it still counts wherever the press lands.
 #[tokio::test]

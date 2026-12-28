@@ -636,10 +636,14 @@ pub(super) fn is_passive_system_bar(n: &AxNode, g: ScreenGeometry) -> bool {
                 .strip_suffix('%')
                 .and_then(|s| s.parse::<u8>().ok())
                 .is_some_and(|v| v <= 100)
+                && (n.content_desc.trim().is_empty() || n.content_desc.trim() == n.text.trim())
+                && n.state_desc.trim().is_empty()
+                && n.hint.trim().is_empty()
+                && n.error.trim().is_empty()
                 && at_top()
         }
         "clock" | "status_bar_clock" => {
-            // A clock description may include the date, but a notice/action is not a clock.
+            // A notice/action in a clock node is not passive, however familiar its ID.
             static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"(?i)^(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?$")
                     .unwrap()
@@ -647,6 +651,10 @@ pub(super) fn is_passive_system_bar(n: &AxNode, g: ScreenGeometry) -> bool {
             (n.class_name == "android.widget.TextView"
                 || n.class_name == "com.android.systemui.statusbar.policy.Clock")
                 && CLOCK.is_match(n.text.trim())
+                && (n.content_desc.trim().is_empty() || CLOCK.is_match(n.content_desc.trim()))
+                && n.state_desc.trim().is_empty()
+                && n.hint.trim().is_empty()
+                && n.error.trim().is_empty()
                 && at_top()
         }
         "navigation_bar" | "navigation_bar_frame" | "navigation_handle" | "home_handle" => {
