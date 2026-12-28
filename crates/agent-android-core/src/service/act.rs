@@ -3894,8 +3894,9 @@ fn screenshot_hash_without_system_bars(
             || !is_passive_system_bar(n, g) && (!n.text.is_empty() || !n.content_desc.is_empty()))
             && n.bounds.y2() > (f64::from(bottom) / scale).floor() as i32
     });
-    let mut app = image::imageops::crop_imm(&rgba, 0, top, w, bottom - top).to_image();
-    normalize_isolated_caret(&mut app);
+    // An isolated vertical stroke can be a caret, a character or part of a drawn value.
+    // A screenshot alone cannot distinguish them, so bind all pixels in the app area.
+    let app = image::imageops::crop_imm(&rgba, 0, top, w, bottom - top).to_image();
     let lit = app
         .pixels()
         .filter(|p| {
@@ -3919,57 +3920,6 @@ fn screenshot_hash_without_system_bars(
         hasher.update(&rgba.as_raw()[bottom as usize * stride..]);
     }
     Some(format!("{:x}", hasher.finalize()))
-}
-
-/// Ignore at most one isolated caret-like rectangle. Exact color and a one-pixel uniform ring
-/// prevent antialiased glyphs, borders, linework and repeated bars from being smoothed away.
-fn normalize_isolated_caret(img: &mut image::RgbaImage) {
-    let (w, h) = img.dimensions();
-    if w < 6 || h < 20 {
-        return;
-    }
-    let mut candidate = None;
-    for y in 1..h - 17 {
-        for x in 1..w - 1 {
-            let ink = *img.get_pixel(x, y);
-            let bg = *img.get_pixel(x - 1, y);
-            if ink[3] != 255
-                || bg[3] != 255
-                || img.get_pixel(x, y - 1) != &bg
-                || (0..3).any(|i| ink[i].abs_diff(bg[i]) < 85)
-            {
-                continue;
-            }
-            let right = (x + 1..=(x + 4).min(w - 1)).find(|&i| img.get_pixel(i, y) != &ink);
-            let end = (y + 1..=(y + 80).min(h - 1)).find(|&i| img.get_pixel(x, i) != &ink);
-            if let (Some(right), Some(end)) = (right, end)
-                && end - y >= 16
-                && end - y >= (right - x) * 6
-                && (y - 1..=end).all(|j| {
-                    (x - 1..=right).all(|i| {
-                        img.get_pixel(i, j)
-                            == if i == x - 1 || i == right || j == y - 1 || j == end {
-                                &bg
-                            } else {
-                                &ink
-                            }
-                    })
-                })
-            {
-                if candidate.is_some() {
-                    return;
-                }
-                candidate = Some((x, y, right, end, bg));
-            }
-        }
-    }
-    if let Some((x, y, right, end, bg)) = candidate {
-        for j in y..end {
-            for i in x..right {
-                img.put_pixel(i, j, bg);
-            }
-        }
-    }
 }
 
 fn read_failure(err: &CoreError) -> String {

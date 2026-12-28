@@ -436,7 +436,7 @@ async fn black_content_with_visible_system_bars_is_not_approvable() {
 }
 
 #[tokio::test]
-async fn only_the_isolated_caret_not_the_content_can_disappear() {
+async fn a_pixel_only_vertical_stroke_is_not_assumed_to_be_a_caret() {
     let value = json!({"action": "tap", "x": 540, "y": 950});
     let frame = |caret: bool, content_x: u32| {
         let mut img = image::RgbaImage::from_pixel(540, 1200, image::Rgba([248, 249, 252, 255]));
@@ -454,9 +454,11 @@ async fn only_the_isolated_caret_not_the_content_can_disappear() {
         }
         png(img)
     };
+    // The isolated stroke alone could be a real caret, a | or l, or a drawn numeral 1.
     for (before, after, offset, press) in [
-        (false, true, 40, true),
-        (true, false, 40, true),
+        (false, false, 40, true),
+        (false, true, 40, false),
+        (true, false, 40, false),
         (false, true, 120, false),
     ] {
         let device = Device::new();
