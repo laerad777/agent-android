@@ -9,7 +9,7 @@ use agent_android_protocol::{
     SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
     resolve_button_keycode, resolve_key_spec, scroll_swipe_coords,
 };
-use agent_android_vision::{CoordinateSpace, is_blank_screenshot, visual_top_banner_hint};
+use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -1096,12 +1096,7 @@ impl AndroidClient {
             && (action_is_risky || req.approval_receipt.is_some())
         {
             match self
-                .unreadable_screen_binding(
-                    serial_opt,
-                    req.display_id,
-                    fg_state.as_ref(),
-                    asked_nodes,
-                )
+                .unreadable_screen_binding(serial_opt, req_display, fg_state.as_ref(), asked_nodes)
                 .await
             {
                 Ok(line) => {
@@ -1723,7 +1718,7 @@ impl AndroidClient {
             if asked_unreadable {
                 let fg_now = self.backend.get_foreground_state(serial_opt).await.ok();
                 match self
-                    .unreadable_screen_binding(serial_opt, req.display_id, fg_now.as_ref(), nodes)
+                    .unreadable_screen_binding(serial_opt, req_display, fg_now.as_ref(), nodes)
                     .await
                 {
                     Ok(line) => judged_screen_now.push(line),
@@ -2865,15 +2860,19 @@ impl AndroidClient {
             .capture_screen(serial, true, display_id, Some(Duration::from_secs(5)))
             .await
             .map_err(|_| refused())?;
-        if capture.capture_blocked
-            || capture.flag_secure
-            || capture.png_bytes.is_empty()
-            || is_blank_screenshot(&capture.png_bytes)
-        {
+        if capture.capture_blocked || capture.flag_secure || capture.png_bytes.is_empty() {
             return Err(refused());
         }
-        let picture =
-            screenshot_hash_without_system_bars(&capture.png_bytes, nodes).ok_or_else(refused)?;
+        let geometry = if display_id.is_some() {
+            self.backend
+                .get_geometry(serial, display_id)
+                .await
+                .map_err(|_| refused())?
+        } else {
+            capture.geometry
+        };
+        let picture = screenshot_hash_without_system_bars(&capture.png_bytes, nodes, geometry)
+            .ok_or_else(refused)?;
         let package = fg
             .and_then(|f| {
                 f.focused_package
@@ -3795,53 +3794,130 @@ pub(super) struct PressScreen {
 
 pub(super) const SILENT_WEB_PAGE: &str = "the web page there exposes no content";
 
-/// SHA-256 over the decoded pixels rows that lie between the system bars: the status bar at the
-/// top and the navigation bar at the bottom, from the system UI nodes if they are known, else the
-/// fractions the observe noise filter uses. `None` when the picture cannot be decoded.
-fn screenshot_hash_without_system_bars(png: &[u8], nodes: &[AxNode]) -> Option<String> {
-    let image = image::load_from_memory(png).ok()?;
-    let rgb = image.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    if w == 0 || h == 0 {
+/// Check the app area for a protected black capture, then bind its pixels. When AX does not
+/// identify the system bars, infer a band only when an edge strip is visually separated from
+/// the content. Do not discard the edges of an ordinary full-bleed app screenshot.
+fn screenshot_hash_without_system_bars(
+    png: &[u8],
+    nodes: &[AxNode],
+    g: ScreenGeometry,
+) -> Option<String> {
+    let rgba = image::load_from_memory(png).ok()?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || g.height == 0 {
         return None;
     }
-    let cut = ((f64::from(h) * 0.065).round() as u32).max(1);
-    let mut top = (f64::from(h) * 0.065).round() as u32;
-    let mut bottom = h.saturating_sub(cut);
-    let mut top_bar = 0u32;
-    let mut bottom_bar = h;
-    for n in nodes.iter().filter(|n| n.package == "com.android.systemui") {
-        if n.bounds.width <= 0 || n.bounds.height <= 0 {
-            continue;
-        }
-        let y = n.bounds.y.max(0) as u32;
-        let y2 = n.bounds.y2().max(0) as u32;
-        if y2 <= h / 8 {
-            top_bar = top_bar.max(y2.min(h));
-        }
-        if y >= h.saturating_sub(h / 8) {
-            bottom_bar = bottom_bar.min(y.min(h));
+    let scale = f64::from(h) / f64::from(g.height);
+    let to_px = |v: f64| (v * scale).round() as u32;
+    let dpi = f64::from(g.density_dpi) / 160.0;
+    let mut top = None;
+    let mut bottom = None;
+    for n in nodes.iter().filter(|n| is_passive_system_bar(n, g)) {
+        if let Some(a) = n.window_bounds
+            && a.width >= g.width as i32 / 2
+        {
+            if a.y == 0 {
+                top = Some(to_px(f64::from(a.y2())).min(h));
+            } else if a.y2() == g.height as i32 {
+                bottom = Some(to_px(f64::from(a.y)).min(h));
+            }
         }
     }
-    if top_bar > 0 {
-        top = top.max(top_bar);
-    }
-    if bottom_bar < h {
-        bottom = bottom.min(bottom_bar);
-    }
+    let strip = |max: u32, reverse: bool| {
+        let at = |x, y| *rgba.get_pixel(x, if reverse { h - 1 - y } else { y });
+        let base = at(0, 0);
+        (1..=max.min(h / 4))
+            .find(|&y| {
+                let inner = at(0, y);
+                inner != base
+                    && (0..w).all(|x| at(x, 0) == base && at(x, y - 1) == base && at(x, y) == inner)
+            })
+            .unwrap_or(0)
+    };
+    let top = top.unwrap_or_else(|| strip(to_px(48.0 * dpi), false));
+    let bottom = bottom.unwrap_or_else(|| h - strip(to_px(64.0 * dpi), true));
     if top >= bottom {
-        top = 0;
-        bottom = h;
+        return None;
+    }
+    let top_clickable = nodes.iter().any(|n| {
+        (n.clickable
+            || n.long_clickable
+            || !is_passive_system_bar(n, g) && (!n.text.is_empty() || !n.content_desc.is_empty()))
+            && n.bounds.y < 0i32.max((f64::from(top) / scale).ceil() as i32)
+    });
+    let bottom_clickable = nodes.iter().any(|n| {
+        (n.clickable
+            || n.long_clickable
+            || !is_passive_system_bar(n, g) && (!n.text.is_empty() || !n.content_desc.is_empty()))
+            && n.bounds.y2() > (f64::from(bottom) / scale).floor() as i32
+    });
+    let mut app = image::imageops::crop_imm(&rgba, 0, top, w, bottom - top).to_image();
+    normalize_isolated_caret(&mut app);
+    let lit = app
+        .pixels()
+        .filter(|p| {
+            p[3] != 0
+                && (299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])) >= 8000
+        })
+        .count();
+    if lit * 100 <= app.width() as usize * app.height() as usize * 2 {
+        return None;
     }
     let mut hasher = Sha256::new();
-    hasher.update(w.to_be_bytes());
-    hasher.update(h.to_be_bytes());
-    hasher.update(top.to_be_bytes());
-    hasher.update(bottom.to_be_bytes());
-    for y in top..bottom {
-        for x in 0..w {
-            let p = rgb.get_pixel(x, y);
-            hasher.update([p[0], p[1], p[2]]);
+    for dim in [w, h, top, bottom] {
+        hasher.update(dim.to_be_bytes());
+    }
+    let stride = w as usize * 4;
+    if top_clickable {
+        hasher.update(&rgba.as_raw()[..top as usize * stride]);
+    }
+    hasher.update(app.as_raw());
+    if bottom_clickable {
+        hasher.update(&rgba.as_raw()[bottom as usize * stride..]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Ignore at most one isolated caret-like rectangle. Exact color and a one-pixel uniform ring
+/// prevent antialiased glyphs, borders, linework and repeated bars from being smoothed away.
+fn normalize_isolated_caret(img: &mut image::RgbaImage) {
+    let (w, h) = img.dimensions();
+    if w < 6 || h < 20 {
+        return;
+    }
+    let mut candidate = None;
+    for y in 1..h - 17 {
+        for x in 1..w - 1 {
+            let ink = *img.get_pixel(x, y);
+            let bg = *img.get_pixel(x - 1, y);
+            if ink[3] != 255
+                || bg[3] != 255
+                || img.get_pixel(x, y - 1) != &bg
+                || (0..3).any(|i| ink[i].abs_diff(bg[i]) < 85)
+            {
+                continue;
+            }
+            let right = (x + 1..=(x + 4).min(w - 1)).find(|&i| img.get_pixel(i, y) != &ink);
+            let end = (y + 1..=(y + 80).min(h - 1)).find(|&i| img.get_pixel(x, i) != &ink);
+            if let (Some(right), Some(end)) = (right, end)
+                && end - y >= 16
+                && end - y >= (right - x) * 6
+                && (y - 1..=end).all(|j| {
+                    (x - 1..=right).all(|i| {
+                        img.get_pixel(i, j)
+                            == if i == x - 1 || i == right || j == y - 1 || j == end {
+                                &bg
+                            } else {
+                                &ink
+                            }
+                    })
+                })
+            {
+                if candidate.is_some() {
+                    return;
+                }
+                candidate = Some((x, y, right, end, bg));
+            }
         }
     }
     if let Some((x, y, right, end, bg)) = candidate {

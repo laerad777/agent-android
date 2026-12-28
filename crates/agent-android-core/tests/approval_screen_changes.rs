@@ -398,3 +398,71 @@ async fn a_new_picture_restarts_the_quiet_period_and_then_can_be_approved() {
     assert_eq!(device.presses(), 1);
 }
 
+fn png(img: image::RgbaImage) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn black_content_with_visible_system_bars_is_not_approvable() {
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    for (first, last) in [(0, 42), (1150, 1200)] {
+        let mut img = image::RgbaImage::from_pixel(540, 1200, image::Rgba([0, 0, 0, 255]));
+        for y in first..last {
+            for x in 0..540 {
+                img.put_pixel(x, y, image::Rgba([242, 242, 242, 255]));
+            }
+        }
+        let device = Device::new();
+        {
+            let mut st = device.backend.state.lock().unwrap();
+            st.mock_ax_fail = true;
+            st.mock_png_override = Some(png(img));
+        }
+        let refusal = device.act(&value, None).await.unwrap_err();
+        assert_eq!(refusal["error"], "SCREEN_UNREADABLE", "{refusal}");
+        assert!(refusal["details"]["card_id"].is_null());
+        assert_eq!(device.presses(), 0);
+    }
+}
+
+#[tokio::test]
+async fn only_the_isolated_caret_not_the_content_can_disappear() {
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    let frame = |caret: bool, content_x: u32| {
+        let mut img = image::RgbaImage::from_pixel(540, 1200, image::Rgba([248, 249, 252, 255]));
+        for y in 400..460 {
+            for x in content_x..content_x + 60 {
+                img.put_pixel(x, y, image::Rgba([10, 20, 30, 255]));
+            }
+        }
+        if caret {
+            for y in 700..740 {
+                for x in 300..304 {
+                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                }
+            }
+        }
+        png(img)
+    };
+    for (before, after, offset, press) in [
+        (false, true, 40, true),
+        (true, false, 40, true),
+        (false, true, 120, false),
+    ] {
+        let device = Device::new();
+        {
+            let mut st = device.backend.state.lock().unwrap();
+            st.mock_ax_fail = true;
+            st.mock_png_override = Some(frame(before, 40));
+        }
+        let approval = device.approve(&device.ask(&value).await);
+        device.backend.state.lock().unwrap().mock_png_override = Some(frame(after, offset));
+        let result = device.act(&value, Some(&approval)).await;
+        assert_eq!(result.is_ok(), press, "{result:?}");
+        assert_eq!(device.presses(), usize::from(press));
+    }
+}
