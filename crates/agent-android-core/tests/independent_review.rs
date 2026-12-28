@@ -272,6 +272,32 @@ fn ordinary_numbers_remain_visible() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+#[test]
+fn review_masks_keep_only_numbers_safe_to_show() {
+    use agent_android_core::approval::masked_screen;
+    let mut count = 0;
+    let mut mismatches = Vec::new();
+    for row in include_str!("review_masks.tsv")
+        .lines()
+        .filter(|row| !row.starts_with('#'))
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [cue, input, expected] = fields[..] else {
+            panic!("bad mask row: {row}")
+        };
+        let masked = masked_screen(&[cue.into(), input.into()]);
+        count += 1;
+        if masked[1] != expected {
+            mismatches.push(format!(
+                "{cue:?} / {input:?}: expected {expected:?}, got {:?}",
+                masked[1]
+            ));
+        }
+    }
+    assert_eq!(count, 30);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// A person must be able to see from the message what changed.
 #[tokio::test]
 async fn a_changed_quantity_is_named_on_a_page_with_a_product_code() {

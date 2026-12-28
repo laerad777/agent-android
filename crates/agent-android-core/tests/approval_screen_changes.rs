@@ -304,13 +304,19 @@ async fn measured_inset_on_secondary_display_and_unidentified_system_text() {
 
 #[tokio::test]
 async fn manually_classified_text_pairs_in_both_orientations() {
+    check_text_pairs(include_str!("approval_text_cases.tsv"), 73).await;
+}
+
+#[tokio::test]
+async fn review_text_pairs_in_both_orientations() {
+    check_text_pairs(include_str!("review_pairs.tsv"), 40).await;
+}
+
+async fn check_text_pairs(table: &str, expected_pairs: usize) {
     let mut cases = 0;
     let mut errors = Vec::new();
     let value = json!({"action": "tap", "x": 540, "y": 950});
-    for row in include_str!("approval_text_cases.tsv")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-    {
+    for row in table.lines().filter(|s| !s.starts_with('#')) {
         let fields: Vec<_> = row.split('\t').collect();
         let [approved, changed, plain, button, seek] = fields[..] else {
             panic!("bad case: {row}");
@@ -351,7 +357,7 @@ async fn manually_classified_text_pairs_in_both_orientations() {
             }
         }
     }
-    assert_eq!(cases, 438);
+    assert_eq!(cases, expected_pairs * 6);
     assert!(
         errors.is_empty(),
         "{} of {cases} failed:\n{}",
