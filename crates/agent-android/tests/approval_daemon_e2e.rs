@@ -22,6 +22,7 @@ case "$*" in
   *"--once inject_tap"*) echo tap >> "$d/pressed"; echo '{{"ok":true}}' ;;
   *"wm size"*) echo 'Physical size: 1080x2400' ;;
   *"wm density"*) echo 'Physical density: 420' ;;
+  *"dumpsys display"*) echo 'mCurrentOrientation=0' ;;
 esac
 exit 0
 "#,
