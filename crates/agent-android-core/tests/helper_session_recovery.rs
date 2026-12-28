@@ -325,7 +325,7 @@ async fn secondary_coordinate_action_retries_geometry_on_the_same_display() {
 }
 
 #[tokio::test]
-async fn primary_defaults_are_for_status_not_approval_or_coordinate_conversion() {
+async fn missing_primary_geometry_is_disclosed_and_never_used_for_coordinate_conversion() {
     let device = Device::new(|_, command| match command {
         "dump" => Reply::Json(r#"{"ok":true,"nodes":[{"text":"Transfer funds","class_name":"android.widget.Button","clickable":true,"visible":true,"bounds":{"x":0,"y":0,"width":100,"height":100}}]}"#),
         _ => OK,
@@ -342,6 +342,15 @@ async fn primary_defaults_are_for_status_not_approval_or_coordinate_conversion()
             ..Default::default()
         };
         let error = client.act(&request).await.unwrap_err();
+        assert_eq!(error.code(), "APPROVAL_RECEIPT_REQUIRED", "{error}");
+        let envelope = error.to_json_envelope();
+        let card_id = envelope["details"]["card_id"].as_str().unwrap();
+        let card = client.approval_broker().get_card(card_id).unwrap();
+        assert!(card.summary.contains("The picture could not be checked."));
+        let raw = AndroidAction {
+            x: Some(50.0), y: Some(50.0), selector: None, ..request
+        };
+        let error = client.act(&raw).await.unwrap_err();
         assert_eq!(error.code(), "GEOMETRY_UNAVAILABLE", "{error}");
         assert!(error.to_string().contains("display 0"), "{error}");
     }
