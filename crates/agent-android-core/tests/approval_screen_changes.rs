@@ -359,3 +359,42 @@ async fn manually_classified_text_pairs_in_both_orientations() {
         errors.join("\n")
     );
 }
+
+#[tokio::test]
+async fn a_new_picture_restarts_the_quiet_period_and_then_can_be_approved() {
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    let badge = |n| screen(&text(&format!("알림 {n}"), 200));
+    let device = Device::new();
+    device.show(&badge(3));
+    let first = device.approve(&device.ask(&value).await);
+    device.show(&badge(4));
+    let changed = device.act(&value, Some(&first)).await.unwrap_err();
+    assert!(
+        changed["message"]
+            .as_str()
+            .unwrap()
+            .contains("came: 알림 4")
+    );
+    let second = device.approve(changed["details"]["card_id"].as_str().unwrap());
+    device.show(&badge(5));
+    let refused = device.act(&value, Some(&second)).await.unwrap_err();
+    assert_eq!(refused["details"]["keeps_changing"], true);
+    assert!(refused["details"]["card_id"].is_null());
+    tokio::time::sleep(Duration::from_millis(1550)).await;
+    device.show(&badge(6));
+    let refused = device.act(&value, None).await.unwrap_err();
+    assert_eq!(refused["details"]["keeps_changing"], true);
+    assert!(refused["details"]["card_id"].is_null());
+    assert_eq!(device.presses(), 0);
+    tokio::time::sleep(Duration::from_millis(1550)).await;
+    let third = device.approve(&device.ask(&value).await);
+    device.act(&value, Some(&third)).await.unwrap();
+    assert_eq!(device.presses(), 1);
+    device.show(&badge(7));
+    let fourth = device.approve(&device.ask(&value).await);
+    device.show(&badge(8));
+    let changed_after_success = device.act(&value, Some(&fourth)).await.unwrap_err();
+    assert!(changed_after_success["details"]["card_id"].is_string());
+    assert_eq!(device.presses(), 1);
+}
+

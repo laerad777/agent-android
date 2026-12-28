@@ -1130,6 +1130,30 @@ impl AndroidClient {
             said
         };
         self.approval_broker.remember_last_screen(&asked_screen);
+        let args_val = approval_args(req);
+        let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
+        let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
+        let sess_id = req.session_key.as_deref().unwrap_or("");
+        let expected_pkg = target_package
+            .or_else(|| effective_fg_pkgs.first().map(String::as_str))
+            .unwrap_or("");
+        let binding = self
+            .approval_broker
+            .bind(sess_id, &dev_id, &lease_id, &act_name, &args_val);
+        let expected_action_digest =
+            crate::approval::approval_action_digest(&binding, expected_pkg);
+        let current_epoch = req
+            .control_epoch
+            .unwrap_or_else(|| self.effective_current_epoch().unwrap_or(0));
+        let changing = || {
+            CoreError::policy_with_details(
+                "APPROVAL_RECEIPT_REQUIRED",
+                format!(
+                    "Action '{act_name}' was not sent: its screen keeps changing. No new card was opened. Retry when the screen has stayed still, or let the person do it on the phone."
+                ),
+                json!({ "keeps_changing": true, "package": expected_pkg, "action_digest": expected_action_digest }),
+            )
+        };
         // A receipt covers the screen it was given for, and no other. Checked before the receipt
         // is consumed, so a mismatch asks again instead of burning it. One minted before a screen
         // was recorded has none, and is refused without a press. A clock, a battery, an animation
@@ -1143,6 +1167,13 @@ impl AndroidClient {
                     "This approval has no screen. It was given before the screen was recorded, so it cannot be pressed. Ask again for the screen that is up.",
                 ));
             } else if receipt.screen_digest != asked_screen_digest {
+                self.approval_broker
+                    .check_receipt_before_screen_mismatch(receipt, current_epoch)?;
+                let still_changing = self.approval_broker.wait_for_stable_screen(
+                    &expected_action_digest,
+                    &asked_screen_digest,
+                    Some(&receipt.receipt_id),
+                )?;
                 let now = crate::approval::masked_screen(&asked_screen);
                 let (went, came) = self
                     .approval_broker
@@ -1158,18 +1189,23 @@ impl AndroidClient {
                         screen_lines(&came)
                     )
                 };
+                if still_changing {
+                    return Err(CoreError::policy_with_details(
+                        "APPROVAL_RECEIPT_REQUIRED",
+                        format!(
+                            "The screen keeps changing ({changed}). Nothing was pressed and no new card was opened. Retry when it stays still, or let the person do it on the phone."
+                        ),
+                        json!({"keeps_changing": true, "went": went, "came": came}),
+                    ));
+                }
                 // The receipt is not spent. A card for the screen that is up is opened now, so
                 // the next approval is of that screen.
-                let fresh_args = approval_args(req);
-                let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
-                let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
-                let sess_id = req.session_key.as_deref().unwrap_or("");
                 let card = self.approval_broker.find_or_request_approval_for_screen(
                     sess_id,
                     &dev_id,
                     &lease_id,
                     &act_name,
-                    &fresh_args,
+                    &args_val,
                     format!(
                         "Approve '{act_name}' on the screen that is up now{} ({changed})",
                         pressed_name()
@@ -1191,21 +1227,6 @@ impl AndroidClient {
             }
         }
         if policy_res.is_ok() && (action_is_risky || req.approval_receipt.is_some()) {
-            let args_val = approval_args(req);
-            let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
-            let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
-            let sess_id = req.session_key.as_deref().unwrap_or("");
-            let expected_pkg = target_package
-                .or_else(|| effective_fg_pkgs.first().map(String::as_str))
-                .unwrap_or("");
-            let binding = self
-                .approval_broker
-                .bind(sess_id, &dev_id, &lease_id, &act_name, &args_val);
-            let expected_action_digest =
-                crate::approval::approval_action_digest(&binding, expected_pkg);
-            let current_epoch = req
-                .control_epoch
-                .unwrap_or_else(|| self.effective_current_epoch().unwrap_or(0));
             if let Err(e) = crate::policy::evaluate_risky_action_gate(
                 self.policy.approval_mode,
                 req.confirm_risky,
@@ -1218,6 +1239,13 @@ impl AndroidClient {
                 if self.policy.approval_mode == ApprovalPolicyMode::BrokerRequired
                     && e.code() == "APPROVAL_RECEIPT_REQUIRED"
                 {
+                    if self.approval_broker.wait_for_stable_screen(
+                        &expected_action_digest,
+                        &asked_screen_digest,
+                        None,
+                    )? {
+                        return Err(changing());
+                    }
                     let pkg_display = if expected_pkg.is_empty() {
                         "device"
                     } else {
@@ -1794,6 +1822,22 @@ impl AndroidClient {
             let same = first_shown
                 .as_ref()
                 .is_some_and(|first| *first == judged_screen_now);
+            if let Some(receipt) = req.approval_receipt.as_ref()
+                && judged_screen_now != asked_screen
+            {
+                let digest = self.approval_broker.screen_digest(&judged_screen_now);
+                if self.approval_broker.wait_for_stable_screen(
+                    &expected_action_digest,
+                    &digest,
+                    Some(&receipt.receipt_id),
+                )? {
+                    return Err(changing());
+                }
+                return Err(CoreError::policy(
+                    "APPROVAL_RECEIPT_REQUIRED",
+                    "The screen read again before the press is not the one that was approved. Nothing was pressed: send the action again to get an approval card for this screen.",
+                ));
+            }
 
             // The label gates and the block lists, for what is named there now.
             let mut label = if act_name == "press_button" {
@@ -1867,13 +1911,6 @@ impl AndroidClient {
             }
             if let Some(risk) = &risk {
                 judge_second(risk.clone(), same)?;
-            }
-            // A receipt is of one screen, risky words on the next one or not.
-            if req.approval_receipt.is_some() && judged_screen_now != asked_screen {
-                return Err(CoreError::policy(
-                    "APPROVAL_RECEIPT_REQUIRED",
-                    "The screen read again before the press is not the one that was approved. Nothing was pressed: send the action again to get an approval card for this screen.",
-                ));
             }
 
             // The guards against pressing twice count what is pressed now.
@@ -2671,6 +2708,12 @@ impl AndroidClient {
 
         match exec_res {
             Ok(mut data) => {
+                if req.approval_receipt.is_some()
+                    && data.get("ok").and_then(Value::as_bool) != Some(false)
+                {
+                    self.approval_broker
+                        .clear_screen_instability(&expected_action_digest);
+                }
                 req_id_guard.commit(Outcome::Done);
                 // Arm post-action scrcpy frame freshness barrier before observe_after
                 self.backend.arm_post_action_frame_barrier(serial_opt).await;
@@ -3801,7 +3844,13 @@ fn screenshot_hash_without_system_bars(png: &[u8], nodes: &[AxNode]) -> Option<S
             hasher.update([p[0], p[1], p[2]]);
         }
     }
-    Some(format!("{:x}", hasher.finalize()))
+    if let Some((x, y, right, end, bg)) = candidate {
+        for j in y..end {
+            for i in x..right {
+                img.put_pixel(i, j, bg);
+            }
+        }
+    }
 }
 
 fn read_failure(err: &CoreError) -> String {

@@ -47,6 +47,28 @@ const WEBAUTHN_FLAG_UP: u8 = 0x01;
 /// WebAuthn authenticatorData User Verified (UV) flag bit.
 const WEBAUTHN_FLAG_UV: u8 = 0x04;
 
+const SCREEN_STABLE_MS: u64 = 1500;
+const SCREEN_HISTORY_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ScreenInstability {
+    first_receipt: String,
+    quiet_required: bool,
+    latest_digest: String,
+    changed_at: u64,
+    observed_at: u64,
+}
+
+impl ScreenInstability {
+    fn observe(&mut self, digest: &str, now: u64) {
+        if digest != self.latest_digest || now < self.changed_at {
+            self.latest_digest = digest.to_string();
+            self.changed_at = now;
+        }
+        self.observed_at = now;
+    }
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1461,6 +1483,8 @@ struct BrokerState {
     /// does not match can say what changed. Kept with the cards; a restart reads the same file.
     #[serde(default)]
     shown_screens: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    unstable_screens: HashMap<String, ScreenInstability>,
 }
 
 /// Thread-safe, optionally `0600` disk-persisted gateway-enforced human approval broker.
@@ -2960,6 +2984,61 @@ impl ApprovalBroker {
         let _ = self.persist_to_disk_locked(&st);
     }
 
+    /// Track distinct approvals that missed their screen. With no failed approval this is an
+    /// observation on a request for a card, including while card creation is suppressed.
+    pub(crate) fn wait_for_stable_screen(
+        &self,
+        action_digest: &str,
+        screen_digest: &str,
+        failed_receipt: Option<&str>,
+    ) -> CoreResult<bool> {
+        let _gate = self.acquire_disk_gate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let now = now_epoch_ms();
+        st.unstable_screens
+            .retain(|_, entry| now.saturating_sub(entry.observed_at) < SCREEN_HISTORY_MS);
+        if let Some(entry) = st.unstable_screens.get_mut(action_digest) {
+            let new_picture = screen_digest != entry.latest_digest;
+            entry.observe(screen_digest, now);
+            if failed_receipt.is_some_and(|receipt| new_picture || receipt != entry.first_receipt) {
+                entry.quiet_required = true;
+            }
+            let blocked =
+                entry.quiet_required && now.saturating_sub(entry.changed_at) < SCREEN_STABLE_MS;
+            if entry.quiet_required && !blocked {
+                st.unstable_screens.remove(action_digest);
+            }
+            self.persist_to_disk_locked(&st)?;
+            return Ok(blocked);
+        }
+        if let Some(receipt) = failed_receipt {
+            st.unstable_screens.insert(
+                action_digest.to_string(),
+                ScreenInstability {
+                    first_receipt: receipt.to_string(),
+                    quiet_required: false,
+                    latest_digest: screen_digest.to_string(),
+                    changed_at: now,
+                    observed_at: now,
+                },
+            );
+            self.persist_to_disk_locked(&st)?;
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn clear_screen_instability(&self, action_digest: &str) {
+        let Ok(_gate) = self.acquire_disk_gate() else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        if st.unstable_screens.remove(action_digest).is_some() {
+            let _ = self.persist_to_disk_locked(&st);
+        }
+    }
+
     /// The screen lines remembered for `digest`, if this broker still has them.
     pub fn shown_for(&self, digest: &str) -> Option<Vec<String>> {
         let _gate = self.acquire_disk_gate().ok();
@@ -3102,6 +3181,42 @@ impl ApprovalBroker {
         current_control_epoch: u64,
         now_ms: u64,
     ) -> CoreResult<VerifiedApprovalReceipt> {
+        self.check_receipt_at(
+            receipt,
+            expected_action_digest,
+            expected_package,
+            current_control_epoch,
+            now_ms,
+            true,
+        )
+    }
+
+    // A stale screen may cause a new approval prompt only for a genuine, live receipt.
+    pub(crate) fn check_receipt_before_screen_mismatch(
+        &self,
+        receipt: &ApprovalReceipt,
+        epoch: u64,
+    ) -> CoreResult<()> {
+        self.check_receipt_at(
+            receipt,
+            &receipt.action_digest,
+            &receipt.package,
+            epoch,
+            now_epoch_ms(),
+            false,
+        )
+        .map(drop)
+    }
+
+    fn check_receipt_at(
+        &self,
+        receipt: &ApprovalReceipt,
+        expected_action_digest: &str,
+        expected_package: &str,
+        current_control_epoch: u64,
+        now_ms: u64,
+        consume: bool,
+    ) -> CoreResult<VerifiedApprovalReceipt> {
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
@@ -3143,9 +3258,11 @@ impl ApprovalBroker {
             ));
         }
         // Authentic and fresh: burn it now so any mismatch below cannot be retried.
-        st.consumed_receipts
-            .insert(receipt.receipt_id.clone(), receipt.expires_at_ms);
-        self.persist_to_disk_locked(&st)?;
+        if consume {
+            st.consumed_receipts
+                .insert(receipt.receipt_id.clone(), receipt.expires_at_ms);
+            self.persist_to_disk_locked(&st)?;
+        }
         let pkg_ok = receipt
             .package
             .eq_ignore_ascii_case(expected_package.trim());
