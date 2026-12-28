@@ -2718,8 +2718,9 @@ fn code_cue() -> &'static regex::Regex {
         regex::Regex::new(concat!(
             r"(?i)(?:인증\s*(?:번호|코드)|보안\s*(?:번호|코드)|확인\s*코드|",
             r"본인\s*확인\s*(?:번호|코드)|승인\s*(?:번호|코드)|비밀\s*번호|",
-            r"일\s*회용\s*(?:번호|비밀번호|코드)|코드|",
-            r"(?-u:\b)(?:otp|passcode|pin|code)(?-u:\b))",
+            r"(?:일\s*회용|일\s*회\s*사용)\s*(?:번호|비밀번호|코드)|",
+            r"(?-u:\b)(?:otp|one[- ]time (?:code|password|pin)|passcode|pin|cvv|cvc|",
+            r"(?:verification|security|authentication|auth|confirmation|2fa|mfa|login|access)\s+code)(?-u:\b))",
         ))
         .unwrap()
     });
@@ -2733,34 +2734,110 @@ fn has_code_cue(text: &str) -> bool {
 pub(crate) fn screen_has_code_cue(lines: &[String]) -> bool {
     lines
         .iter()
-        .any(|line| line.split('\u{1f}').any(has_code_cue))
+        .any(|line| visible_fields(drop_comparison_tag(line)).any(has_code_cue))
+}
+
+fn visible_fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split('\u{1f}')
+        .enumerate()
+        .filter_map(|(i, text)| matches!(i, 0 | 1 | 4).then_some(text))
+}
+
+fn short_security_code(text: &str) -> bool {
+    static CUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?-u:\b)(?:security\s+code|cvv|cvc)(?-u:\b)").unwrap()
+    });
+    CUE.is_match(text)
+}
+
+fn decimal_count(text: &str) -> usize {
+    decimal_matches(text).count()
+}
+
+fn decimal_matches(text: &str) -> regex::Matches<'static, '_> {
+    static DIGIT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{Nd}").unwrap());
+    DIGIT.find_iter(text)
 }
 
 /// Redact before rendering a refusal or writing a card. Use the whole screen as context so
 /// a label and neighbouring digit boxes are handled together, including non-editable boxes.
 pub fn masked_screen(lines: &[String]) -> Vec<String> {
     let code_screen = screen_has_code_cue(lines);
+    let three_digit_security = code_screen
+        && lines
+            .iter()
+            .any(|line| visible_fields(line).any(short_security_code));
+    // Adjacent numeric-only nodes can be a split field even if each is too short to be a code.
+    // Treat consecutive boxes as a group, not isolated counts with descriptive words.
+    let short_box = |line: &str| {
+        visible_fields(line)
+            .find(|field| !field.trim().is_empty())
+            .map_or(0, |field| {
+                let field = field.trim();
+                let count = decimal_count(field);
+                if (1..=3).contains(&count) && field.chars().count() == count {
+                    count
+                } else {
+                    0
+                }
+            })
+    };
+    let mut boxes_remaining = 0;
     lines
         .iter()
-        .map(|line| {
-            line.split('\u{1f}')
+        .enumerate()
+        .map(|(index, line)| {
+            let digit_box = code_screen
+                && if boxes_remaining != 0 {
+                    boxes_remaining -= 1;
+                    true
+                } else if short_box(line) != 0 {
+                    let mut digits = 0;
+                    let count = lines[index..]
+                        .iter()
+                        .map(|line| short_box(line))
+                        .take_while(|&count| count != 0)
+                        .inspect(|&count| digits += count)
+                        .count();
+                    if count > 1 && digits >= 4 {
+                        boxes_remaining = count - 1;
+                        true
+                    } else {
+                        three_digit_security && short_box(line) == 3
+                    }
+                } else {
+                    false
+                };
+            let visible = drop_comparison_tag(line);
+            let mut safe = visible
+                .split('\u{1f}')
                 .enumerate()
                 .map(|(i, text)| {
                     if matches!(i, 0 | 1 | 4) {
-                        mask_approval_text(text, code_screen)
+                        mask_approval_text_inner(text, code_screen, digit_box)
                     } else {
                         text.to_string()
                     }
                 })
                 .collect::<Vec<_>>()
-                .join("\u{1f}")
+                .join("\u{1f}");
+            safe.push_str(&line[visible.len()..]);
+            safe
         })
         .collect()
 }
 
 pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
+    let trimmed = text.trim();
+    let digits = decimal_count(trimmed);
+    let possible_box = code_screen && digits != 0 && trimmed.chars().count() == digits;
+    mask_approval_text_inner(text, code_screen, possible_box)
+}
+
+fn mask_approval_text_inner(text: &str, code_screen: bool, digit_box: bool) -> String {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\p{Nd}(?:[\p{Zs}.\-‐‑–－]*\p{Nd})*").unwrap()
+        regex::Regex::new(r"\p{Nd}(?:[\p{Zs}\t.\-‐‑–－\u{200B}-\u{200D}\u{2060}]*\p{Nd})*").unwrap()
     });
     static AMOUNT_BEFORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:[₩$€¥£]|금액|잔액|가격|합계|\b(?:amount|balance|price|total|USD|KRW|EUR|JPY|GBP)\b)\s*[:=]?\s*$").unwrap()
@@ -2779,9 +2856,8 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
         let number = found.as_str();
         let before = text[..found.start()].trim_end();
         let after = text[found.end()..].trim_start();
-        let count_digits = |s: &str| s.chars().filter(|c| c.is_numeric()).count();
-        let digits = count_digits(number);
-        let cue_tail = before.trim_end_matches([':', '：', '=', ' ', '(', '“', '"']);
+        let digits = decimal_count(number);
+        let cue_tail = before.trim_end_matches([':', '：', '=', ' ', '(', '[', '“', '"', '-']);
         let explicit_code = code_cue().find_iter(cue_tail).last().is_some_and(|cue| {
             let tail = cue_tail[cue.end()..].trim();
             matches!(tail, "" | "번호" | "코드" | "를" | "을")
@@ -2793,11 +2869,11 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
             && let Some(split) = number.rfind(char::is_whitespace)
         {
             let (first, last) = number.split_at(split);
-            let first_digits = count_digits(first);
+            let first_digits = decimal_count(first);
             let last = last.trim_start();
             if ((4..=8).contains(&first_digits) || explicit_code)
                 && last.chars().all(|c| c.is_ascii_digit() || c == '.')
-                && count_digits(last) >= 4
+                && decimal_count(last) >= 4
             {
                 return format!(
                     "****{}{}",
@@ -2836,23 +2912,24 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
         if (amount || date || date_unit || time) && !explicit_code {
             return number.to_string();
         }
-        if code_screen && (digits <= 8 || explicit_code) {
+        if digit_box && digits <= 3
+            || explicit_code && digits >= 3
+            || code_screen && (4..=8).contains(&digits)
+        {
             return "****".to_string();
         }
         if digits < 6 {
             return number.to_string();
         }
-        let mut left = digits;
-        number
-            .chars()
-            .map(|c| {
-                if !c.is_numeric() {
-                    return c;
-                }
-                left -= 1;
-                if left < 4 { c } else { '*' }
-            })
-            .collect()
+        let mut result = String::with_capacity(number.len());
+        let mut prev = 0;
+        for digit in decimal_matches(number).take(digits - 4) {
+            result.push_str(&number[prev..digit.start()]);
+            result.push('*');
+            prev = digit.end();
+        }
+        result.push_str(&number[prev..]);
+        result
     });
     crate::privacy::redact_text(
         &masked,
@@ -2861,6 +2938,13 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
         None,
     )
     .0
+}
+
+pub(crate) fn drop_comparison_tag(line: &str) -> &str {
+    match line.rsplit_once('\u{1f}') {
+        Some((safe, tag)) if tag.starts_with("masked=") => safe,
+        _ => line,
+    }
 }
 
 /// What changed between the screen an approval was given for and the screen up now: the lines that
@@ -2994,10 +3078,25 @@ impl ApprovalBroker {
         *last = Some(shown.to_vec());
     }
 
+    /// Keep an opaque equality tag for masked lines. It is used only when comparing old and new
+    /// screens, and is never sent as part of a refusal or shown on a card.
+    pub(crate) fn comparison_screen(&self, shown: &[String]) -> Vec<String> {
+        let mut safe = masked_screen(shown);
+        for (original, safe) in shown.iter().zip(&mut safe) {
+            if original != safe {
+                safe.push('\u{1f}');
+                safe.push_str("masked=");
+                safe.push_str(&self.keyed_digest(original.as_bytes()));
+            }
+        }
+        safe
+    }
+
     /// Remember the screen a pending or decided card was asked on. A card that already has a
     /// screen keeps it. Returns the digest now on the card.
     pub fn remember_screen(&self, card_id: &str, shown: &[String]) -> String {
         let digest = self.screen_digest(shown);
+        let safe = self.comparison_screen(shown);
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
@@ -3005,10 +3104,12 @@ impl ApprovalBroker {
             return String::new();
         };
         if card.screen_digest.is_empty() {
-            card.screen_digest = digest;
+            card.screen_digest.clone_from(&digest);
         }
         let kept = card.screen_digest.clone();
-        st.shown_screens.insert(kept.clone(), masked_screen(shown));
+        if kept == digest {
+            st.shown_screens.insert(kept.clone(), safe);
+        }
         let _ = self.persist_to_disk_locked(&st);
         kept
     }
@@ -3018,6 +3119,7 @@ impl ApprovalBroker {
     pub fn note_shown(&self, card_id: &str, shown: &[String]) {
         // Before the gate below: the key is read under it.
         let of_shown = self.screen_digest(shown);
+        let safe = self.comparison_screen(shown);
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);
@@ -3039,7 +3141,7 @@ impl ApprovalBroker {
                 .values()
                 .any(|c| c.screen_digest == *kept && !c.is_expired_at(now_ms))
         });
-        st.shown_screens.insert(digest, masked_screen(shown));
+        st.shown_screens.insert(digest, safe);
         let _ = self.persist_to_disk_locked(&st);
     }
 
@@ -3100,6 +3202,14 @@ impl ApprovalBroker {
 
     /// The screen lines remembered for `digest`, if this broker still has them.
     pub fn shown_for(&self, digest: &str) -> Option<Vec<String>> {
+        self.comparison_screen_for(digest).map(|rows| {
+            rows.into_iter()
+                .map(|line| drop_comparison_tag(&line).to_owned())
+                .collect()
+        })
+    }
+
+    pub(crate) fn comparison_screen_for(&self, digest: &str) -> Option<Vec<String>> {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_from_disk_locked(&mut st);

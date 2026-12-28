@@ -590,5 +590,9 @@ fn loading_legacy_whole_screen_removes_it_and_keeps_human_readable_values() {
         let masked = masked_screen(&["인증번호를 입력하세요".to_string(), keep.to_string()]);
         assert_eq!(masked[1], keep);
     }
-    assert_eq!(masked_screen(&["코드 123456".into()])[0], "코드 ****");
+    assert_eq!(
+        masked_screen(&["인증 코드 123456".into()])[0],
+        "인증 코드 ****"
+    );
+    assert_eq!(masked_screen(&["코드 123456".into()])[0], "코드 **3456");
 }

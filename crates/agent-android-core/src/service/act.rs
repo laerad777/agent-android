@@ -1170,21 +1170,8 @@ impl AndroidClient {
                     &asked_screen_digest,
                     Some(&receipt.receipt_id),
                 )?;
-                let now = crate::approval::masked_screen(&asked_screen);
-                let (went, came) = self
-                    .approval_broker
-                    .shown_for(&receipt.screen_digest)
-                    .map(|approved| crate::approval::screen_change(&approved, &now))
-                    .unwrap_or_else(|| (Vec::new(), now.clone()));
-                let changed = if went.is_empty() && came.is_empty() {
-                    "the order of the screen, or a number that is not shown".to_string()
-                } else {
-                    format!(
-                        "went: {}; came: {}",
-                        screen_lines(&went),
-                        screen_lines(&came)
-                    )
-                };
+                let (changed, went, came) =
+                    self.describe_screen_change(&receipt.screen_digest, &asked_screen);
                 if still_changing {
                     return Err(CoreError::policy_with_details(
                         "APPROVAL_RECEIPT_REQUIRED",
@@ -1830,9 +1817,14 @@ impl AndroidClient {
                 )? {
                     return Err(changing());
                 }
-                return Err(CoreError::policy(
+                let (changed, went, came) =
+                    self.describe_screen_change(&receipt.screen_digest, &judged_screen_now);
+                return Err(CoreError::policy_with_details(
                     "APPROVAL_RECEIPT_REQUIRED",
-                    "The screen read again before the press is not the one that was approved. Nothing was pressed: send the action again to get an approval card for this screen.",
+                    format!(
+                        "The screen read again before the press is not the one that was approved ({changed}). Nothing was pressed: send the action again to get an approval card for this screen."
+                    ),
+                    json!({ "went": went, "came": came }),
                 ));
             }
 
@@ -2783,6 +2775,55 @@ impl AndroidClient {
                 Err(err)
             }
         }
+    }
+
+    fn describe_screen_change(
+        &self,
+        approved_digest: &str,
+        screen: &[String],
+    ) -> (String, Vec<String>, Vec<String>) {
+        use crate::approval::{drop_comparison_tag, screen_change};
+        let now = self.approval_broker.comparison_screen(screen);
+        let (went, came) = self
+            .approval_broker
+            .comparison_screen_for(approved_digest)
+            .map_or_else(
+                || (Vec::new(), now.clone()),
+                |approved| screen_change(&approved, &now),
+            );
+        let hidden: Vec<_> = came
+            .iter()
+            .filter_map(|new| {
+                let visible = drop_comparison_tag(new);
+                went.iter()
+                    .any(|old| old != new && drop_comparison_tag(old) == visible)
+                    .then_some(visible.to_owned())
+            })
+            .collect();
+        let strip_tags = |rows: Vec<String>| {
+            rows.into_iter()
+                .map(|line| drop_comparison_tag(&line).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let went = strip_tags(went);
+        let came = strip_tags(came);
+        let changed = if went.is_empty() && came.is_empty() {
+            "the order of the screen, or a number that is not shown".to_string()
+        } else if hidden.is_empty() {
+            format!(
+                "went: {}; came: {}",
+                screen_lines(&went),
+                screen_lines(&came)
+            )
+        } else {
+            format!(
+                "a hidden number changed in: {}; went: {}; came: {}",
+                screen_lines(&hidden),
+                screen_lines(&went),
+                screen_lines(&came)
+            )
+        };
+        (changed, went, came)
     }
 
     /// What a press would land on, read now. When that fails the nodes of the last observation stand

@@ -239,8 +239,11 @@ fn independent_masks() {
     }
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     assert_eq!(
-        masked_screen(&["OTP를 입력하세요 482913\u{2009}5000원 결제".into()]),
-        ["OTP를 입력하세요 ****\u{2009}5000원 결제"]
+        masked_screen(&[
+            "OTP를 입력하세요".into(),
+            "482913\u{2009}5000원 결제".into()
+        ]),
+        ["OTP를 입력하세요", "****\u{2009}5000원 결제"]
     );
 }
 
@@ -279,6 +282,37 @@ async fn a_changed_quantity_is_named_on_a_page_with_a_product_code() {
     let msg = err["message"].as_str().unwrap();
     assert_eq!(device.presses(), 0);
     assert!(msg.contains("수량 2") && msg.contains("수량 30"), "{msg}");
+}
+
+#[tokio::test]
+async fn a_hidden_number_change_names_its_line_without_showing_its_digits() {
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    let s =
+        |n: &str| screen(&(text("OTP번호", 120) + &text(&format!("문자로 받은 {n} 확인"), 210)));
+    let device = Device::new();
+    let err = device
+        .swapped(&value, &s("246813"), &s("135792"))
+        .await
+        .unwrap_err();
+    let msg = err["message"].as_str().unwrap();
+    assert!(
+        msg.contains("a hidden number changed") && msg.contains("문자로 받은 **** 확인"),
+        "{msg}"
+    );
+    assert_eq!(device.presses(), 0);
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(device._runtime.path().join("approvals.json")).unwrap(),
+    )
+    .unwrap();
+    let texts = [
+        err.to_string(),
+        state["cards"].to_string(),
+        state["shown_screens"].to_string(),
+    ];
+    for said in texts {
+        assert!(!said.contains("246813") && !said.contains("135792"));
+    }
+    assert!(!err.to_string().contains("masked="));
 }
 
 /// Settles again on the picture that was refused first.
