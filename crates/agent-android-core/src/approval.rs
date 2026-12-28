@@ -2711,11 +2711,23 @@ pub fn approval_action_digest(binding: &ApprovalBinding, package: &str) -> Strin
     hex_encode(&hasher.finalize())
 }
 
-fn has_code_cue(text: &str) -> bool {
+fn code_cue() -> &'static regex::Regex {
     static CUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)인증\s*(?:번호|코드)|보안\s*코드|확인\s*코드|일회용\s*(?:번호|비밀번호|코드)|코드|\b(?:otp|passcode|pin|code)\b").unwrap()
+        // ASCII boundaries recognize OTP번호, PIN번호 and OTP를 without matching words like
+        // "option" and "shipping". Korean particles can directly follow the cue.
+        regex::Regex::new(concat!(
+            r"(?i)(?:인증\s*(?:번호|코드)|보안\s*(?:번호|코드)|확인\s*코드|",
+            r"본인\s*확인\s*(?:번호|코드)|승인\s*(?:번호|코드)|비밀\s*번호|",
+            r"일\s*회용\s*(?:번호|비밀번호|코드)|코드|",
+            r"(?-u:\b)(?:otp|passcode|pin|code)(?-u:\b))",
+        ))
+        .unwrap()
     });
-    CUE.is_match(text)
+    &CUE
+}
+
+fn has_code_cue(text: &str) -> bool {
+    code_cue().is_match(text)
 }
 
 pub(crate) fn screen_has_code_cue(lines: &[String]) -> bool {
@@ -2767,9 +2779,33 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
         let number = found.as_str();
         let before = text[..found.start()].trim_end();
         let after = text[found.end()..].trim_start();
-        let digits = number.chars().filter(|c| c.is_numeric()).count();
+        let count_digits = |s: &str| s.chars().filter(|c| c.is_numeric()).count();
+        let digits = count_digits(number);
         let cue_tail = before.trim_end_matches([':', '：', '=', ' ', '(', '“', '"']);
-        let explicit_code = cue_tail.split_whitespace().last().is_some_and(has_code_cue);
+        let explicit_code = code_cue().find_iter(cue_tail).last().is_some_and(|cue| {
+            let tail = cue_tail[cue.end()..].trim();
+            matches!(tail, "" | "번호" | "코드" | "를" | "을")
+        });
+        // Attach a currency suffix to its own amount, not to an earlier code in the same
+        // run. Require a substantial separate value; otherwise the suffix is ambiguous.
+        if code_screen
+            && AMOUNT_AFTER.is_match(after)
+            && let Some(split) = number.rfind(char::is_whitespace)
+        {
+            let (first, last) = number.split_at(split);
+            let first_digits = count_digits(first);
+            let last = last.trim_start();
+            if ((4..=8).contains(&first_digits) || explicit_code)
+                && last.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && count_digits(last) >= 4
+            {
+                return format!(
+                    "****{}{}",
+                    &number[first.trim_end().len()..number.len() - last.len()],
+                    last
+                );
+            }
+        }
         // The numeric run can include the hour of a timestamp, separated by a space.
         let date_part = if after.starts_with(':') {
             number.rsplit_once(' ').map_or(number, |(date, _)| date)
@@ -2787,6 +2823,7 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
             && !number.contains([' ', '-', '.']);
         let amount = AMOUNT_BEFORE.is_match(before)
             || AMOUNT_AFTER.is_match(after)
+                && (!code_screen || !number.contains(char::is_whitespace))
             || groups
                 .iter()
                 .any(|m| m.start() <= found.start() && found.end() <= m.end());
