@@ -174,6 +174,191 @@ async fn twenty_drawn_amount_recipient_option_and_button_changes_need_a_new_card
     }
 }
 
+async fn assert_fresh_picture_approval(bank: &Bank, original: &ApprovalReceipt, case: &str) {
+    let err = bank.press(Some(original)).await.unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("picture changed"),
+        "{case}: {err}"
+    );
+    assert_eq!(bank.presses(), 0, "{case}");
+    let (fresh, _) = bank.approve(&err);
+    assert_ne!(original.card_id, fresh.card_id, "{case}");
+    bank.press(Some(&fresh)).await.unwrap();
+    assert_eq!(bank.presses(), 1, "{case}");
+}
+
+#[tokio::test]
+async fn a_leaf_label_does_not_explain_drawn_pixels() {
+    for (class, attr) in [
+        ("android.view.View", r#"content-desc="Payment details""#),
+        ("android.view.View", r#"text="Payment details""#),
+        (
+            "com.example.bank.AmountCanvas",
+            r#"content-desc="Payment details""#,
+        ),
+        ("android.widget.TextView", r#"text="Payment details""#),
+        ("android.view.View", ""),
+        (
+            "androidx.compose.ui.platform.ComposeView",
+            r#"content-desc="Payment details""#,
+        ),
+        (
+            "io.flutter.embedding.android.FlutterView",
+            r#"content-desc="Payment details""#,
+        ),
+    ] {
+        let bank = Bank::new();
+        bank.nodes(&format!(r#"<node package="{APP}" class="android.widget.FrameLayout" bounds="[0,0][360,640]"><node package="{APP}" class="{class}" {attr} bounds="[0,30][360,430]"/>{PAY}</node>"#));
+        bank.frame(png(360, 640, &[(60, 200, 12, 8)]));
+        let (old, summary) = bank.approve(&bank.press(None).await.unwrap_err());
+        assert!(!summary.contains("not checked"), "{summary}");
+        bank.frame(png(360, 640, &[(60, 200, 60, 8)]));
+        assert_fresh_picture_approval(&bank, &old, class).await;
+    }
+}
+
+#[tokio::test]
+async fn an_ime_window_covering_the_button_does_not_explain_the_app_picture() {
+    for top in [0, 180] {
+        let bank = Bank::new();
+        {
+            let mut state = bank.backend.state.lock().unwrap();
+            state.ime_bounds = Some(AxBounds::new(0, top, 360, 640 - top));
+            state.keyboard_shown = true;
+        }
+        bank.frame(png(360, 640, &[(60, 200, 12, 8)]));
+        let (old, _) = bank.approve(&bank.press(None).await.unwrap_err());
+        bank.frame(png(360, 640, &[(60, 200, 60, 8)]));
+        assert_fresh_picture_approval(&bank, &old, "occluding IME window").await;
+    }
+}
+
+#[tokio::test]
+async fn still_text_and_a_small_countdown_need_only_one_approval() {
+    for ticks in [false, true] {
+        let bank = Bank::new();
+        let xml = |text| {
+            format!(
+                r#"<node package="{APP}" class="android.widget.TextView" text="{text}" bounds="[20,110][145,145]"/>{PAY}"#
+            )
+        };
+        bank.nodes(&xml(if ticks {
+            "Ends in 14s"
+        } else {
+            "Payment details"
+        }));
+        bank.frame(png(360, 640, &[(28, 118, 70, 8)]));
+        let (old, summary) = bank.approve(&bank.press(None).await.unwrap_err());
+        assert!(!summary.contains("not checked"), "{summary}");
+        if ticks {
+            bank.nodes(&xml("Ends in 13s"));
+            bank.frame(png(360, 640, &[(28, 118, 71, 8)]));
+        }
+        bank.press(Some(&old)).await.unwrap();
+        assert_eq!(bank.presses(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_countdown_on_a_canvas_does_not_explain_the_drawing() {
+    let bank = Bank::new();
+    let xml = |text| {
+        format!(
+            r#"<node package="{APP}" class="android.view.View" text="{text}" bounds="[0,30][360,430]"/>{PAY}"#
+        )
+    };
+    let frame = |width| png(360, 640, &[(45, 200, width, 8)]);
+    bank.nodes(&xml("Ends in 14s"));
+    bank.frame(frame(12));
+    let (old, _) = bank.approve(&bank.press(None).await.unwrap_err());
+    bank.nodes(&xml("Ends in 13s"));
+    bank.frames([frame(32), frame(50)]);
+    let err = bank.press(Some(&old)).await.unwrap_err();
+    assert_eq!(bank.presses(), 0);
+    let (fresh, summary) = bank.approve(&err);
+    assert_ne!(old.card_id, fresh.card_id);
+    assert!(summary.contains("moving picture"), "{summary}");
+    bank.frame(frame(32));
+    bank.press(Some(&fresh)).await.unwrap();
+    assert_eq!(bank.presses(), 1);
+}
+
+#[tokio::test]
+async fn a_filled_field_may_blink_but_a_changed_character_needs_new_approval() {
+    let bank = Bank::new();
+    let xml = |text| {
+        format!(
+            r#"<node package="{APP}" class="android.widget.EditText" focused="true" enabled="true" text="{text}" bounds="[12,350][240,394]"/>{PAY}"#
+        )
+    };
+    let frame = |caret| {
+        let mut marks = vec![(20, 366, 86, 10)];
+        if caret {
+            marks.push((109, 361, 2, 19));
+        }
+        png(360, 640, &marks)
+    };
+    bank.nodes(&xml("Checking 42"));
+    bank.frames([frame(false), frame(true)]);
+    let (blink, summary) = bank.approve(&bank.press(None).await.unwrap_err());
+    assert!(!summary.contains("not checked"), "{summary}");
+    bank.frame(frame(false));
+    bank.press(Some(&blink)).await.unwrap();
+    assert_eq!(bank.presses(), 1);
+    let (old, _) = bank.approve(&bank.press(None).await.unwrap_err());
+    bank.nodes(&xml("Checking 43"));
+    bank.frame(png(360, 640, &[(20, 366, 88, 10)]));
+    let err = bank.press(Some(&old)).await.unwrap_err();
+    assert_eq!(bank.presses(), 1);
+    let (fresh, _) = bank.approve(&err);
+    assert_ne!(old.card_id, fresh.card_id);
+    bank.frame(png(360, 640, &[(20, 366, 88, 10), (110, 361, 2, 19)]));
+    bank.press(Some(&fresh)).await.unwrap();
+    assert_eq!(bank.presses(), 2);
+}
+
+#[tokio::test]
+async fn button_highlights_and_field_rendering_are_bound_even_with_the_same_words() {
+    let edit = |attrs| {
+        format!(
+            r#"<node package="{APP}" class="android.widget.EditText" focused="true" enabled="true" text="sample text" {attrs} bounds="[12,350][240,394]"/>{PAY}"#
+        )
+    };
+    for (case, xml, before, after) in [
+        (
+            "pressed or focus highlight",
+            PAY.to_string(),
+            (181, 441, 150, 3),
+            (181, 441, 150, 6),
+        ),
+        (
+            "selection handle",
+            edit(""),
+            (109, 377, 7, 7),
+            (120, 378, 8, 8),
+        ),
+        (
+            "scrolled text",
+            edit(""),
+            (20, 361, 43, 19),
+            (29, 361, 43, 19),
+        ),
+        (
+            "revealed password character",
+            edit(r#"password="true""#),
+            (63, 367, 8, 8),
+            (65, 361, 2, 19),
+        ),
+    ] {
+        let bank = Bank::new();
+        bank.nodes(&xml);
+        bank.frame(png(360, 640, &[before]));
+        let (old, _) = bank.approve(&bank.press(None).await.unwrap_err());
+        bank.frame(png(360, 640, &[after]));
+        assert_fresh_picture_approval(&bank, &old, case).await;
+    }
+}
+
 #[tokio::test]
 async fn a_still_picture_presses_once_and_spent_receipts_fail_after_restart() {
     let mut bank = Bank::new();

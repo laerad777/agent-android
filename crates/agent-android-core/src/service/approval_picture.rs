@@ -3,7 +3,7 @@
 use agent_android_protocol::{AxBounds, AxNode, ScreenGeometry};
 use serde::{Deserialize, Serialize};
 
-use super::helpers::{is_passive_system_bar, point_in_ax_bounds};
+use super::helpers::{is_passive_system_bar, point_in_ax_bounds, ticking_approval_text};
 use crate::approval::ApprovalBroker;
 
 // 32 capture pixels keep a small animation local (4,500 tiles at 1440×3200),
@@ -193,7 +193,12 @@ impl PictureFrame {
             .into_iter()
             .chain(nodes.iter().filter(|n| n.is_ime).map(|n| n.bounds))
         {
-            clear(rect(b));
+            let b = rect(b);
+            // An IME over the landing may be dismissed before dispatch; a fullscreen or
+            // overlapping window must not vouch for drawing behind it.
+            if landings.iter().all(|a| !rect(*a).intersects(b)) {
+                clear(b);
+            }
         }
         if !unreadable {
             for n in nodes.iter().filter(|n| !n.is_ime) {
@@ -206,19 +211,22 @@ impl PictureFrame {
                     && !n.is_click_target()
                     && !n.checkable
                     && !n.scrollable;
-                if progress || explains_own_box(n) {
+                if progress || !at_control && explains_own_box(n, g.scale) {
                     clear(rect(n.bounds));
                 }
             }
-            // A blank native EditText has no text box to exclude. Only erase an isolated native
-            // caret near a leading/trailing inset, never a stroke elsewhere on the screen.
+            // Keep glyphs, highlights, and selection handles bound. Password fields can
+            // briefly reveal a glyph not present in AX, so don't normalize their raster.
             for n in nodes.iter().filter(|n| {
-                n.focused
-                    && n.text.trim().is_empty()
-                    && n.class_name == "android.widget.EditText"
-                    && !explains_own_box(n)
+                n.focused && !n.password && n.class_name == "android.widget.EditText" && !n.is_ime
             }) {
-                clear_empty_caret(&mut pixels, stride, rect(n.bounds), g.scale * sx);
+                clear_caret(
+                    &mut pixels,
+                    stride,
+                    rect(n.bounds),
+                    g.scale * sx,
+                    n.text.trim().is_empty(),
+                );
             }
         }
         // Expand the real landing by 12dp on every side, then protect every intersecting tile.
@@ -349,34 +357,38 @@ fn has_own_words(n: &AxNode) -> bool {
     !n.text.trim().is_empty() || !n.content_desc.trim().is_empty() || n.masked_identity != 0
 }
 
-fn explains_own_box(n: &AxNode) -> bool {
-    // A parent label (or an image's alternative description) does not account for the image or
-    // page. `child_count` counts children even if the AX dump did not keep the textless ones.
-    has_own_words(n)
-        && n.child_count == 0
-        && !n.scrollable
-        && !matches!(
-            n.class_name.rsplit('.').next().unwrap_or(""),
-            "ViewGroup"
-                | "FrameLayout"
-                | "LinearLayout"
-                | "RelativeLayout"
-                | "ConstraintLayout"
-                | "RecyclerView"
-                | "ScrollView"
-                | "ViewPager"
-                | "ComposeView"
-                | "SurfaceView"
-                | "TextureView"
-                | "ImageView"
-                | "ImageButton"
-                | "WebView"
-                | "FlutterView"
-                | "Canvas"
-        )
+fn explains_own_box(n: &AxNode, scale: f64) -> bool {
+    if n.child_count != 0
+        || n.scrollable
+        || n.is_click_target()
+        || n.checkable
+        || n.selected
+        || n.password
+    {
+        return false;
+    }
+    // An accessibility description may not be drawn at all. Size the box for the
+    // rendered text (or hint), not the description or the size of the display.
+    let text = if n.text.trim().is_empty() {
+        n.hint.trim()
+    } else {
+        n.text.trim()
+    };
+    if text.is_empty() || text.contains('\n') || f64::from(n.bounds.height) > 40.0 * scale {
+        return false;
+    }
+    // AX has no glyph bounds or font metrics. Allow a single line with typical padding
+    // and wide glyphs, not a canvas that happens to report a ticking label.
+    let width_dp = 16
+        + text
+            .chars()
+            .map(|c| if c.is_ascii() { 12 } else { 20 })
+            .sum::<u32>();
+    f64::from(n.bounds.width) <= f64::from(width_dp.min(280)) * scale
+        && ticking_approval_text(text, n, false).is_some()
 }
 
-fn clear_empty_caret(pixels: &mut [u8], stride: usize, b: Rect, scale: f64) {
+fn clear_caret(pixels: &mut [u8], stride: usize, b: Rect, scale: f64, empty: bool) {
     let width = (3.0 * scale).ceil() as usize;
     let inset = (24.0 * scale).ceil() as usize;
     let min_height = (9.0 * scale).ceil() as usize;
@@ -386,8 +398,13 @@ fn clear_empty_caret(pixels: &mut [u8], stride: usize, b: Rect, scale: f64) {
     }
     // The strip and both its neighbours must be flat for its whole height, with the
     // same background at both ends. This does not discard a glyph run or underline.
-    let leading = b.x + 1..(b.x + inset + 1).min(b.right - 1);
+    let leading = b.x + 1..if empty {
+        (b.x + inset + 1).min(b.right - 1)
+    } else {
+        b.right - 1
+    };
     let trailing = b.right.saturating_sub(inset).max(leading.end)..b.right - 1;
+    let mut caret = None;
     for x in leading.chain(trailing) {
         for y in b.y + 1..b.bottom - min_height {
             let at = |x, y| {
@@ -414,13 +431,18 @@ fn clear_empty_caret(pixels: &mut [u8], stride: usize, b: Rect, scale: f64) {
                 && y + h < b.bottom
                 && (x - 1..=x + w).all(|x| at(x, y - 1) == bg && at(x, y + h) == bg)
             {
-                for y in y..y + h {
-                    for x in x..x + w {
-                        let start = y * stride + x * 4;
-                        pixels[start..start + 4].copy_from_slice(&bg);
-                    }
+                if caret.is_some() {
+                    return; // Multiple candidates: a glyph or decoration may look like a caret.
                 }
-                return;
+                caret = Some((x, y, w, h, bg));
+            }
+        }
+    }
+    if let Some((x, y, w, h, bg)) = caret {
+        for y in y..y + h {
+            for x in x..x + w {
+                let start = y * stride + x * 4;
+                pixels[start..start + 4].copy_from_slice(&bg);
             }
         }
     }

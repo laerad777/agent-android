@@ -308,7 +308,9 @@ static SHOWN_TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("approval ticking annotation regex")
 });
 
-fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
+/// The exact text rules used by the screen comparison. `Some` also identifies the
+/// normalized form itself (e.g. "Loading" after "Loading…") for picture evidence.
+pub(super) fn ticking_approval_text(text: &str, n: &AxNode, target: bool) -> Option<String> {
     let text = text.trim();
     // Text on any actionable control or in System UI may identify what the person acts on.
     if target
@@ -319,10 +321,10 @@ fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
         || n.is_ime
         || n.package == "com.android.systemui"
     {
-        return text.to_string();
+        return None;
     }
     if SHOWN_TICKING_RE.is_match(text) {
-        return String::new();
+        return Some(String::new());
     }
     // A vertical bar can separate values in a record (including a chat quotation or
     // a chosen delivery/transfer delay). Keep those fields, and countdown suffixes,
@@ -331,7 +333,7 @@ fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
         && SHOWN_TICKING_RE.is_match(age.trim())
         && is_relative_age(age.trim())
     {
-        return label.trim_end().to_string();
+        return Some(label.trim_end().to_string());
     }
     // Only typed AX seek/progress widgets, never a generic text node. Preserve the total
     // and require a full elapsed/total pair; a bare clock or price never qualifies.
@@ -344,16 +346,20 @@ fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
         && at <= length
         && length > 0
     {
-        return format!("playback / {}", total.trim());
+        return Some(format!("playback / {}", total.trim()));
     }
     let label = text.trim_end_matches(['.', '…', '‥']).trim_end();
     if matches!(
         label.to_ascii_lowercase().as_str(),
         "searching" | "loading" | "검색 중" | "불러오는 중"
     ) {
-        return label.to_string();
+        return Some(label.to_string());
     }
-    text.to_string()
+    None
+}
+
+fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
+    ticking_approval_text(text, n, target).unwrap_or_else(|| text.trim().to_string())
 }
 
 fn is_relative_age(text: &str) -> bool {

@@ -1872,7 +1872,7 @@ impl AndroidClient {
             if binds_approval {
                 let landings = picture_landings(nodes, landing(nodes, resolved_target_idx), point_now, &presses);
                 let layout = geometry_now.map(|geometry| PictureLayout {
-                    nodes, geometry, unreadable: unreadable_now, ime: resolved_ime_bounds.or(picture_ime), landings: &landings,
+                    nodes, geometry, unreadable: unreadable_now, ime: resolved_ime_bounds, landings: &landings,
                 });
                 let now = match self.press_picture(serial_opt, req_display, layout).await {
                     Some(frame) => frame.bind(asked_picture.moving(), &self.approval_broker).ok_or_else(changing)?,
