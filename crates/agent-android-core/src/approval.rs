@@ -2770,10 +2770,16 @@ pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
         let digits = number.chars().filter(|c| c.is_numeric()).count();
         let cue_tail = before.trim_end_matches([':', '：', '=', ' ', '(', '“', '"']);
         let explicit_code = cue_tail.split_whitespace().last().is_some_and(has_code_cue);
+        // The numeric run can include the hour of a timestamp, separated by a space.
+        let date_part = if after.starts_with(':') {
+            number.rsplit_once(' ').map_or(number, |(date, _)| date)
+        } else {
+            number
+        };
         let date = ["%Y-%m-%d", "%Y.%m.%d", "%Y%m%d"].into_iter().any(|fmt| {
-            chrono::NaiveDate::parse_from_str(number, fmt).is_ok_and(|d| {
+            chrono::NaiveDate::parse_from_str(date_part, fmt).is_ok_and(|d| {
                 use chrono::Datelike;
-                (1900..=2199).contains(&d.year()) && matches!(number.len(), 8 | 10)
+                (1900..=2199).contains(&d.year()) && matches!(date_part.len(), 8 | 10)
             })
         });
         let date_unit = after.starts_with(['년', '월', '일'])
