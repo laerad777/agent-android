@@ -1107,6 +1107,7 @@ impl AndroidClient {
             }
         }
         let asked_screen_digest = self.approval_broker.screen_digest(&asked_screen);
+        let is_code_screen = crate::approval::screen_has_code_cue(&asked_screen);
         // What the card says is pressed: the words on the screen there, not the caller's.
         let pressed_name = || {
             let node = landing(asked_nodes, resolved_target_idx)
@@ -1119,7 +1120,7 @@ impl AndroidClient {
             let key = req.key.as_deref().or(req.button.as_deref());
             let mut said = key.map(|k| format!(", key {k}")).unwrap_or_default();
             if let Some(name) = node.and_then(node_display_label) {
-                let name = crate::approval::masked_screen(&[name.to_string()]).concat();
+                let name = crate::approval::mask_approval_text(name, is_code_screen);
                 said.push_str(&format!(", pressing \"{name}\""));
             }
             said
@@ -1246,7 +1247,8 @@ impl AndroidClient {
                     } else {
                         expected_pkg
                     };
-                    let summary = if let Some(ref matched) = risk_assessment.matched {
+                    let summary = if let Some(matched) = &risk_assessment.matched {
+                        let matched = crate::approval::mask_approval_text(matched, is_code_screen);
                         format!("Approve '{act_name}' ({matched}) on {pkg_display}")
                     } else if let Some(ref reason) = unread_reason {
                         format!(

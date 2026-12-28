@@ -466,3 +466,129 @@ async fn only_the_isolated_caret_not_the_content_can_disappear() {
         assert_eq!(device.presses(), usize::from(press));
     }
 }
+
+#[tokio::test]
+async fn codes_never_reach_refusals_cards_or_disk_but_amounts_and_dates_do() {
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    let fixture = |code: &str, total: &str| {
+        text("인증번호를 입력하세요", 200)
+            + &text(code, 350)
+            + &text(total, 500)
+            + &text("20261225", 660)
+            + &node(
+                "Button",
+                &format!(r#"text="송금 {code}" clickable="true""#),
+                W,
+            )
+    };
+    for (before, after) in [
+        ("123 456", "654 321"),
+        ("123.456", "654.321"),
+        ("123-456", "654-321"),
+        ("1 2 3 4 5 6", "6 5 4 3 2 1"),
+    ] {
+        let device = Device::new();
+        let err = device
+            .swapped(
+                &value,
+                &fixture(before, "금액 500000"),
+                &fixture(after, "금액 600000"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(device.presses(), 0);
+        let path = device._runtime.path().join("approvals.json");
+        let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let shown = [
+            err["message"].as_str().unwrap().to_string(),
+            err["details"].to_string(),
+            file["cards"].to_string(),
+            file["shown_screens"].to_string(),
+        ];
+        for text in shown {
+            assert!(!text.contains(before) && !text.contains(after));
+            assert!(!text.contains("**3 456") && !text.contains("**4 321"));
+        }
+        let msg = err["message"].as_str().unwrap();
+        assert!(msg.contains("금액 500000") && msg.contains("금액 600000"));
+        assert!(file["shown_screens"].to_string().contains("20261225"));
+    }
+    let boxed = |parts: &[&str]| {
+        let mut nodes = text("Verification code", 200) + &text("₩50,000", 380);
+        for (i, part) in parts.iter().enumerate() {
+            let x = 20 + 120 * i as i32;
+            nodes += &node(
+                if i % 2 == 0 { "EditText" } else { "TextView" },
+                &format!(r#"text="{part}""#),
+                [x, 600, x + 110, 660],
+            );
+        }
+        nodes + &node("Button", r#"text="송금" clickable="true""#, W)
+    };
+    for (before, after) in [
+        (
+            vec!["1", "2", "3", "4", "5", "6"],
+            vec!["1", "2", "3", "9", "5", "6"],
+        ),
+        (vec!["123", "456"], vec!["654", "321"]),
+    ] {
+        let device = Device::new();
+        let err = device
+            .swapped(&value, &boxed(&before), &boxed(&after))
+            .await
+            .unwrap_err();
+        assert_eq!(err["error"], "APPROVAL_RECEIPT_REQUIRED");
+        assert_eq!(device.presses(), 0);
+        let file: Value = serde_json::from_slice(
+            &std::fs::read(device._runtime.path().join("approvals.json")).unwrap(),
+        )
+        .unwrap();
+        for lines in file["shown_screens"].as_object().unwrap().values() {
+            let shown: Vec<_> = lines
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().split('\u{1f}').next().unwrap())
+                .collect();
+            assert!(shown.contains(&"****"));
+            assert!(shown.contains(&"₩50,000"));
+            assert!(
+                !before
+                    .iter()
+                    .chain(after.iter())
+                    .any(|part| shown.contains(part))
+            );
+        }
+    }
+}
+
+#[test]
+fn loading_legacy_whole_screen_removes_it_and_keeps_human_readable_values() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("approvals.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({"last_asked_screen": ["코드 123456", "110-123-456789"]}))
+            .unwrap(),
+    )
+    .unwrap();
+    let _broker = agent_android_core::ApprovalBroker::new("test").with_disk_path(path.clone());
+    let result = std::fs::read_to_string(path).unwrap();
+    assert!(!result.contains("last_asked_screen") && !result.contains("123456"));
+    use agent_android_core::approval::masked_screen;
+    for keep in [
+        "2026-12-25",
+        "2026.12.25",
+        "20261225",
+        "2026년 12월 25일",
+        "12:30",
+        "금액 500000",
+        "50,000원",
+        "₩50,000",
+        "Price 500000",
+    ] {
+        let masked = masked_screen(&["인증번호를 입력하세요".to_string(), keep.to_string()]);
+        assert_eq!(masked[1], keep);
+    }
+    assert_eq!(masked_screen(&["코드 123456".into()])[0], "코드 ****");
+}

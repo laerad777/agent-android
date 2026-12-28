@@ -1473,6 +1473,8 @@ struct BrokerState {
     credentials: HashMap<String, PasskeyCredential>,
     #[serde(default)]
     challenges: HashMap<String, PasskeyChallenge>,
+    #[serde(default, skip_serializing)]
+    last_asked_screen: Option<Value>,
     /// Base64url HMAC-SHA256 key authenticating [`ApprovalReceipt`]s (lazily generated, `0600`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt_mac_key_b64url: Option<String>,
@@ -1532,6 +1534,16 @@ impl ApprovalBroker {
             // A file written by an older program keeps whole screens: mask them and drop the lines
             // of cards that can no longer back a receipt.
             let now_ms = now_epoch_ms();
+            let mut changed = loaded.last_asked_screen.take().is_some();
+            for card in loaded.cards.values_mut() {
+                let code_screen = loaded
+                    .shown_screens
+                    .get(&card.screen_digest)
+                    .is_some_and(|lines| screen_has_code_cue(lines));
+                let masked = mask_approval_text(&card.summary, code_screen);
+                changed |= masked != card.summary;
+                card.summary = masked;
+            }
             let before = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
             let keep: HashSet<String> = loaded
                 .cards
@@ -1549,7 +1561,7 @@ impl ApprovalBroker {
             let after = serde_json::to_vec(&loaded.shown_screens).unwrap_or_default();
             self.state = StdMutex::new(loaded);
             self.disk_path = Some(path.clone());
-            if before != after {
+            if before != after || changed {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = self.persist_to_disk_locked(&st);
             }
@@ -2699,109 +2711,113 @@ pub fn approval_action_digest(binding: &ApprovalBinding, package: &str) -> Strin
     hex_encode(&hasher.finalize())
 }
 
-/// `lines` as they may be kept and shown: of a long number only the last four digits, and nothing
-/// that reads as personal data. The digest is taken of the lines as they were.
+fn has_code_cue(text: &str) -> bool {
+    static CUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)인증\s*(?:번호|코드)|보안\s*코드|확인\s*코드|일회용\s*(?:번호|비밀번호|코드)|코드|\b(?:otp|passcode|pin|code)\b").unwrap()
+    });
+    CUE.is_match(text)
+}
+
+pub(crate) fn screen_has_code_cue(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.split('\u{1f}').any(has_code_cue))
+}
+
+/// Redact before rendering a refusal or writing a card. Use the whole screen as context so
+/// a label and neighbouring digit boxes are handled together, including non-editable boxes.
 pub fn masked_screen(lines: &[String]) -> Vec<String> {
-    let kept = |text: &str| {
-        crate::privacy::redact_text(
-            &masked_numbers(text),
-            false,
-            crate::privacy::RedactionMode::Irreversible,
-            None,
-        )
-        .0
-    };
-    let codes: Vec<String> = {
-        // A code that stands alone beside its label is still a code: collect 4-8 digit tokens of
-        // the screen when a code label is present and mask them everywhere.
-        let labels = lines.iter().any(|line| {
-            let said = line.replace('\u{1f}', " ");
-            let low = said.to_lowercase();
-            [
-                "인증번호",
-                "보안코드",
-                "확인코드",
-                "인증코드",
-                "otp",
-                "passcode",
-                "verification code",
-                "auth code",
-            ]
-            .iter()
-            .any(|cue| low.contains(cue))
-        });
-        if !labels {
-            Vec::new()
-        } else {
-            let mut found = Vec::new();
-            for line in lines {
-                for part in line.split('\u{1f}') {
-                    for word in part.split(|c: char| !c.is_ascii_digit()) {
-                        if (4..=8).contains(&word.len()) {
-                            found.push(word.to_string());
-                        }
-                    }
-                }
-            }
-            found
-        }
-    };
+    let code_screen = screen_has_code_cue(lines);
     lines
         .iter()
         .map(|line| {
-            let mut parts: Vec<String> = line.split('\u{1f}').map(str::to_string).collect();
-            // Texts, and the state, which holds what a node says of itself.
-            for i in [0, 1, 4] {
-                if let Some(part) = parts.get_mut(i) {
-                    let mut said = kept(part);
-                    for code in &codes {
-                        if said.contains(code) {
-                            said = said.replace(code, "****");
-                        }
+            line.split('\u{1f}')
+                .enumerate()
+                .map(|(i, text)| {
+                    if matches!(i, 0 | 1 | 4) {
+                        mask_approval_text(text, code_screen)
+                    } else {
+                        text.to_string()
                     }
-                    *part = said;
-                }
-            }
-            parts.join("\u{1f}")
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
         })
         .collect()
 }
 
-/// Eight digits or more, dashes and spaces between them or not, are an account, card or resident
-/// number. A date and an amount written beside its currency are left alone; commas group amounts.
-fn masked_numbers(text: &str) -> String {
+pub(crate) fn mask_approval_text(text: &str, code_screen: bool) -> String {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\d(?:[- ]?\d){5,}").expect("long number regex")
+        regex::Regex::new(r"\p{Nd}(?:[\p{Zs}.\-‐‑–－]*\p{Nd})*").unwrap()
     });
-    NUMBER
-        .replace_all(text, |found: &regex::Captures<'_>| {
-            let found = found.get(0).expect("the match");
-            let number = found.as_str();
-            let before = text[..found.start()].trim_end();
-            let after = text[found.end()..].trim_start();
-            let dashes: Vec<usize> = number.match_indices('-').map(|(i, _)| i).collect();
-            // A date, with the hour of a time after it or not; a time; an amount with its currency.
-            let date = dashes == [4, 7] && matches!(number.len(), 10 | 13);
-            let digits = number.chars().filter(char::is_ascii_digit).count();
-            let grouped = before.ends_with(['₩', '$', '€', '¥'])
-                || after.starts_with(['원', '원', '€', '$'])
-                || (number.contains(',') && digits <= 12);
-            if date || grouped || (digits <= 5 && number.contains(':')) {
-                return number.to_string();
-            }
-            let mut left = number.chars().filter(char::is_ascii_digit).count();
-            number
-                .chars()
-                .map(|c| {
-                    if !c.is_ascii_digit() {
-                        return c;
-                    }
-                    left -= 1;
-                    if left < 4 { c } else { '*' }
-                })
-                .collect()
-        })
-        .into_owned()
+    static AMOUNT_BEFORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:[₩$€¥£]|금액|잔액|가격|합계|\b(?:amount|balance|price|total|USD|KRW|EUR|JPY|GBP)\b)\s*[:=]?\s*$").unwrap()
+    });
+    static AMOUNT_AFTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:원|[₩$€¥£]|(?:USD|KRW|EUR|JPY|GBP)\b)").unwrap()
+    });
+    static GROUPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^0-9,])[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?(?:[^0-9,]|$)")
+            .unwrap()
+    });
+    let groups: Vec<_> = GROUPED.find_iter(text).collect();
+    let code_screen = code_screen || has_code_cue(text);
+    let masked = NUMBER.replace_all(text, |found: &regex::Captures<'_>| {
+        let found = found.get(0).unwrap();
+        let number = found.as_str();
+        let before = text[..found.start()].trim_end();
+        let after = text[found.end()..].trim_start();
+        let digits = number.chars().filter(|c| c.is_numeric()).count();
+        let cue_tail = before.trim_end_matches([':', '：', '=', ' ', '(', '“', '"']);
+        let explicit_code = cue_tail.split_whitespace().last().is_some_and(has_code_cue);
+        let date = ["%Y-%m-%d", "%Y.%m.%d", "%Y%m%d"].into_iter().any(|fmt| {
+            chrono::NaiveDate::parse_from_str(number, fmt).is_ok_and(|d| {
+                use chrono::Datelike;
+                (1900..=2199).contains(&d.year()) && matches!(number.len(), 8 | 10)
+            })
+        });
+        let date_unit = after.starts_with(['년', '월', '일'])
+            && digits <= 4
+            && !number.contains([' ', '-', '.']);
+        let amount = AMOUNT_BEFORE.is_match(before)
+            || AMOUNT_AFTER.is_match(after)
+            || groups
+                .iter()
+                .any(|m| m.start() <= found.start() && found.end() <= m.end());
+        let time = (after.starts_with(':')
+            || before.ends_with(':')
+                && before
+                    .trim_end_matches(':')
+                    .ends_with(|c: char| c.is_ascii_digit()))
+            && digits <= 2;
+        if (amount || date || date_unit || time) && !explicit_code {
+            return number.to_string();
+        }
+        if code_screen && (digits <= 8 || explicit_code) {
+            return "****".to_string();
+        }
+        if digits < 6 {
+            return number.to_string();
+        }
+        let mut left = digits;
+        number
+            .chars()
+            .map(|c| {
+                if !c.is_numeric() {
+                    return c;
+                }
+                left -= 1;
+                if left < 4 { c } else { '*' }
+            })
+            .collect()
+    });
+    crate::privacy::redact_text(
+        &masked,
+        false,
+        crate::privacy::RedactionMode::Irreversible,
+        None,
+    )
+    .0
 }
 
 /// What changed between the screen an approval was given for and the screen up now: the lines that
