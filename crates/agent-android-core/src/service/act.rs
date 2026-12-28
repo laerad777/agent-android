@@ -1183,7 +1183,8 @@ impl AndroidClient {
             }
             let landings = picture_landings(asked_nodes, landing(asked_nodes, resolved_target_idx), anchor_point, &presses);
             let layout = press_geometry.map(|geometry| PictureLayout {
-                nodes: asked_nodes, geometry, unreadable: screen_unreadable_now, ime: picture_ime, landings: &landings,
+                nodes: asked_nodes, geometry, unreadable: screen_unreadable_now,
+                ime: picture_ime, dismisses_ime: dismisses_keyboard, landings: &landings,
             });
             let frame = self.press_picture(serial_opt, req_display, layout).await;
             let candidate = match (&frame, &approved_picture) {
@@ -1872,7 +1873,8 @@ impl AndroidClient {
             if binds_approval {
                 let landings = picture_landings(nodes, landing(nodes, resolved_target_idx), point_now, &presses);
                 let layout = geometry_now.map(|geometry| PictureLayout {
-                    nodes, geometry, unreadable: unreadable_now, ime: resolved_ime_bounds, landings: &landings,
+                    nodes, geometry, unreadable: unreadable_now,
+                    ime: resolved_ime_bounds, dismisses_ime: dismisses_keyboard, landings: &landings,
                 });
                 let now = match self.press_picture(serial_opt, req_display, layout).await {
                     Some(frame) => frame.bind(asked_picture.moving(), &self.approval_broker).ok_or_else(changing)?,

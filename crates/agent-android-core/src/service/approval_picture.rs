@@ -73,6 +73,7 @@ pub(super) struct PictureLayout<'a> {
     pub geometry: ScreenGeometry,
     pub unreadable: bool,
     pub ime: Option<AxBounds>,
+    pub dismisses_ime: bool,
     pub landings: &'a [AxBounds],
 }
 
@@ -87,6 +88,7 @@ impl PictureFrame {
             geometry: g,
             unreadable,
             ime,
+            dismisses_ime,
             landings,
         } = *layout;
         let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
@@ -168,15 +170,18 @@ impl PictureFrame {
                 clear(rect(bar_window(n).unwrap_or(b)));
             }
         }
-        for b in ime
-            .into_iter()
-            .chain(nodes.iter().filter(|n| n.is_ime).map(|n| n.bounds))
-        {
-            let b = rect(b);
-            // An IME over the landing may be dismissed before dispatch; a fullscreen or
-            // overlapping window must not vouch for drawing behind it.
-            if landings.iter().all(|a| !rect(*a).intersects(b)) {
-                clear(b);
+        // When the action dismisses the IME, compare the before/after rasters without
+        // erasing the region that will become app content. A persistent IME must also
+        // be clear of the landing before its pixels can be treated as keyboard chrome.
+        if !dismisses_ime {
+            for b in ime
+                .into_iter()
+                .chain(nodes.iter().filter(|n| n.is_ime).map(|n| n.bounds))
+            {
+                let b = rect(b);
+                if landings.iter().all(|a| !rect(*a).intersects(b)) {
+                    clear(b);
+                }
             }
         }
         if !unreadable {
@@ -538,6 +543,7 @@ mod tests {
             geometry: ScreenGeometry::new(w, h, 560, 0),
             unreadable: false,
             ime: None,
+            dismisses_ime: false,
             landings: &landings,
         };
         let sample = |bytes: &[u8]| PictureFrame::read(black_box(bytes), &layout, &broker).unwrap();

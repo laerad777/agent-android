@@ -494,6 +494,44 @@ async fn a_receipt_of_the_current_epoch_presses_after_the_lock_was_held() {
     assert_eq!(device.act(&value, Some(&receipt)).await, Ok(()));
 }
 
+#[tokio::test]
+async fn picture_only_change_behind_a_dismissed_keyboard_needs_a_new_approval() {
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let picture = |width: u32| {
+        let mut frame = RgbaImage::from_pixel(270, 600, Rgba([240, 240, 240, 255]));
+        for y in 440..450 {
+            for x in 81..81 + width {
+                frame.put_pixel(x, y, Rgba([30, 40, 50, 255]));
+            }
+        }
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(frame).write_to(&mut png, ImageFormat::Png).unwrap();
+        png.into_inner()
+    };
+    let device = Device::new();
+    device.show(&(text("받는 분 김민수", 300) + &button("송금", WIDE)));
+    let action = json!({"action": "swipe", "x": 100, "y": 950, "x2": 1000, "y2": 950});
+    {
+        let mut state = device.backend.state.lock().unwrap();
+        state.keyboard_shown = true;
+        state.ime_bounds = Some(AxBounds::new(0, 1200, 1080, 1200));
+        state.mock_png_override = Some(picture(15));
+    }
+    let first = device.ask(&action).await;
+    let receipt = device.approve(&first, 0);
+    device.backend.state.lock().unwrap().next_approval_png = [picture(15), picture(35)].into();
+    let err = device.act(&action, Some(&receipt)).await.unwrap_err();
+    assert_eq!(err["error"], "APPROVAL_RECEIPT_REQUIRED", "{err}");
+    assert!(err["message"].as_str().unwrap().contains("picture changed"), "{err}");
+    assert_eq!(device.presses(), 0);
+    let second = device.ask(&action).await;
+    assert_ne!(first, second);
+    assert_eq!(device.act(&action, Some(&device.approve(&second, 0))).await, Ok(()));
+    assert_eq!(device.presses(), 1);
+}
+
 /// A date stays readable where account numbers are masked.
 #[test]
 fn a_date_is_not_masked() {
