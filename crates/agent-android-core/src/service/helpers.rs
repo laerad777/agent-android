@@ -324,8 +324,12 @@ fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
     if SHOWN_TICKING_RE.is_match(text) {
         return String::new();
     }
-    if let Some((label, age)) = text.rsplit_once(['·', '•', '|'])
+    // A vertical bar can separate values in a record (including a chat quotation or
+    // a chosen delivery/transfer delay). Keep those fields, and countdown suffixes,
+    // unless we have the conventional age annotation after a typography separator.
+    if let Some((label, age)) = text.rsplit_once(['·', '•'])
         && SHOWN_TICKING_RE.is_match(age.trim())
+        && is_relative_age(age.trim())
     {
         return label.trim_end().to_string();
     }
@@ -350,6 +354,15 @@ fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
         return label.to_string();
     }
     text.to_string()
+}
+
+fn is_relative_age(text: &str) -> bool {
+    let age = text.trim_end_matches(['.', '…', '‥']).trim_end();
+    let lower = age.to_ascii_lowercase();
+    lower.ends_with(" ago")
+        || lower == "just now"
+        || age.ends_with(['전', '前'])
+        || matches!(age, "방금" | "たった今" | "刚刚")
 }
 
 fn playback_seconds(text: &str) -> Option<u32> {
