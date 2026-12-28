@@ -600,8 +600,7 @@ impl AndroidClient {
             } else if let (Some(rx), Some(ry)) = (req.x, req.y) {
                 target_from_raw_coords = true;
                 let geom = self
-                    .backend
-                    .get_geometry(serial_opt, req.display_id)
+                    .press_display_geometry(serial_opt, req.display_id)
                     .await?;
                 let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
                 let (pt, _phys_pt) = resolve_rotated_point(rx, ry, space, geom)?;
@@ -1061,8 +1060,7 @@ impl AndroidClient {
         // Neither the previous observation nor the primary display describes this press.
         // If geometry is unavailable, keep all system UI rather than guessing.
         let press_geometry = self
-            .backend
-            .get_geometry(serial_opt, req_display)
+            .press_display_geometry(serial_opt, req_display)
             .await
             .ok();
         // A keyboard that this action closes is not part of what stays on the screen: what the
@@ -1698,8 +1696,7 @@ impl AndroidClient {
                 anchor_point,
                 &effective_fg_pkgs,
                 judged_ime,
-                self.backend
-                    .get_geometry(serial_opt, req_display)
+                self.press_display_geometry(serial_opt, req_display)
                     .await
                     .ok(),
                 req_display,
@@ -2777,6 +2774,19 @@ impl AndroidClient {
         }
     }
 
+    async fn press_display_geometry(
+        &self,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<ScreenGeometry> {
+        let geometry = self.backend.get_geometry(serial, display_id).await;
+        if geometry.is_err() && display_id.is_some_and(|display| display != 0) {
+            // Retry on the same display, never with primary or last-observed dimensions.
+            return self.backend.get_geometry(serial, display_id).await;
+        }
+        geometry
+    }
+
     fn describe_screen_change(
         &self,
         approved_digest: &str,
@@ -2907,8 +2917,7 @@ impl AndroidClient {
             return Err(refused());
         }
         let geometry = if display_id.is_some() {
-            self.backend
-                .get_geometry(serial, display_id)
+            self.press_display_geometry(serial, display_id)
                 .await
                 .map_err(|_| refused())?
         } else {

@@ -7184,6 +7184,8 @@ pub struct MockState {
     pub ime_bounds: Option<AxBounds>,
     pub geometry: ScreenGeometry,
     pub vdisplay_geometries: HashMap<u32, ScreenGeometry>,
+    /// Fail the next geometry request for this secondary display, then use its normal geometry.
+    pub mock_geometry_fail_once: Option<u32>,
     pub settings: HashMap<(String, String), String>,
     pub typed_text: String,
     pub toasts: Vec<String>,
@@ -7239,6 +7241,7 @@ impl Default for MockState {
             ime_bounds: None,
             geometry: ScreenGeometry::new(1080, 2400, 420, 0),
             vdisplay_geometries: HashMap::new(),
+            mock_geometry_fail_once: None,
             settings,
             typed_text: String::new(),
             toasts: Vec::new(),
@@ -7352,8 +7355,15 @@ impl AndroidBackend for MockAndroidBackend {
         _serial: Option<&str>,
         display_id: Option<u32>,
     ) -> CoreResult<ScreenGeometry> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = display_id {
+            if st.mock_geometry_fail_once == Some(id) {
+                st.mock_geometry_fail_once = None;
+                return Err(CoreError::coded(
+                    "GEOMETRY_UNAVAILABLE",
+                    "Mock geometry unavailable once",
+                ));
+            }
             if let Some(&g) = st.vdisplay_geometries.get(&id) {
                 return Ok(g);
             }
