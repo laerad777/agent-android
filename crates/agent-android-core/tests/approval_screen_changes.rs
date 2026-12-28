@@ -1,5 +1,4 @@
-//! Follow-up checks on the second integration branch: display-dependent system bars, ticks inside
-//! words, an all-black picture with drawn bars, spaced or boxed codes, and readable amounts/dates.
+//! Approve, swap the mock Android screen, and assert both the policy result and input count.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -301,4 +300,62 @@ async fn measured_inset_on_secondary_display_and_unidentified_system_text() {
         );
         assert_eq!(device.presses(), usize::from(expected_press));
     }
+}
+
+#[tokio::test]
+async fn manually_classified_text_pairs_in_both_orientations() {
+    let mut cases = 0;
+    let mut errors = Vec::new();
+    let value = json!({"action": "tap", "x": 540, "y": 950});
+    for row in include_str!("approval_text_cases.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#'))
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [approved, changed, plain, button, seek] = fields[..] else {
+            panic!("bad case: {row}");
+        };
+        for (class, attrs, expected) in [
+            ("TextView", "", plain),
+            ("Button", "clickable=\"true\"", button),
+            ("SeekBar", "", seek),
+        ] {
+            assert!(matches!(expected, "ask" | "press"));
+            for (width, height, rotation) in [(1080, 2400, 0), (2400, 1080, 90)] {
+                cases += 1;
+                let device = Device::new();
+                device.backend.state.lock().unwrap().geometry =
+                    ScreenGeometry::new(width, height, 420, rotation);
+                let extra = |said: &str| {
+                    screen(&node(
+                        class,
+                        &format!(r#"text="{said}" {attrs}"#),
+                        [40, 160, 800, 250],
+                    ))
+                };
+                let result = device
+                    .swapped(&value, &extra(approved), &extra(changed))
+                    .await;
+                let matches = if expected == "press" {
+                    result.is_ok() && device.presses() == 1
+                } else {
+                    device.presses() == 0
+                        && result.as_ref().is_err_and(|r| {
+                            r["error"] == "APPROVAL_RECEIPT_REQUIRED"
+                                && r["details"]["card_id"].is_string()
+                        })
+                };
+                if !matches {
+                    errors.push(format!("{approved:?} -> {changed:?}, {class} @ {rotation}: expected {expected}, got {result:?}"));
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 438);
+    assert!(
+        errors.is_empty(),
+        "{} of {cases} failed:\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
 }

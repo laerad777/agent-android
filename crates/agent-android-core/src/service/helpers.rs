@@ -291,24 +291,84 @@ static TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// screen, so a different one is a different screen and asks again.
 static SHOWN_TICKING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        // Relative ages in the past.
-        r"(?i)\b(?:\d+|a|an|one)\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|months?|y|years?)\b\.?\s+ago\b",
-        r"|\bjust now\b",
-        r"|(?:\d+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+전",
-        r"|\b(?:hace|vor|il y a)\s+\d+\s*(?:s|seg|sek|min|h|std|segundos?|sekunden|secondes?|minutos?|minuten|minutes?|horas?|stunden?|heures?|días?|tagen?|jours?)\b",
-        r"|방금(?:\s*전)?|たった今|刚刚",
-        r"|(?:\d+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+前",
-        // Countdowns that show seconds.
-        r"|(?:ends|expires|resets|starts)\s+in\s+(?:(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)?)*\d+\s*(?:s|secs?|seconds?)\b",
-        r"|(?:(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\b\.?\s*)*\d+\s*(?:s|secs?|seconds?)\b\.?\s*)+(?:left|remaining)\b",
-        r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:left|remaining|남음|남았\p{L}*|후)",
-        r"|(?:\d+\s*(?:시간|분)\s*)*\d+\s*초\s*(?:남음|남았\p{L}*|후)",
-        r"|(?:\d+\s*초\s*)+(?:남음|남았\p{L}*|후)",
-        r"|(?:残り|剩余|还剩|還剩)\s*(?:\d+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*\d+\s*秒",
-        r"|(?:\d+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*\d+\s*秒\s*(?:後|后|남음|남았\p{L}*)",
+        // Match the entire annotation, never a prefix of '전화', '후원', or 'left turn'.
+        r"(?i)^(?:(?:[0-9]+|a|an|one)\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|mo|months?|y|years?)\.?\s+ago|just now",
+        r"|(?:[0-9]+\s*(?:초|분|시간|일|주|개월|달|년)\s*)+전|방금(?:\s*전)?",
+        r"|たった今|刚刚|(?:[0-9]+\s*(?:秒|分钟|分鐘|分|時間|小时|小時|日|天)\s*)+前",
+        r"|(?:(?:ends|expires|resets|starts)\s+in\s+)?(?:[0-9]+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)*[0-9]+\s*(?:s|secs?|seconds?)(?:\s+(?:left|remaining))?",
+        r"|[0-9]{1,2}:[0-5][0-9](?::[0-5][0-9])?\s*(?:left|remaining|남음|남았어요|남았습니다)",
+        r"|(?:[0-9]+\s*(?:시간|분)\s*)*[0-9]+\s*초(?:\s*(?:남음|남았어요|남았습니다))?",
+        r"|(?:残り|剩余|还剩|還剩)\s*(?:[0-9]+\s*(?:時間|小时|小時|分钟|分鐘|分)\s*)*[0-9]+\s*秒",
+        r")\s*[.…‥]*$",
     ))
-    .expect("ticking text regex")
+    .expect("approval ticking annotation regex")
 });
+
+fn approval_text(text: &str, n: &AxNode, target: bool) -> String {
+    let text = text.trim();
+    // Text on any actionable control or in System UI may identify what the person acts on.
+    if target
+        || n.clickable
+        || n.long_clickable
+        || n.role == "input"
+        || n.focused
+        || n.is_ime
+        || n.package == "com.android.systemui"
+    {
+        return text.to_string();
+    }
+    if SHOWN_TICKING_RE.is_match(text) {
+        return String::new();
+    }
+    if let Some((label, age)) = text.rsplit_once(['·', '•', '|'])
+        && SHOWN_TICKING_RE.is_match(age.trim())
+    {
+        return label.trim_end().to_string();
+    }
+    // Only typed AX seek/progress widgets, never a generic text node. Preserve the total
+    // and require a full elapsed/total pair; a bare clock or price never qualifies.
+    if matches!(
+        n.class_name.as_str(),
+        "android.widget.SeekBar" | "android.widget.ProgressBar"
+    ) && let Some((at, total)) = text.split_once('/')
+        && let Some(at) = playback_seconds(at.trim())
+        && let Some(length) = playback_seconds(total.trim())
+        && at <= length
+        && length > 0
+    {
+        return format!("playback / {}", total.trim());
+    }
+    let label = text.trim_end_matches(['.', '…', '‥']).trim_end();
+    if matches!(
+        label.to_ascii_lowercase().as_str(),
+        "searching" | "loading" | "검색 중" | "불러오는 중"
+    ) {
+        return label.to_string();
+    }
+    text.to_string()
+}
+
+fn playback_seconds(text: &str) -> Option<u32> {
+    let mut parts = text.split(':');
+    let first = parts.next()?;
+    if first.is_empty() || first.len() > 3 || !first.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut seconds = first.parse::<u32>().ok()?;
+    let part = |s: &str| {
+        (s.len() == 2 && s.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok().filter(|&n| n < 60))
+            .flatten()
+    };
+    seconds = seconds * 60 + part(parts.next()?)?;
+    if let Some(last) = parts.next() {
+        if parts.next().is_some() {
+            return None;
+        }
+        seconds = seconds * 60 + part(last)?;
+    }
+    Some(seconds)
+}
 
 /// Countdowns to the second. These and the viewer counts read like other things too ("30초 광고",
 /// "¥19秒杀", "2명 관람권"), so they tick only as `uncounted` says.
@@ -593,10 +653,9 @@ fn shown_at_on_display(
     point: Option<(i32, i32)>,
     geometry: Option<ScreenGeometry>,
 ) -> Vec<String> {
-    let steady = |text: &str, desc: &str, hidden: u64| {
-        let text = kept_with(&SHOWN_TICKING_RE, text);
-        let desc = kept_with(&SHOWN_TICKING_RE, desc);
-        let hidden = if hidden == 0 { 0 } else { hidden };
+    let steady = |text: &str, desc: &str, hidden: u64, node: &AxNode, target: bool| {
+        let text = approval_text(text, node, target);
+        let desc = approval_text(desc, node, target);
         if text.is_empty() && desc.is_empty() && hidden == 0 {
             None
         } else {
@@ -604,11 +663,7 @@ fn shown_at_on_display(
         }
     };
     let is_bar = |n: &AxNode| geometry.is_some_and(|g| is_passive_system_bar(n, g));
-    // The target's name is kept whole: a time on the button itself tells one slot from another.
-    // A time on the button itself tells one slot from another; only what ticks is left out.
-    let label = named
-        .and_then(|i| nodes.get(i))
-        .map(|n| kept_with(&SHOWN_TICKING_RE, &n.label));
+    let label = named.and_then(|i| nodes.get(i)).map(|n| n.label.clone());
     let texts = nodes.iter().enumerate().filter_map(|(i, n)| {
         let here = target == Some(i);
         if !here && !point.is_some_and(|(x, y)| point_in_ax_bounds(x, y, n.bounds)) && is_bar(n) {
@@ -655,12 +710,29 @@ fn shown_at_on_display(
         if here && n.text.is_empty() && n.content_desc.is_empty() && !n.resource_id.is_empty() {
             state.push(n.resource_id.clone());
         }
-        let said = steady(&n.text, &n.content_desc, n.masked_identity);
-        if let Some((value, _, _)) = steady(&n.state_desc, "", 0) {
-            state.push(value);
+        let shown_text = if n.text.trim().is_empty() {
+            &n.hint
+        } else {
+            &n.text
+        };
+        let said = steady(
+            shown_text,
+            &n.content_desc,
+            n.masked_identity,
+            n,
+            here || over,
+        );
+        for (kind, text) in [
+            ("state", &n.state_desc),
+            ("error", &n.error),
+            ("url", &n.target_url),
+        ] {
+            if !text.trim().is_empty() {
+                state.push(format!("{kind}: {text}"));
+            }
         }
         if said.is_none()
-            && !(here || over || n.focused || n.checked || !state.is_empty() && n.checkable)
+            && !(here || over || n.focused || n.checked || n.password || !state.is_empty())
         {
             return None;
         }
@@ -723,10 +795,10 @@ pub(super) fn shown_for_press(
         .iter()
         .filter(|n| n.is_ime)
         .map(|n| {
-            let said = kept_with(&SHOWN_TICKING_RE, &n.text);
+            let said = n.text.trim();
             format!(
                 "{said}\u{1f}{}\u{1f}0\u{1f}{}\u{1f}keyboard|{}x{}@{},{}",
-                kept_with(&SHOWN_TICKING_RE, &n.content_desc),
+                n.content_desc.trim(),
                 n.package,
                 n.bounds.width,
                 n.bounds.height,

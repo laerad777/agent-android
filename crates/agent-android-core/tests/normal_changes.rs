@@ -210,7 +210,7 @@ async fn normal_changes_between_approval_and_press() {
     }
     // 60 asked before and after: battery or percent in the app (12), progress (3), image
     // description appearing (12), loading text going away (6), rotating notice (6), typing marks
-    // appearing (6), viewers or stock (6), countdown on the button (9 of 12).
+    // appearing (6), viewers or stock (6), and countdown text on the button (all 9).
     for i in 0..12 {
         cases.push((
             base(&node(
@@ -323,8 +323,6 @@ async fn normal_changes_between_approval_and_press() {
             asked += 1;
         }
     }
-    let expected: usize = std::env::var("NORMAL_CHANGES_EXPECT")
-        .ok()
-        .map_or(78, |v| v.parse().expect("number"));
-    assert_eq!(asked, expected, "asked again {asked}/159");
+    // Actionable button text is no longer treated as animated decoration.
+    assert_eq!(asked, 87, "asked again {asked}/159");
 }
